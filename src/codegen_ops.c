@@ -13,10 +13,10 @@
    more than once; every $r prints the same text, as the arms the rows
    replace did. */
 static char *op_recv_text(Compiler *c, const BopCtx *x) {
-  if (x->rtext) return strdup(x->rtext);
+  if (x->rtext) return sp_xstrdup(x->rtext);
   Buf r; memset(&r, 0, sizeof r);
   emit_expr(c, x->recv, &r);
-  if (!r.p) return strdup("");
+  if (!r.p) return sp_xstrdup("");
   return r.p;
 }
 
@@ -171,7 +171,7 @@ static int emit_op_template(Compiler *c, const BopCtx *x, Buf *b) {
         int read = rface && x->recv >= 0 && !arg_ran_first(x->recv, 0) &&
                    repr_of(c, x->recv).as_ty == TY_STRING && repr_native_call_handle(c, x->recv);
         if (rface && !read) { Buf fb; memset(&fb, 0, sizeof fb); buf_printf(&fb, "SP_STR_B(%s)", x->rtext); r = fb.p; }
-        else r = strdup(x->rtext);
+        else r = sp_xstrdup(x->rtext);
         buf_puts(b, r);
       }
       else if (!r) {
@@ -204,7 +204,7 @@ static int emit_op_template(Compiler *c, const BopCtx *x, Buf *b) {
         }
         if (outer) buf_printf(&ob, "%.*s", (int)(rl - ul - 2), rt + ul + 1);
         else buf_printf(&ob, "%s(%s)", oint_of(x->rt), rt);
-        o = ob.p ? ob.p : strdup("");
+        o = ob.p ? ob.p : sp_xstrdup("");
         buf_puts(b, o);
       }
       else if (!o) {
@@ -257,7 +257,7 @@ static int emit_op_template(Compiler *c, const BopCtx *x, Buf *b) {
       else if (oint_kind(rk) && !node_is_oint(c, x->id)) buf_printf(b, p[1] == '<' ? "%s(" : ")", oint_arg(rk));
       /* a String Array's element is its handle: the node's text where it
          is the raw read, else the bytes */
-      else if (typed_elem_held(x->rt) == TY_STRBUF && !typed_elem_read_raw(x->rt, x->id))
+      else if (typed_elem_is_handle(x->rt) && !typed_elem_read_raw(x->rt, x->id))
         buf_puts(b, p[1] == '<' ? "SP_STR_B(" : ")");
       p++;
     }
@@ -510,7 +510,6 @@ static int (*const bop_emitters[BOPE__COUNT])(Compiler *, const BopCtx *, Buf *)
   [BOPE_PSTATUS_SUCCESS] = emit_op_pstatus_success,
   [BOPE_CLASS_VALUE] = emit_op_class_value,
   [BOPE_PSTATUS_EQ] = emit_op_pstatus_eq,
-  [BOPE_THREAD_SET_REPORT] = emit_op_thread_set_report,
   [BOPE_FLOAT_RATIONALIZE] = emit_op_float_rationalize,
   [BOPE_STRING_SCAN_CHECKED] = emit_op_string_scan_checked,
   [BOPE_STRING_UNPACK] = emit_op_string_unpack,
@@ -520,6 +519,8 @@ static int (*const bop_emitters[BOPE__COUNT])(Compiler *, const BopCtx *, Buf *)
   [BOPE_STRING_SLICE] = emit_op_string_slice,
   [BOPE_STRING_BYTESPLICE] = emit_op_string_bytesplice,
   [BOPE_STRING_APPEND_AS_BYTES] = emit_op_string_append_as_bytes,
+  [BOPE_STRING_CONCAT_LIST] = emit_op_string_concat_list,
+  [BOPE_STRING_PREPEND_LIST] = emit_op_string_prepend_list,
   [BOPE_STRING_DEDUP] = emit_op_string_dedup,
   [BOPE_STRING_SCRUB_BLOCK] = emit_op_string_scrub_block,
   [BOPE_STRING_LINES] = emit_op_string_lines,
@@ -619,12 +620,24 @@ static int (*const bop_emitters[BOPE__COUNT])(Compiler *, const BopCtx *, Buf *)
   [BOPE_PROC_SOURCE_LOCATION] = emit_op_proc_source_location,
   [BOPE_ARRAY_PRED_CLASS] = emit_op_array_pred_class,
   [BOPE_KERNEL_STRING] = emit_op_kernel_string,
+  [BOPE_KERNEL_CONV] = emit_op_kernel_conv,
+  [BOPE_KERNEL_NUMERIC] = emit_op_kernel_numeric,
+  [BOPE_KERNEL_FORMAT] = emit_op_kernel_format,
+  [BOPE_KERNEL_RAND] = emit_op_kernel_rand,
+  [BOPE_KERNEL_INPUT] = emit_op_kernel_input,
+  [BOPE_KERNEL_PROCESS] = emit_op_kernel_process,
+  [BOPE_KERNEL_INTROSPECT] = emit_op_kernel_introspect,
+  [BOPE_KERNEL_OUTPUT] = emit_op_kernel_output,
+  [BOPE_KERNEL_FLOW] = emit_op_kernel_flow,
+  [BOPE_KERNEL_RAISE] = emit_op_kernel_raise,
+  [BOPE_KERNEL_REQUIRE] = emit_op_kernel_require,
   [BOPE_CONV_USER_OK] = emit_op_conv_user_ok,
   [BOPE_IO_FOR_FD] = emit_op_io_for_fd,
   [BOPE_IO_SELECT] = emit_op_io_select,
   [BOPE_IO_COPY_STREAM] = emit_op_io_copy_stream,
   [BOPE_IO_SYSOPEN] = emit_op_io_sysopen,
   [BOPE_IO_SET_WINSIZE] = emit_op_io_set_winsize,
+  [BOPE_CLASS_NEW] = emit_op_class_new,
 };
 
 /* A reader of a Method whose capture raises wherever it runs (CallPlan.absent), or where its method is closed to it
@@ -672,6 +685,29 @@ static int emit_builtin_op_ex(Compiler *c, int id, int recv, TyKind rt, const ch
   return emit_selected_op(c, &x, observe && g_arm.send_split != id, b);
 }
 
+/* See codegen_internal.h. */
+int emit_kernel_fn(Compiler *c, int id, int recv, const char *name, int stage, Buf *b) {
+  int argc;
+  call_args(c->nt, id, &argc);
+  const BuiltinOp *op = bop_kernel_fn(name, argc, nt_ref(c->nt, id, "block") >= 0, stage);
+  /* a receiverless call a method on the self's chain owns is that method's (cplan_kernel_fn's KF_NONE), but for
+     the parser's END, Kernel's whatever the program defines: the one ownership check of Kernel's emitters */
+  if (recv < 0 && !nt_int(c->nt, id, "end_once", 0) && cplan_kernel_owned(c, id, g_ie_class_id, g_emitting_class_id))
+    return 0;
+  /* a send whose target is Kernel's function (cplan_send_kernel_fn) is the bare call, after its receiver, which runs
+     first where it runs something */
+  int send = recv >= 0 && cplan_send_kernel_fn(c, id);
+  BopCtx x = { id, send ? -1 : recv, argc, BOP_KERNEL, name, op, NULL, 0 };
+  if (!send || !subtree_has_side_effect(c, recv)) return emit_selected_op(c, &x, 0, b);
+  Buf call = {0};
+  if (!emit_selected_op(c, &x, 0, &call)) { free(call.p); return 0; }
+  buf_puts(b, "((void)(");
+  emit_expr_for_effect(c, recv, b);
+  buf_printf(b, "), %s)", call.p);
+  free(call.p);
+  return 1;
+}
+
 int emit_builtin_handle_call(Compiler *c, int id, Buf *b) {
   if (sn_guard_pending(c, id)) return 0;
   const BuiltinOp *op = cplan_builtin_handle_row(c, id);
@@ -685,7 +721,7 @@ int emit_builtin_handle_call(Compiler *c, int id, Buf *b) {
   int explicit_kernel = op->recv == BOP_KERNEL && recv >= 0 && nt_kind(c->nt, recv) != NK_SelfNode;
   if (explicit_kernel) { buf_puts(b, "((void)("); emit_expr_for_effect(c, recv, b); buf_puts(b, "), "); }
   Repr r = repr_of(c, id);
-  int box = r.as_ty != TY_STRBUF && r.kind == RK_BOXED;
+  int box = !native_handle_wanted(c, id) && r.kind == RK_BOXED;
   if (box) buf_puts(b, "SP_STR_BOX(");
   TyKind rt = op->recv == BOP_BOXED_FALLBACK ? TY_POLY : op->recv;
   BopCtx x = { id, recv, argc, rt, op->name, op, NULL, 0 };
@@ -708,11 +744,13 @@ int emit_builtin_boxed_fallback(Compiler *c, int id, int recv, const char *name,
   int argc;
   const BuiltinOp *op = cplan_boxed_fallback_row(c, id, name, slot, &argc);
   if (!op) return 0;
+  int ret_h = bop_returns_handle(op);
+  int slot_h = slot == TY_STRING && native_handle_wanted(c, id);
   TyKind result = bop_native_result(op, TY_POLY);
   BopCtx x = { id, recv, argc, TY_POLY, name, op, rtext, 0 };
-  if (result == slot) return emit_selected_op(c, &x, 0, b);
-  if (result == TY_STRBUF) buf_puts(b, slot == TY_POLY ? "SP_STR_BOX(" : "SP_STR_B(");
-  else buf_puts(b, slot == TY_STRBUF ? "sp_poly_as_strbuf(" : "sp_poly_to_s(");
+  if (ret_h ? (slot == TY_STRING && slot_h) : (!slot_h && result == slot)) return emit_selected_op(c, &x, 0, b);
+  if (ret_h) buf_puts(b, slot == TY_POLY ? "SP_STR_BOX(" : "SP_STR_B(");
+  else buf_puts(b, slot_h ? "sp_poly_as_strbuf(" : "sp_poly_to_s(");
   emit_selected_op(c, &x, 0, b);
   buf_puts(b, ")");
   return 1;
@@ -746,7 +784,7 @@ int emit_builtin_op_arm_boxed(Compiler *c, int id, int recv, TyKind rt, const ch
   BopArgs a = { c, argv };
   TyKind res = bop_native_result_args(op, rt, argc, bop_arg_ntype, &a, an_bop_facts(c, op, id));
   const TyTraits *tr = ty_traits_of(res);
-  if (res == TY_UNKNOWN || res == TY_VOID) return 0;   /* a kind inference types in a rule of its own */
+  if (ty_is_unknown_or_void(res)) return 0;   /* a kind inference types in a rule of its own */
   if (res != TY_POLY && res != TY_STRING && !(tr && tr->box_text)) return 0;
   Buf ab; memset(&ab, 0, sizeof ab);
   BopCtx x = { id, recv, argc, rt, name, op, NULL, 0 };
@@ -763,7 +801,7 @@ int emit_builtin_kernel_dispatch_arm(Compiler *c, int id, const char *name, TyKi
   const BuiltinOp *op = cplan_builtin_op_row(c, id, BOP_KERNEL, name, 0, &argc);
   if (!op) return 0;
   BopCtx x = { id, -1, argc, BOP_KERNEL, name, op, NULL, 0 };
-  int read = slot == TY_STRING && bop_native_result(op, BOP_KERNEL) == TY_STRBUF;
+  int read = slot == TY_STRING && bop_returns_handle(op);
   if (read) {
     Buf arm = {0};
     int emitted = emit_selected_op(c, &x, 0, &arm);

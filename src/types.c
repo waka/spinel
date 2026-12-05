@@ -1,7 +1,11 @@
 #include "types.h"
 #include "builtin_ops.h"
 #include "builtin_names.h"
+#include <limits.h>
 #include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* ---- The boxed-receiver face table (see types.h) ---- */
@@ -26,9 +30,12 @@ static const PolyFace ty_poly_face_tbl[] = {
   {"succ!", PF_STRING | PF_STR_BANG | PF_STR_SELF, 0, -1, -1},
   {"next!", PF_STRING | PF_STR_BANG | PF_STR_SELF, 0, -1, -1},
   /* The rest of the String surface. `partition` qualifies only in its
-     one-argument form: Enumerable#partition takes none. */
+     one-argument form: Enumerable#partition takes none. A block there is
+     String#partition's to ignore, as a `&b` a send or a forwarder hands on
+     (`o.__send__(m, *a, &b)`): without it the call took Enumerable's row,
+     which raised for the argument. */
   {"squeeze", PF_STRING, 0, 0, 0}, {"byteindex", PF_STRING, 1, 2, 0}, {"byterindex", PF_STRING, 1, 2, 0},
-  {"partition", PF_STRING, 1, 1, 0}, {"rpartition", PF_STRING, 1, 1, 0},
+  {"partition", PF_STRING, 1, 1, -1}, {"rpartition", PF_STRING, 1, 1, -1},
   {"hex", PF_STRING, 0, 0, 0}, {"oct", PF_STRING, 0, 0, 0}, {"tr_s", PF_STRING, 2, 2, 0},
   {"crypt", PF_STRING, 1, 1, 0}, {"casecmp", PF_STRING, 1, 1, 0}, {"casecmp?", PF_STRING, 1, 1, 0},
   /* The names Integer alone owns -- and step, which a Float receiver owns
@@ -46,8 +53,9 @@ static const PolyFace ty_poly_face_tbl[] = {
      disagree, so `.to_a` / `.map` read it as the Enumerator's answer (#4779);
      an Integer or Float Range's step(n) materializes the same way */
   {"step", PF_INT | PF_FLOAT | PF_RANGE | PF_FRANGE, 1, 2, 0},
-  /* with no argument at all, a number's endless walk by 1 */
-  {"step", PF_INT | PF_FLOAT, 0, 0, 0},
+  /* with no argument at all, a step of 1 as an Enumerator: a number's
+     endless walk, a Range's members (sp_poly_step_noarg) */
+  {"step", PF_INT | PF_FLOAT | PF_RANGE | PF_FRANGE, 0, 0, 0},
   /* a String Range's blockless step answers an Enumerator, built by its
      own rows: with no row here a boxed one was a NoMethodError */
   {"step", PF_SRANGE, 0, 1, 0},
@@ -58,7 +66,7 @@ static const PolyFace ty_poly_face_tbl[] = {
      An Array owns bsearch too: a row for the name decides every receiver
      kind, so leaving it out made a boxed Array's bsearch a NoMethodError.
      A String Range's bsearch is its TypeError, raised by its own row. */
-  {"step", PF_RANGE | PF_FRANGE | PF_SRANGE | PF_TRANGE, 0, 1, 1},
+  {"step", PF_RANGE | PF_FRANGE | PF_SRANGE | PF_TRANGE | PF_ORANGE, 0, 1, 1},
   {"bsearch", PF_ARRAY | PF_RANGE | PF_FRANGE | PF_SRANGE, 0, 0, 1},
   /* bsearch_index with a block is Array's alone (a Range has none) */
   {"bsearch_index", PF_ARRAY, 0, 0, 1},
@@ -89,8 +97,12 @@ static const PolyFace ty_poly_face_tbl[] = {
      the arm. concat's arguments are of the receiver's own kind in CRuby
      (a String concatenates Strings, an Array Arrays), so an argument the
      inference has typed as the other kind rules that arm out. */
-  {"concat", PF_STRING | PF_MUT | PF_ARGS_OWN | PF_VAL_SELF, 0, -1, 0}, {"concat", PF_ARRAY | PF_MUT | PF_VAL_SELF | PF_ARGS_OWN, 0, -1, 0},
-  {"prepend", PF_STRING | PF_MUT | PF_ARGS_OWN | PF_VAL_SELF, 0, -1, 0}, {"prepend", PF_ARRAY | PF_MUT | PF_VAL_SELF, 0, -1, 0},
+  /* (a block, which CRuby ignores, takes the rows too, as the typed arms
+     take it: `a.prepend { }` on a boxed Array raised NoMethodError) */
+  {"concat", PF_STRING | PF_MUT | PF_ARGS_OWN | PF_VAL_SELF | PF_SPREAD, 0, -1, -1},
+  {"concat", PF_ARRAY | PF_MUT | PF_VAL_SELF | PF_ARGS_OWN | PF_SPREAD, 0, -1, -1},
+  {"prepend", PF_STRING | PF_MUT | PF_ARGS_OWN | PF_VAL_SELF | PF_SPREAD, 0, -1, -1},
+  {"prepend", PF_ARRAY | PF_MUT | PF_VAL_SELF | PF_SPREAD, 0, -1, -1},
   {"reverse!", PF_STRING | PF_MUT | PF_VAL_SELF | PF_STR_TYPED | PF_STR_SELF, 0, 0, 0}, {"reverse!", PF_ARRAY | PF_MUT | PF_VAL_SELF, 0, 0, 0},
   {"slice!", PF_STRING | PF_MUT, 1, 2, 0}, {"slice!", PF_ARRAY | PF_MUT, 1, 2, 0},
   /* The Hash mutators, on a Hash at run time; a typed variant takes the
@@ -149,7 +161,11 @@ static const PolyFace ty_poly_face_tbl[] = {
      difference / intersection / zip, the blockless index family and
      sort_by, slice, the String's start_with? / end_with? / dedup / encode!). */
   {"merge", PF_HASH, 0, 0, -1},
-  {"values_at", PF_ARRAY, 0, 0, 0}, {"values_at", PF_HASH, 0, 0, 0},
+  /* and merge's spread form, whose operands the boxed arm read as one
+     (`x.merge(*hs)` passed the list itself, a TypeError): the typed
+     emitter spreads them. A plain merge keeps its boxed arm. */
+  {"merge", PF_HASH | PF_SPREAD | PF_SPREAD_ONLY, 0, -1, -1},
+
   {"union", PF_ARRAY, 0, 0, 0}, {"difference", PF_ARRAY, 0, 0, 0}, {"intersection", PF_ARRAY, 0, 0, 0},
   {"zip", PF_ARRAY | PF_HASH | PF_RANGE, 0, 0, 0},
   {"index", PF_ARRAY | PF_STRING, 0, 0, 0}, {"rindex", PF_ARRAY | PF_STRING, 0, 0, 0},
@@ -161,7 +177,8 @@ static const PolyFace ty_poly_face_tbl[] = {
   {0, 0, 0, 0, 0}
 };
 static int face_row_matches(const PolyFace *r, int argc, int has_blk, int plain) {
-  if (!plain) return r->argc_min == 0 && r->argc_max < 0 && r->blk != 0;
+  if (!plain) return (r->flags & PF_SPREAD) || (r->argc_min == 0 && r->argc_max < 0 && r->blk != 0);
+  if (r->flags & PF_SPREAD_ONLY) return 0;
   if (argc < r->argc_min || (r->argc_max >= 0 && argc > r->argc_max)) return 0;
   return r->blk < 0 || r->blk == (has_blk != 0);
 }
@@ -228,7 +245,6 @@ const char *ty_name(TyKind t) {
     case TY_BIGINT:  return "bigint";
     case TY_FLOAT:   return "float";
     case TY_STRING:  return "string";
-    case TY_STRBUF:  return "strbuf";
     case TY_SYMBOL:  return "symbol";
     case TY_BOOL:    return "bool";
     case TY_RANGE:   return "range";
@@ -300,8 +316,6 @@ TyKind ty_hash_of(TyKind key, TyKind val) {
   /* Under the one-String mode a String handle keys and fills the same Hash
      kinds as the bytes: the typed containers hold the handle
      (string-one-repr-design.md). */
-  if (key == TY_STRBUF) key = TY_STRING;
-  if (val == TY_STRBUF) val = TY_STRING;
   for (unsigned i = 0; i < sizeof hash_tbl / sizeof hash_tbl[0]; i++)
     if (hash_tbl[i].key == key && hash_tbl[i].val == val) return hash_tbl[i].kind;
   return TY_UNKNOWN;
@@ -323,18 +337,35 @@ const char *ty_hash_cname(TyKind h) {
 }
 
 int ty_is_numeric(TyKind t) { return t == TY_INT || t == TY_BIGINT || t == TY_FLOAT; }
+int ty_is_string(TyKind t) { return t == TY_STRING; }
 /* Kinds that can never answer #call: composing one is CRuby's TypeError
    (callable object is expected). A user object stays out -- it may define
    call -- as do poly/unknown, whose value is decided at run time. */
 int ty_never_callable(TyKind t) {
   return t == TY_INT || t == TY_FLOAT || t == TY_BIGINT || t == TY_RATIONAL ||
-         t == TY_COMPLEX || t == TY_STRING || t == TY_STRBUF ||
+         t == TY_COMPLEX || t == TY_STRING ||
          t == TY_SYMBOL || t == TY_BOOL ||
          t == TY_NIL || t == TY_RANGE || t == TY_FLOAT_RANGE ||
          t == TY_STR_RANGE || t == TY_TIME_RANGE || t == TY_OBJ_RANGE || t == TY_REGEX || t == TY_TIME ||
          t == TY_MATCHDATA || t == TY_EXCEPTION || t == TY_IO ||
          t == TY_ENUMERATOR || ty_is_array(t) || ty_is_obj_array(t) ||
          ty_is_hash(t);
+}
+/* Kinds whose value never compares with an Integer (Integer#upto's limit):
+   the builtins above but the numbers, and a Proc. */
+int ty_never_compares_int(TyKind t) {
+  return (ty_never_callable(t) || t == TY_PROC) && !ty_is_numeric(t) &&
+         t != TY_RATIONAL && t != TY_COMPLEX;
+}
+const char *ty_slot_check_fn(TyKind t) {
+  switch (t) {
+  case TY_INT: return "sp_slot_oint_ck";
+  case TY_FLOAT: return "sp_slot_ofloat_ck";
+  case TY_STRING: return "sp_slot_strbuf_ck";
+  case TY_BOOL: return "sp_slot_bool_ck";
+  case TY_SYMBOL: return "sp_slot_sym_ck";
+  default: return NULL;
+  }
 }
 int ty_is_array(TyKind t) {
   return t == TY_INT_ARRAY || t == TY_FLOAT_ARRAY ||
@@ -349,8 +380,6 @@ TyKind ty_array_of(TyKind elem) {
     case TY_INT:    return TY_INT_ARRAY;
     case TY_FLOAT:  return TY_FLOAT_ARRAY;
     case TY_STRING: return TY_STR_ARRAY;
-    /* under the one-String mode the String Array holds the handle */
-    case TY_STRBUF: return TY_STR_ARRAY;
     /* An element type that is not yet known is not the same as an element
        type that is anything: while the fixpoint runs, keep the array at
        bottom so the slots it flows into wait for the real element type
@@ -916,9 +945,6 @@ TyKind ty_unify(TyKind a, TyKind b) {
      sp_bigint_new_int at the boundary), so a bigint-promoted local that
      also sees int writes stays bigint instead of widening to poly. */
   if ((a == TY_BIGINT && b == TY_INT) || (a == TY_INT && b == TY_BIGINT)) return TY_BIGINT;
-  /* a plain string value flows into a mutable-string (shared handle) slot
-     losslessly: the write re-wraps it in the sp_String (#3227 phase 3) */
-  if ((a == TY_STRBUF && b == TY_STRING) || (a == TY_STRING && b == TY_STRBUF)) return TY_STRBUF;
   /* A heap object reference that also sees nil stays the object type: the
      object pointer's NULL encodes nil (legacy's `ClassName?`), so a nullable
      single-class reference need not widen to poly. */
@@ -936,10 +962,6 @@ TyKind ty_unify(TyKind a, TyKind b) {
      stay poly. */
   if (a == TY_NIL && b == TY_STRING) return b;
   if (b == TY_NIL && a == TY_STRING) return a;
-  /* (one-String mode: the handle every String slot holds is nil as NULL,
-     as the bytes are) */
-  if (a == TY_NIL && b == TY_STRBUF) return b;
-  if (b == TY_NIL && a == TY_STRBUF) return a;
   /* An Integer or a Float that also sees nil stays a (nullable) scalar: the
      slot's nil rides beside the value (sp_oint / sp_ofloat), which the
      search misses already leave there, and every consumer that can carry
@@ -1073,7 +1095,7 @@ int ty_object_protocol_kind(TyKind t) {
    unknown kind is decidable: it is simply not equal to anything else. */
 int ty_object_protocol_family(TyKind t) {
   if (ty_is_numeric(t) || t == TY_RATIONAL || t == TY_COMPLEX) return 1;
-  if (t == TY_STRING || t == TY_STRBUF) return 2;
+  if (t == TY_STRING) return 2;
   if (ty_is_array(t) || ty_is_obj_array(t)) return 3;
   if (ty_is_hash(t)) return 4;
   if (t == TY_RANGE || t == TY_FLOAT_RANGE || t == TY_STR_RANGE || t == TY_TIME_RANGE || t == TY_OBJ_RANGE) return 5;
@@ -1114,6 +1136,9 @@ int ty_object_protocol_answers(TyKind rt, TyKind at, const char *name, int argc)
     if (ty_is_array(rt) && ty_is_array(at) && at != rt) return !is_equal;
     if (at == TY_POLY || at == TY_UNKNOWN || at == TY_VOID) return 0;
     if (ty_is_object(at) || ty_is_obj_array(at)) return 0;
+    /* Integer#eql? a Rational, a Complex or a Float: another class, never
+       eql (== compares their values) */
+    if (rt == TY_BIGINT && is_eql && (at == TY_RATIONAL || at == TY_COMPLEX || at == TY_FLOAT)) return 1;
     return ty_object_protocol_family(at) != ty_object_protocol_family(rt);
   }
   /* Proc#=== (a curried one too), Method#=== and Range#=== call, invoke or
@@ -1143,7 +1168,7 @@ const TyTraits ty_traits_promote_rational = {
    a number, true, false, nil, a Symbol, a Range (of any endpoints), a Random,
    an Array or a Hash. */
 int ty_builtin_ivar_less(TyKind t) {
-  return t == TY_STRING || t == TY_STRBUF || t == TY_INT || t == TY_FLOAT || t == TY_BOOL || t == TY_NIL ||
+  return t == TY_STRING || t == TY_INT || t == TY_FLOAT || t == TY_BOOL || t == TY_NIL ||
          t == TY_SYMBOL || t == TY_BIGINT || t == TY_RANGE || t == TY_FLOAT_RANGE || t == TY_STR_RANGE ||
          t == TY_TIME_RANGE || t == TY_OBJ_RANGE || t == TY_RANDOM || ty_is_array(t) || ty_is_hash(t);
 }
@@ -1155,7 +1180,7 @@ int ty_builtin_ivar_less(TyKind t) {
    it dispatches by the runtime class (emit_exc_ivar_call), and only a copy
    of it reads this predicate. */
 int ty_bivar_keyed(TyKind t) {
-  return t == TY_RANDOM || t == TY_EXCEPTION || t == TY_STRING || t == TY_STRBUF || ty_is_array(t) || ty_is_hash(t);
+  return t == TY_RANDOM || t == TY_EXCEPTION || t == TY_STRING || ty_is_array(t) || ty_is_hash(t);
 }
 
 int is_scalar_ret(TyKind t) {
@@ -1163,4 +1188,42 @@ int is_scalar_ret(TyKind t) {
      object array are pointers a method can return */
   const TyTraits *tr = ty_traits_of(t);
   return tr ? tr->scalar_ret : (ty_is_object(t) || ty_is_obj_array(t));
+}
+
+void *sp_xmalloc(size_t n) {
+  void *p = malloc(n ? n : 1);
+  if (!p) { fprintf(stderr, "spinel: out of memory\n"); exit(1); }
+  return p;
+}
+
+void *sp_xcalloc(size_t n, size_t sz) {
+  void *p = (n == 0 || sz == 0) ? calloc(1, 1) : calloc(n, sz);
+  if (!p) { fprintf(stderr, "spinel: out of memory\n"); exit(1); }
+  return p;
+}
+
+void *sp_xrealloc(void *ptr, size_t n) {
+  void *p = realloc(ptr, n ? n : 1);
+  if (!p) { fprintf(stderr, "spinel: out of memory\n"); exit(1); }
+  return p;
+}
+
+char *sp_xstrdup(const char *s) {
+  size_t len = strlen(s) + 1;
+  char *p = malloc(len);
+  if (!p) { fprintf(stderr, "spinel: out of memory\n"); exit(1); }
+  memcpy(p, s, len);
+  return p;
+}
+
+void *sp_vec_grow(void *ptr, int *cap, int need, int init, size_t elem_sz) {
+  int nc = *cap > 0 ? *cap : (init > 0 ? init : 8);
+  while (nc < need) nc = nc <= INT_MAX / 2 ? nc * 2 : need;
+  if (elem_sz > 0 && (size_t)nc > SIZE_MAX / elem_sz) {
+    fprintf(stderr, "spinel: out of memory\n");
+    exit(1);
+  }
+  void *p = sp_xrealloc(ptr, (size_t)nc * elem_sz);
+  *cap = nc;
+  return p;
 }

@@ -30,6 +30,7 @@ class Set
     native_func :enter_inspect, [:any], :int, "sp_poly_recur_enter_inspect"
     native_func :enter_eq, [:any, :any], :int, "sp_poly_recur_enter_eq"
     native_func :enter_flatten, [:any], :int, "sp_poly_recur_enter_flatten"
+    native_func :enter_hash, [:any], :int, "sp_poly_recur_enter_hash"
     native_func :leave, [:int], :nil, "sp_poly_recur_leave"
   end
 
@@ -140,10 +141,12 @@ class Set
   end
   private :adopt
 
-  # A new Set that compares as this one does, holding its members: what
-  # CRuby's dup gives the combining operators.
+  # A new Set of this one's class that compares as it does, holding its
+  # members: what CRuby's dup gives the combining operators.
   def same_kind_copy
-    return Set.new(@data) unless @ident
+    return self.class.new(@data) unless @ident
+    # (an identity Set's copy stays a Set: compare_by_identity on a value of
+    # any Set class is no call the compiler takes)
     r = Set.new
     r.compare_by_identity
     @data.each { |x| r.add(x) }
@@ -271,12 +274,14 @@ class Set
   end
   alias collect map
 
-  # In-place block methods. map!/collect! replace the elements (re-deduplicating);
+  # In-place block methods (each answers an Enumerator over itself without a
+  # block, as CRuby's does). map!/collect! replace the elements (re-deduplicating);
   # keep_if/delete_if always return self; select!/reject! return self when
   # anything changed and nil otherwise (CRuby's Set contract). map! builds a
   # new plain Set and takes it over, so an identity Set compares by eql?
   # afterwards, as CRuby's does.
   def map!
+    return enum_for(:map!) unless block_given?
     check_frozen
     r = []
     _i = 0
@@ -296,6 +301,7 @@ class Set
   alias collect! map!
 
   def keep_if
+    return enum_for(:keep_if) unless block_given?
     check_frozen
     r = []
     _i = 0
@@ -309,6 +315,7 @@ class Set
   end
 
   def delete_if
+    return enum_for(:delete_if) unless block_given?
     check_frozen
     r = []
     _i = 0
@@ -322,6 +329,7 @@ class Set
   end
 
   def select!
+    return enum_for(:select!) unless block_given?
     check_frozen
     n = @data.size
     r = []
@@ -337,6 +345,7 @@ class Set
   alias filter! select!
 
   def reject!
+    return enum_for(:reject!) unless block_given?
     check_frozen
     n = @data.size
     r = []
@@ -418,7 +427,9 @@ class Set
   def self.elements(enum)
     return enum if Array === enum
     return enum.to_a if Set === enum || Struct === enum || !enum.is_a?(Enumerable)
-    enum.map { |x| x }
+    r = []
+    enum.each { |x| r << x }
+    r
   end
 
   # Set operators build fresh sets; the operand only needs #include? /#each.
@@ -430,7 +441,7 @@ class Set
   # where either compares by identity: the answer is a plain Set.
   def &(other)
     Set.check_enum(other)
-    r = Set.new
+    r = self.class.new
     if Set === other && size < other.size && (@ident || other.compare_by_identity?)
       @data.each { |x| r.add(x) if other.include?(x) }
       return r
@@ -494,8 +505,11 @@ class Set
   # Content-based, order-independent: equal sets hash equal (#3069).
   # XOR of the element hashes is commutative, so insertion order is moot.
   def hash
+    mark = RecursionGuard.enter_hash(self)
+    return 0x3f5b9d7e2c1a4d05 if mark < 0
     h = size
     @data.each { |x| h ^= x.hash }
+    RecursionGuard.leave(mark)
     h
   end
 
@@ -574,15 +588,23 @@ class Set
     !disjoint?(other)
   end
 
-  # classify { |x| key } -> { key => Set of members }
+  # classify { |x| key } -> { key => Set of members }, each of the
+  # receiver's class (a subclass's, as divide's groups are)
   def classify
+    return enum_for(:classify) unless block_given?
     # The nil pre-write pins k to a boxed (poly) key; see divide.
+    # A while loop, as map! and select! walk @data: in a program where @data
+    # is boxed, `@data.each do ... yield ... end` made its block a Proc, and
+    # spliced into __to_enum_classify (enum_for above) the yield was refused.
     h = {}
-    @data.each do |x|
+    _i = 0
+    while _i < @data.size
+      x = @data[_i]
       k = nil
       k = yield(x)
-      h[k] = Set.new unless h.key?(k)
+      h[k] = self.class.new unless h.key?(k)
       h[k].add(x)
+      _i += 1
     end
     h
   end
@@ -629,7 +651,7 @@ class Set
       groups = {}
       n.times do |i|
         k = rep[i]
-        groups[k] = Set.new unless groups.key?(k)
+        groups[k] = self.class.new unless groups.key?(k)
         groups[k].add(a[i])
       end
       res = Set.new
@@ -643,7 +665,7 @@ class Set
       @data.each do |x|
         k = nil
         k = func.call(x)
-        h[k] = Set.new unless h.key?(k)
+        h[k] = self.class.new unless h.key?(k)
         h[k].add(x)
       end
       r = Set.new
@@ -657,7 +679,7 @@ class Set
   def flatten
     mark = RecursionGuard.enter_flatten(self)
     raise ArgumentError, "tried to flatten recursive Set" if mark < 0
-    r = Set.new
+    r = self.class.new
     @data.each do |x|
       if x.is_a?(Set)
         x.flatten.each { |y| r.add(y) }

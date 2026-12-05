@@ -263,12 +263,21 @@ dependencies spliced in. Pass/fail is snapshot-based:
 spin test                 # run all tests
 spin test smoke_test.rb   # one test
 spin test --regen         # refresh .expected snapshots from CRuby
+spin test -- --int-overflow=wrap   # compile the tests with a compiler flag
 ```
 
 A committed `test/<name>.rb.expected` is diffed against the run's stdout.
 With no snapshot, the same file runs under `ruby` and the outputs are
 diffed directly -- the test doubles as a CRuby-parity check. A non-zero
 exit or a diff fails, so plain assert-and-raise style works.
+
+The words after `--` are compiler flags, as for `spin build`, so a CI job
+can run the tests once with `--int-overflow=wrap` and once with
+`--int-overflow=promote`. A run with flags builds into `build/test-flags/`
+and compiles each test on each run, as `spin build` does with flags; the
+binaries a plain `spin test` reuses stay in `build/test/`.
+Compiler flags go on the command line: spin writes a warning for a
+`spin.toml` key outside the keys it reads, such as `[build] spinel-flags`.
 
 ## Native C in a package
 
@@ -523,7 +532,8 @@ own host has no say in it: it may well have pthread when the device does not.
 ## Rebuilds
 
 `spin build`/`run`/`test` skip recompilation when nothing changed (input
-mtimes across the project, its dependencies, and the compiler binary).
+mtimes across the project, its dependencies, and the compiler binary). A
+`spin build` or `spin test` with compiler flags after `--` compiles each time.
 There is no file-granular incremental mode -- whole-program type
 specialization spans every source -- but compiles are fast and package C
 objects are reused from the cache. `spinel --incremental` (a unit-level
@@ -535,9 +545,9 @@ removes `build/`.
 | command | what it does |
 |---|---|
 | `spin new <name> [--lib]` / `spin init` | scaffold / adopt a directory |
-| `spin build [target..]` | compile `bin/` executables into `build/bin/` |
+| `spin build [target..] [-- flags]` | compile `bin/` executables into `build/bin/`, passing the flags after `--` to the compiler |
 | `spin run [target] [-- args]` | build, then run one executable |
-| `spin test [file..] [--regen]` | run `test/*.rb` against snapshots |
+| `spin test [file..] [--regen] [-- flags]` | run `test/*.rb` against snapshots, compiled with the flags after `--` |
 | `spin add` / `remove` | edit `[dependencies]` and relock |
 | `spin lock` / `fetch` / `vendor` | pin / warm the cache / copy into `vendor/` |
 | `spin flags` | print the compiler flags this project implies, for a build driven from outside spin |
@@ -683,9 +693,24 @@ that `initialize`, and its `new` answers an object of the class itself
 have no row of `new`: a class under a class that is not of the program
 (`StandardError`, `Array`, a `Struct.new(...)`), a class that a
 `Class.new` or `Struct.new` call makes, and a class with the `initialize`
-of a module. A
-method with a keyword parameter, or with a required parameter
-after an optional one, stays out of the table, as does a private or
+of a module. A method with a keyword parameter (`k:`, `k: 1`, `**rest`)
+has its rows with `kw` set: the arity of such a row counts the positional
+arguments only, and
+`sp_ext_send_kw(recv, name, argc, argv, kw, block, &out)` calls it with
+the keywords of the call in `kw`, a boxed Hash of Symbol keys (nil for
+none), and with a block (nil for none). The call is one of the program,
+so a default applies to a keyword the Hash leaves out, and a missing or
+an unknown keyword is the `ArgumentError` of any call
+(`test/ext/methods_kw_host.c`). The `new` of a class whose `initialize`
+takes keywords has such rows too. A method that takes no keyword takes a
+Hash that is not empty as its last positional argument, as a call of the
+program does. A method that refuses keywords (`**nil`) has rows with `kw`
+set too, so keywords that are not empty raise its `ArgumentError`, and a
+Hash is its positional argument only where the host passes it as one.
+`sp_ext_send` and `sp_ext_send_block` call a method with a
+keyword parameter with no keyword. A
+method with a required parameter
+after an optional one stays out of the table, as does a private or
 protected one, and one
 with a parameter whose kind the thunk cannot check a host's argument
 against (a Range, a Time, a Symbol, an IO, ...). When two classes of the

@@ -23,7 +23,7 @@
 #include "sp_alloc.h"   /* sp_PolyArray, sp_box_sym, sp_box_poly_array, sp_raise_cls */
 #include "sp_string.h"  /* sp_box_str_new */
 
-typedef struct sp_Proc { void *fn; void *cap; void (*cap_scan)(void *); sp_int arity; sp_bool lambda_p; sp_int param_count; const sp_sym *param_kinds; const sp_sym *param_names; sp_bool frozen; /* Object#freeze observed (sp_gc_alloc zero-fills) */ void *origin; /* dup/clone lineage root for Proc#== (NULL: self is the root) */ sp_int ie_cls; } sp_Proc;
+typedef struct sp_Proc { void *fn; void *cap; void (*cap_scan)(void *); sp_int arity; sp_bool lambda_p; sp_int param_count; const sp_sym *param_kinds; const sp_sym *param_names; sp_bool frozen; /* Object#freeze observed (sp_gc_alloc zero-fills) */ void *origin; /* dup/clone lineage root for Proc#== (NULL: self is the root) */ sp_int ie_cls; const char *src_file; /* #source_location of the block or lambda it was built from (sp_proc_at), NULL: none */ sp_int src_line; } sp_Proc;
 /* arity: the count this accumulator realizes at -- Proc#curry(n)'s n, else
    the target's required-parameter count (CRuby's min arity, so a variadic
    base realizes on its first call). Carried here so a curry that travels
@@ -57,6 +57,8 @@ static inline sp_Proc *sp_proc_root(sp_Proc *p) { return (p && p->origin) ? (sp_
 void sp_Proc_scan(void *p);
 sp_Proc *sp_proc_new_meta(void *fn, void *cap, void (*cap_scan)(void *), sp_int arity, sp_bool lambda_p, sp_int param_count, const sp_sym *param_kinds, const sp_sym *param_names);
 sp_Proc *sp_proc_dup(sp_Proc *p, int keep_frozen);
+/* stamps a Proc built from a block or lambda literal with that literal's #source_location */
+static inline sp_Proc *sp_proc_at(sp_Proc *p, const char *file, sp_int line) { if (p) { p->src_file = file; p->src_line = line; } return p; }
 sp_Proc *sp_proc_new(void *fn, void *cap, void (*cap_scan)(void *));
 sp_int sp_proc_arity(sp_Proc *p);
 sp_bool sp_proc_lambda_p(sp_Proc *p);
@@ -79,13 +81,17 @@ sp_Curry *sp_curry_apply(sp_Curry *c, sp_RbVal arg);
 /* What `self` holds, so the scan knows whether to follow it: a Method can be
    bound to an Integer or a Float as easily as to an object, and marking the
    raw value as a pointer reads whatever address it names. */
-#define SP_BM_SELF_NONE 0   /* not a reference: a number, a class value, unbound */
+#define SP_BM_SELF_NONE 0   /* not a reference: a number, a class value it does not keep, unbound */
 #define SP_BM_SELF_OBJ  1
 #define SP_BM_SELF_STR  2
 #define SP_BM_SELF_SYM  4   /* a Symbol, held as its id: boxed back as a Symbol, not an Integer */
 #define SP_BM_SELF_BOOL 3   /* true or false, held as 1 or 0: no reference either, but a value #receiver answers */
 #define SP_BM_SELF_MAIN 5   /* main, the top level's self (sp_main_obj, a root of its own): boxed back as sp_main_self() */
 #define SP_BM_SELF_INT  6   /* an Integer, held as its value: no reference, boxed back as that Integer */
+#define SP_BM_SELF_CLASS 7  /* a class value, kept by sp_bm_set_self_class: its id in self_cls, and its
+                               name in self where only the name identifies it (SP_CLASS_BY_NAME) */
+#define SP_BM_SELF_RBVAL 8  /* a receiver the self word cannot carry -- a Float's whole double:
+                               the box itself, in an sp_RbVal cell the collector's scan marks */
 /* How the legacy sp_int C return is boxed back into a Ruby value. Any method
    whose C return fits the register records its kind here: a plain Integer, a
    `const char *` String, a nullable `sp_Bigint *`, a void/nil, a bool, a
@@ -306,15 +312,30 @@ static inline sp_RbVal sp_bm_box_ret(sp_BoundMethod *m, sp_int raw) {
 static inline sp_int sp_bm_norm_ret(sp_BoundMethod *m, sp_int raw) {
   return (m && SP_BM_RET_KIND(m->legacy_ret) == SP_BM_RET_BOOL) ? ((raw & 0xff) != 0) : raw;
 }
+/* Keep the class value a Method of it was looked up on, which #receiver
+   answers after the program rebinds the slot it was read from; the calls
+   take no self (recv_bound), so the slot only carries it. */
+static inline sp_BoundMethod *sp_bm_set_self_class(sp_BoundMethod *m, sp_Class k) {
+  if (m) { m->self_kind = SP_BM_SELF_CLASS; m->self_cls = k.cls_id; m->self = k.cls_id == SP_CLASS_BY_NAME ? (void *)k.name : NULL; }
+  return m;
+}
+static inline sp_Class sp_bm_self_class(const sp_BoundMethod *m) { sp_Class k = { m->self_cls, (const char *)m->self }; return k; }
+/* The self word keeps a value kind's payload -- an int, a bool, a Symbol id,
+   an object pointer, a class's name-or-NULL. What no word carries (a
+   Float's double, wider than the slot on a 32-bit target) keeps its whole
+   box in an sp_RbVal cell whose scan marks what the box references. */
+static inline void *sp_bm_rbval_cell(sp_RbVal v) { sp_RbVal *cell = (sp_RbVal *)sp_gc_alloc(sizeof(sp_RbVal), NULL, sp_cell_scan_rbval); *cell = v; return cell; }
 /* The Method's receiver as a boxed value, for a target that takes self boxed
    (a reopening of Object): by what the self slot holds. */
 static inline sp_RbVal sp_bm_self_boxed(const sp_BoundMethod *m) {
   switch (m->self_kind) {
-    case SP_BM_SELF_OBJ:  return sp_box_nullable_obj_dyn(m->self, 0);
+    case SP_BM_SELF_OBJ:  return !m->self ? sp_box_nil() : m->self_cls ? sp_box_obj(m->self, (int)m->self_cls) : sp_box_nullable_obj_dyn(m->self, 0);
     case SP_BM_SELF_STR:  return sp_box_str_new((const char *)m->self);
     case SP_BM_SELF_BOOL: return sp_box_bool((sp_bool)(uintptr_t)m->self);
     case SP_BM_SELF_SYM:  return sp_box_sym((sp_sym)(uintptr_t)m->self);
     case SP_BM_SELF_MAIN: return sp_main_self();
+    case SP_BM_SELF_CLASS: return sp_box_class(sp_bm_self_class(m));
+    case SP_BM_SELF_RBVAL: return m->self ? *(sp_RbVal *)m->self : sp_box_nil();
     default:              return sp_box_int((sp_int)(uintptr_t)m->self);
   }
 }
@@ -346,6 +367,8 @@ static inline sp_RbVal sp_bm_receiver(const sp_BoundMethod *m) {
     case SP_BM_SELF_SYM:  return sp_box_sym((sp_sym)(uintptr_t)m->self);
     case SP_BM_SELF_MAIN: return sp_main_self();
     case SP_BM_SELF_INT:  return sp_box_int((sp_int)(intptr_t)m->self);
+    case SP_BM_SELF_CLASS: return sp_box_class(sp_bm_self_class(m));
+    case SP_BM_SELF_RBVAL: return m->self ? *(sp_RbVal *)m->self : sp_box_nil();
     default:              return sp_box_nil();
   }
 }
@@ -432,10 +455,23 @@ static inline sp_bool sp_bm_same(const sp_BoundMethod *x, const sp_BoundMethod *
   /* (a Symbol receiver is held as its id: :a, id 0, and the Integer 0 under
      object_id are two receivers) */
   if (!x->held && (x->self_kind == SP_BM_SELF_SYM) != (y->self_kind == SP_BM_SELF_SYM)) return 0;
+  /* An id-boxed class has a NULL self word, just like nil or integer zero,
+     but its identity is kept in self_cls. */
+  if (!x->held && (x->self_kind == SP_BM_SELF_CLASS) != (y->self_kind == SP_BM_SELF_CLASS)) return 0;
   if (x->held) {
     /* the receivers are the elements of two holders, equal as CRuby's
        Method#== reads them: one value (an immediate's bits, or one object) */
     if (!sp_bm_held_recv_same(x->self, y->self)) return 0;
+  }
+  else if (x->self_kind == SP_BM_SELF_RBVAL && y->self_kind == SP_BM_SELF_RBVAL) {
+    /* two cells of one receiver value are different addresses: the boxes
+       inside them carry the receiver (a Float's bits) to compare */
+    if (!sp_bm_recv_same(sp_bm_self_boxed(x), sp_bm_self_boxed(y))) return 0;
+  }
+  else if (x->self_kind == SP_BM_SELF_CLASS && y->self_kind == SP_BM_SELF_CLASS) {
+    /* a class kept by id alone leaves self NULL: its id in self_cls is
+       what tells one class's Method from another's */
+    if (x->self != y->self || x->self_cls != y->self_cls) return 0;
   }
   else if (x->self != y->self) return 0;
   if (x->ident || y->ident) return x->ident && y->ident && strcmp(x->ident, y->ident) == 0;
@@ -450,7 +486,13 @@ static inline sp_bool sp_bm_same(const sp_BoundMethod *x, const sp_BoundMethod *
 /* The hash sp_bm_same agrees with. */
 static inline sp_int sp_bm_hash(const sp_BoundMethod *m) {
   if (!m) return 0;
-  uintptr_t h = m->held ? (uintptr_t)sp_bm_held_recv(m->self).v.i * 31 : (uintptr_t)m->self * 31;
+  /* a receiver kept whole (a cell's box, a class's id-or-name) hashes by the
+     box's payload word -- the same value sp_bm_held_recv reads for a held
+     Method, so == pairs hash alike across the two representations */
+  uintptr_t h = m->held ? (uintptr_t)sp_bm_held_recv(m->self).v.i * 31
+    : (m->self_kind == SP_BM_SELF_RBVAL || m->self_kind == SP_BM_SELF_CLASS)
+      ? (uintptr_t)sp_bm_self_boxed(m).v.i * 31
+    : (uintptr_t)m->self * 31;
   /* a held or builtin Method hashes by its receiver alone: equal Methods may be
      held or typed and spell an alias differently, and neither side knows the
      other's name, so a name in the hash would split them */

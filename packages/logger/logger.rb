@@ -2,6 +2,8 @@
 # level filtering, progname, a formatter proc (or the default
 # "S, [time #pid] SEVERITY -- progname: message" line), blocks for lazy
 # messages, and IO / file-name / nil destinations.
+require "monitor"
+
 class Logger
   module Severity
     DEBUG = 0
@@ -39,13 +41,21 @@ class Logger
   end
 
   attr_accessor :progname, :formatter
-  attr_reader :level
+
+  # the level, or the current Fiber's override of it (#with_level)
+  def level
+    o = @mon.synchronize { @level_override[Fiber.current] }
+    o || @level
+  end
 
   def initialize(logdev = nil, shift_age = 0, shift_size = 1048576, level: DEBUG,
                  progname: nil, formatter: nil, datetime_format: nil)
     @logdev = nil
     @own = false
     @filename = nil
+    # as CRuby's LogDevice: one write at a time from several threads, and
+    # reentrant, so a device or formatter that logs again does not deadlock
+    @mon = Monitor.new
     case logdev
     when String
       @logdev = File.open(logdev.to_s, "a")
@@ -61,11 +71,35 @@ class Logger
     @default_formatter = Formatter.new
     @default_formatter.datetime_format = datetime_format
     @level = 0
+    @level_override = {}
     self.level = level
   end
 
   def level=(sev)
     @level = Logger.coerce_level(sev)
+  end
+  alias sev_threshold level
+  alias sev_threshold= level=
+
+  # The block runs with the level overridden to severity for the current
+  # Fiber only, as CRuby's: other threads and fibers keep theirs. As in
+  # CRuby, the Fiber keeps the level it had before the block as its override
+  # afterwards. The block's value is carried in a local, not left as the
+  # value of begin/ensure (see zlib.rb's GzipReader.open).
+  def with_level(severity)
+    key = Fiber.current
+    prev = level
+    sev = Logger.coerce_level(severity)
+    # the Hash is shared between threads: its reads and writes take the
+    # logger's monitor; the block runs outside it
+    @mon.synchronize { @level_override[key] = sev }
+    result = nil
+    begin
+      result = yield
+    ensure
+      @mon.synchronize { @level_override[key] = prev }
+    end
+    result
   end
 
   def self.coerce_level(sev)
@@ -89,11 +123,11 @@ class Logger
     @default_formatter.datetime_format
   end
 
-  def debug?; @level <= DEBUG; end
-  def info?; @level <= INFO; end
-  def warn?; @level <= WARN; end
-  def error?; @level <= ERROR; end
-  def fatal?; @level <= FATAL; end
+  def debug?; level <= DEBUG; end
+  def info?; level <= INFO; end
+  def warn?; level <= WARN; end
+  def error?; level <= ERROR; end
+  def fatal?; level <= FATAL; end
 
   def debug!; @level = DEBUG; end
   def info!; @level = INFO; end
@@ -103,7 +137,7 @@ class Logger
 
   def add(severity, message = nil, progname = nil, &block)
     severity = UNKNOWN if severity.nil?
-    return true if @logdev.nil? || severity < @level
+    return true if @logdev.nil? || severity < level
     progname = @progname if progname.nil?
     if message.nil?
       if block
@@ -119,7 +153,7 @@ class Logger
     else
       @default_formatter.call(label, Time.now, progname, message)
     end
-    @logdev.write(line)
+    write_dev(line)
     true
   end
   alias log add
@@ -132,34 +166,38 @@ class Logger
   def unknown(progname = nil, &block); add(UNKNOWN, nil, progname, &block); end
 
   def <<(msg)
-    @logdev.write(msg) if @logdev
+    write_dev(msg) if @logdev
   end
 
   # Without an argument a logger writing to a file it opened by name opens
   # that name again, as CRuby's does: the file may have been rotated away.
   def reopen(logdev = nil)
-    logdev = @filename if logdev.nil?
-    return self if @logdev.nil? || logdev.nil?
-
-    if logdev.is_a?(String)
-      new_logdev = File.open(logdev.to_s, "a")
-      new_logdev.sync = true
-      close if @own
-      @logdev = new_logdev
-      @own = true
-      @filename = logdev
-    else
-      close if @own
-      @logdev = logdev
-      @own = false
-      @filename = nil
+    @mon.synchronize do
+      logdev = @filename if logdev.nil?
+      unless @logdev.nil? || logdev.nil?
+        new_logdev = logdev
+        if logdev.is_a?(String)
+          new_logdev = File.open(logdev.to_s, "a")
+          new_logdev.sync = true
+        end
+        close if @own
+        @logdev = new_logdev
+        @own = logdev.is_a?(String)
+        @filename = @own ? logdev : nil
+      end
     end
     self
   end
 
   def close
-    @logdev.close if @logdev
+    @mon.synchronize { @logdev.close if @logdev }
   rescue StandardError
     nil
+  end
+
+  private
+
+  def write_dev(message)
+    @mon.synchronize { @logdev.write(message) }
   end
 end

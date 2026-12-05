@@ -1,6 +1,6 @@
 /* Compile-time values: what Ruby code the compiler runs ahead of time
- * computes -- a class body's macro call (the parse layer's sp_macro.c), a
- * loop over a constant table (sp_const_loop.c) -- and the operations on them
+ * computes -- a class body's macro call, a loop over a constant table, as
+ * the analysis runs them (ct_eval.c) -- and the operations on them
  * the evaluators share. nil, true, false, an Integer within 64 bits, a
  * String, a Symbol, and an Array of these.
  *
@@ -14,7 +14,7 @@
 
 #include <stddef.h>
 
-typedef enum { MV_UNDEF = 0, MV_NIL, MV_TRUE, MV_FALSE, MV_INT, MV_STR, MV_SYM, MV_ARR } MvKind;
+typedef enum { MV_UNDEF = 0, MV_NIL, MV_TRUE, MV_FALSE, MV_INT, MV_STR, MV_SYM, MV_ARR, MV_HASH } MvKind;
 
 /* A String is an object with an identity. frozen: the object is frozen.
    lit: a literal of the program made it -- frozen, it is the literal of its
@@ -22,8 +22,10 @@ typedef enum { MV_UNDEF = 0, MV_NIL, MV_TRUE, MV_FALSE, MV_INT, MV_STR, MV_SYM, 
    the program holds (a table's element). A String an operation answers is a
    new object, unfrozen and not a literal's; one that answers an object it
    holds (String#to_s, Array#first) answers that object. An Array's identity
-   is its storage (a); each Array literal run makes a new one. */
-typedef struct Mv { MvKind k; long long i; char *s; struct Mv *a; int n; int frozen, lit; } Mv;
+   is its storage (a); each Array literal run makes a new one. A Hash holds
+   its n pairs in a as 2n values, each key before its value, in insertion
+   order; its identity is its storage too. */
+typedef struct Mv { MvKind k; long long i; char *s; size_t slen; struct Mv *a; int n; int frozen, lit; } Mv;
 
 /* a growing NUL-terminated text */
 typedef struct MvBuf { char *p; size_t len, cap; } MvBuf;
@@ -36,6 +38,15 @@ Mv mv_undef(void);
 Mv mv_str(const char *s, size_t n, MvKind k);   /* a String or Symbol of those bytes */
 int mv_truthy(Mv v);
 int mv_eq(Mv a, Mv b);
+/* the value Hash h holds for key, 1 when it holds the key */
+int mv_hash_get(Mv h, Mv key, Mv *out);
+/* a Hash of n pairs with room for them (keys and values unset) */
+Mv mv_hash(int n);
+/* do a and b share an Array or Hash: one is the other, holds the other, or
+   both hold one (0 for a scalar) */
+int mv_shares(Mv a, Mv b);
+/* does Array or Hash v hold an Array or Hash (0 for a scalar) */
+int mv_holds_container(Mv v);
 
 /* `s` spells a Symbol that needs no quotes (`:name`, `:name?`) */
 int mv_sym_plain(const char *s);
@@ -44,7 +55,6 @@ int mv_ascii(const char *s);
 
 void mv_to_s(Mv v, MvBuf *b);
 /* `s` as a double-quoted Ruby literal that reads back as the same bytes */
-void mv_quote(const char *s, MvBuf *b);
 /* v as Ruby source that reads back as v */
 void mv_inspect(Mv v, MvBuf *b);
 /* does mv_inspect spell v exactly as CRuby's inspect does? */
@@ -59,7 +69,6 @@ typedef struct { int lit; char set[256]; int plus; const char *text; size_t tn; 
    those (`pt` points into the source) */
 int mv_pat_regexp(const char *p, const char *e, MvPat *pt);
 /* the length of a match of pt at s (0: none) */
-size_t mv_pat_at(const MvPat *pt, const char *s);
 
 /* ---- the methods an evaluator runs on a value, each answering as CRuby
    does or 0 (not known here) */

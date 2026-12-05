@@ -46,6 +46,8 @@ typedef struct sp_thread {
   sp_RbVal          arg;         /* Thread.new(arg) -> the block's first param, on first run */
   sp_RbVal          retval;      /* block result (copied from fiber->yielded_value at death) */
   sp_RbVal          name;        /* #name / #name= (a string or nil) */
+  struct sp_mutex **held;        /* the Mutexes it holds, released at its death as CRuby's are */
+  int               nheld, held_cap;
   int               priority;    /* #priority: -3..3, a hint as in CRuby; inherited at spawn */
   const char       *birth_file;  /* creation site for #inspect (#3126); rodata */
   sp_int           birth_line;
@@ -54,10 +56,14 @@ typedef struct sp_thread {
   const char       *exc_cls, *exc_msg;
   void             *exc_obj;
   unsigned char     report_on_exception;
+  unsigned char     abort_on_exception;
   unsigned char     off_cpu;     /* set by the worker once this thread has fully switched off its
                                     stack; a waker may only enqueue it once off_cpu, otherwise it
                                     could be run on a second worker mid-context-switch */
   unsigned char     wake_pending; /* a wake arrived while still on-cpu; the worker enqueues it */
+  unsigned char     wait_span;   /* inside a wait Ruby sees as one sleep that the runtime
+                                    makes of several parks (sp_sched_wait_span: a FIFO's
+                                    open), so #status answers "sleep" between them too */
   unsigned char     internal;    /* the runtime's own (the trap thread, lib/sp_cold.c): left out
                                     of Thread.list, as CRuby has no such Ruby thread */
   unsigned char     repark_front;  /* next sp_sched_block puts this thread at the HEAD of the wait
@@ -65,11 +71,17 @@ typedef struct sp_thread {
                                       its place in the arrival order */
   unsigned char     preempt_request; /* sysmon set this thread over its timeslice; it yields at its
                                         next safepoint poll (cooperative preemption, §5) */
-  short             home_wid;      /* worker this thread FIRST ran on, -1 before its first run.
+  unsigned char     in_trap;     /* the depth of trap procs this thread runs (sp_trap_call):
+                                    Mutex#lock raises ThreadError inside one, as CRuby's does */
+  short             home_wid;      /* worker this thread is pinned to: the one it first ran on,
+                                      or the one sched_place_unstarted queued it on (`placed`);
+                                      -1 while it may run anywhere.
                                       A started green thread is pinned there: its live C frames
                                       hold compiler-cached addresses of that worker's __thread
                                       data (GC shadow stack, exception stack, ...), so resuming
                                       it on another worker corrupts both workers' TLS. */
+  unsigned char     placed;        /* queued on home_wid by placement and not yet run: a worker
+                                      going into a blocking call gives it back (sched_unplace_locked) */
   double            readied_at;  /* SPINEL_SCHED_STATS=2: when it was last put on a run queue */
   struct sp_thread *rq_next;     /* run-queue link while RUNNABLE */
   struct sp_thread *joiners;     /* threads parked in #join/#value on this one */
@@ -184,11 +196,20 @@ int        sp_sched_wait_io_timeout(int fd, short events, double timeout_s);
 int        sp_sched_wait_io_unless(int fd, short events, const unsigned char *cancel);
 int        sp_sched_wait_io_timeout_unless(int fd, short events, double timeout_s, const unsigned char *cancel);
 sp_thread *sp_Thread_current(void);       /* Thread.current */
+/* Mark the current thread as inside one wait (on != 0) or out of it: a wait
+   the runtime makes of several timed parks and re-polls answers #status
+   "sleep" even while the thread is awake between them, as CRuby's thread is
+   asleep for the whole blocking call. */
+void sp_sched_wait_span(int on);
 sp_bool   sp_Thread_alive(sp_thread *t); /* #alive? */
 sp_bool   sp_Thread_set_report_default(sp_bool v);  /* Thread.report_on_exception= */
 sp_bool   sp_Thread_get_report_default(void);        /* Thread.report_on_exception */
 sp_bool   sp_Thread_set_report(sp_thread *t, sp_bool v); /* #report_on_exception= */
 sp_bool   sp_Thread_get_report(sp_thread *t);            /* #report_on_exception */
+sp_bool   sp_Thread_set_abort_default(sp_bool v);   /* Thread.abort_on_exception= */
+sp_bool   sp_Thread_get_abort_default(void);         /* Thread.abort_on_exception */
+sp_bool   sp_Thread_set_abort(sp_thread *t, sp_bool v);  /* #abort_on_exception= */
+sp_bool   sp_Thread_get_abort(sp_thread *t);             /* #abort_on_exception */
 sp_thread *sp_Thread_main(void);          /* Thread.main */
 sp_int    sp_Thread_list_count(void);     /* Thread.list (built by the TU) */
 sp_thread *sp_Thread_list_at(sp_int i);
@@ -299,6 +320,8 @@ sp_RbVal   sp_Queue_pop_timeout(sp_queue *q, double seconds); /* nil on timeout 
 sp_int    sp_Queue_size(sp_queue *q);              /* #size / #length */
 sp_bool   sp_Queue_empty(sp_queue *q);             /* #empty? */
 sp_int    sp_Queue_max(sp_queue *q);               /* SizedQueue#max */
+sp_int    sp_Queue_set_max(sp_queue *q, sp_int max);   /* SizedQueue#max= */
+void      sp_Queue_max_writable(sp_queue *q);   /* raises for a plain Queue */
 void       sp_Queue_close(sp_queue *q);             /* #close */
 sp_bool   sp_Queue_closed(sp_queue *q);            /* #closed? */
 sp_int    sp_Queue_num_waiting(sp_queue *q);       /* #num_waiting */
@@ -309,6 +332,7 @@ void       sp_Queue_clear(sp_queue *q);             /* #clear */
  * GC scan over its owner/waiter pointers. */
 typedef struct sp_mutex {
   struct sp_thread *owner;     /* NULL = unlocked */
+  _Alignas(8) unsigned long long owner_fiber; /* the uid of owner's Fiber that holds it: owned? is per Fiber, as CRuby's */
   struct sp_thread *waiters;   /* threads blocked in #lock */
   /* Monitor is a REENTRANT mutex, and that is the whole reason it exists:
      `m.synchronize { m.synchronize { } }` is the ordinary way to write a
@@ -330,7 +354,10 @@ sp_mutex  *sp_Monitor_new(void);              /* a Mutex with reentrancy on */
 const char *sp_Mutex_class_name(sp_mutex *m); /* "Monitor" or "Thread::Mutex" */
 const char *sp_Queue_class_name(sp_queue *q);  /* "Thread::SizedQueue" or "Thread::Queue" */
 void       sp_Mutex_lock(sp_mutex *m);
+void       sp_sched_trap_enter(void);   /* sp_trap_call runs a trap proc */
+void       sp_sched_trap_leave(void);
 void       sp_Mutex_unlock(sp_mutex *m);
+void       sp_Monitor_exit(sp_mutex *m);   /* Monitor#exit: raises for a non-owner Fiber */
 sp_RbVal   sp_Mutex_sleep(sp_mutex *m, int has_timeout, double timeout);  /* #sleep / #sleep(t) */
 sp_bool   sp_Mutex_try_lock(sp_mutex *m);   /* #try_lock: true if acquired */
 sp_bool   sp_Mutex_locked(sp_mutex *m);     /* #locked? */

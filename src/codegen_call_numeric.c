@@ -14,7 +14,7 @@
    which the Integer conversion takes): any other kind is boxed for
    sp_rational_digits, which raises CRuby's "not an integer" for it. */
 static int rat_digits_plain(Compiler *c, int node) {
-  TyKind t = comp_ntype(c, node);
+  TyKind t = repr_of(c, node).as_ty;
   return (t == TY_INT && !node_is_oint(c, node)) || t == TY_BIGINT;
 }
 
@@ -153,7 +153,7 @@ int emit_call_bigint_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, cons
     if ((is_bounded_int_step(name)) && argc == 1 &&
         nt_ref(nt, id, "block") < 0) {
       int up = sp_streq(name, "upto");
-      int en = comp_ntype(c, id) == TY_ENUMERATOR;
+      int en = repr_of(c, id).as_ty == TY_ENUMERATOR;
       int tr = ++g_tmp, tl = ++g_tmp;
       buf_printf(b, "({ sp_Bigint *_t%d = %s; SP_GC_ROOT(_t%d); sp_Bigint *_t%d = ", tr, r, tr, tl);
       Repr ar = repr_of(c, argv[0]);
@@ -470,7 +470,7 @@ int emit_call_bigint_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, cons
        one through sp_bigint_powmod_big and raises pow's own TypeError for the
        rest; converting it to a word raised RangeError for a Bignum. */
     if (sp_streq(name, "pow") && argc == 2 &&
-        (comp_ntype(c, argv[0]) != TY_INT || repr_of(c, argv[0]).big || repr_of(c, argv[0]).kind == RK_BOXED ||
+        (repr_of(c, argv[0]).as_ty != TY_INT || repr_of(c, argv[0]).big || repr_of(c, argv[0]).kind == RK_BOXED ||
          (node_is_oint(c, argv[0]) && nullable_int_value(c, argv[0])))) {
       buf_printf(b, "sp_bigint_powmod_arg(%s, ", r); emit_boxed(c, argv[0], b); buf_puts(b, ", ");
       emit_bigint_operand(c, argv[1], b); buf_puts(b, ")");
@@ -648,7 +648,7 @@ int emit_call_iter_expr_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, c
   /* ...and where the blockless form is not kept as its Range for the call
      on it (an_int_step_range_chain), the Enumerator CRuby answers, over the
      same Integers, with the receiver read once */
-  if (recv >= 0 && nt_ref(nt, id, "block") < 0 && comp_ntype(c, id) == TY_ENUMERATOR &&
+  if (recv >= 0 && nt_ref(nt, id, "block") < 0 && repr_of(c, id).as_ty == TY_ENUMERATOR &&
       int_or_boxed_operand(c, recv) &&
       ((sp_streq(name, "times") && argc == 0) || (is_bounded_int_step(name) && argc == 1))) {
     int tr = ++g_tmp;
@@ -668,6 +668,14 @@ int emit_call_iter_expr_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, c
       if (up) buf_printf(b, "; sp_int_step_enum((sp_Range){ .first = _t%d, .last = sp_flt_range_bound(_t%d, 1), .excl = 0 }", tr, tl);
       else buf_printf(b, "; sp_int_step_enum(sp_range_new_step(_t%d, sp_flt_range_bound(_t%d, 0), 0, -1LL)", tr, tl);
       buf_printf(b, ", _t%d, \"%s\", sp_box_float(_t%d)); })", tr, name, tl);
+    }
+    else if (ty_never_compares_int(repr_of(c, argv[0]).as_ty)) {
+      /* a limit that never compares with an Integer (a String in a local):
+         the Enumerator raises the comparison's ArgumentError when walked,
+         where the limit was read as an offset */
+      int tv = ++g_tmp;
+      buf_printf(b, "sp_RbVal _t%d = ", tv); emit_boxed(c, argv[0], b);
+      buf_printf(b, "; (void)_t%d; sp_enum_int_cmp_raise_lazy(_t%d); })", tr, tv);
     }
     else if (boxed_or_big_operand(c, argv[0])) {
       /* a boxed or Bignum limit is labeled as it is, and bounds the walk by
@@ -697,9 +705,10 @@ int emit_call_iter_expr_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, c
       buf_puts(b, "(sp_Range){ .first = 0, .last = "); emit_int_recv_named(c, recv, name, b); buf_puts(b, ", .excl = 1 }");
       return 1;
     }
-    /* a boxed or Bignum limit is read by its kind (sp_int_step_range) */
+    /* a boxed or Bignum limit is read by its kind (sp_int_step_range), as
+       is one that never compares with an Integer */
     if ((sp_streq(name, "upto") || sp_streq(name, "downto")) && argc == 1 &&
-        boxed_or_big_operand(c, argv[0])) {
+        (boxed_or_big_operand(c, argv[0]) || ty_never_compares_int(repr_of(c, argv[0]).as_ty))) {
       int up = sp_streq(name, "upto");
       buf_puts(b, "sp_int_step_range(");
       if (up) emit_upto_recv(c, recv, argv[0], b); else emit_int_recv_named(c, recv, name, b);
@@ -751,7 +760,7 @@ void emit_rationalize_eps_raise(Compiler *c, int arg, Buf *b) {
 void emit_rationalize_eps_float(Compiler *c, int arg, TyKind et, Buf *b) {
   if (et == TY_RATIONAL) { buf_puts(b, "sp_rational_to_f("); emit_expr(c, arg, b); buf_puts(b, ")"); }
   else if (et == TY_COMPLEX) { buf_puts(b, "sp_complex_abs("); emit_expr(c, arg, b); buf_puts(b, ")"); }
-  else if (et == TY_POLY || et == TY_UNKNOWN) {
+  else if (ty_is_untyped(et)) {
     int t = ++g_tmp;
     buf_puts(b, "({ "); t = hold_operand(c, arg, TY_POLY, 1, t, 1, " ", b);
     buf_printf(b, "sp_poly_to_f_with_rational(sp_poly_abs(_t%d)); })", t);
@@ -789,8 +798,7 @@ int emit_op_float_rationalize(Compiler *c, const BopCtx *x, Buf *b) {
 /* The keyword is structural, so the Range row delegates its emission here. */
 int emit_op_range_clone(Compiler *c, const BopCtx *x, Buf *b) {
   const NodeTable *nt = c->nt;
-  int args = nt_ref(nt, x->id, "arguments"), argc = 0;
-  const int *argv = nt_arr(nt, args, "arguments", &argc);
+  int argc; const int *argv = nt_call_args(nt, x->id, &argc);
   if (!argv || argc != 1) return 0;
   if (nt_kind(nt, argv[0]) != NK_KeywordHashNode) return 0;
   int fv = kwh_lookup(nt, argv[0], "freeze");
@@ -808,7 +816,7 @@ int emit_op_range_clone(Compiler *c, const BopCtx *x, Buf *b) {
 int emit_op_range_freeze(Compiler *c, const BopCtx *x, Buf *b) {
   int t = ++g_tmp;
   int rk = nt_kind(c->nt, x->recv);
-  if (rk == NK_ConstantReadNode || rk == NK_ConstantPathNode) {
+  if (nt_is_const_ref_kind(rk)) {
     buf_printf(b, "({ %s *_t%d = ", c_type_name(x->rt), t);
     emit_constant_slot(c, x->recv, b);
     buf_printf(b, "; _t%d->unfrozen = 0; *_t%d; })", t, t);
@@ -817,7 +825,7 @@ int emit_op_range_freeze(Compiler *c, const BopCtx *x, Buf *b) {
   buf_printf(b, "({ %s _t%d = ", c_type_name(x->rt), t);
   emit_expr(c, x->recv, b);
   buf_printf(b, "; _t%d.unfrozen = 0; ", t);
-  if (rk == NK_LocalVariableReadNode || rk == NK_InstanceVariableReadNode ||
+  if (nt_is_lvar_or_ivar_read_kind(rk) ||
       rk == NK_ClassVariableReadNode || rk == NK_GlobalVariableReadNode) {
     emit_slot_expr(c, x->recv, b); buf_printf(b, " = _t%d; ", t);
   }

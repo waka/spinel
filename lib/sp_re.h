@@ -3,7 +3,7 @@
 /* sp_re.h -- regexp wrappers + MatchData, compiled once in lib/sp_re.c.
  *
  * The regexp ENGINE (re_compile / spinel_re_exec / re_free) is the separate
- * build/regexp/*.o library; this layer is spinel's Ruby-facing surface
+ * build/regexp/ library; this layer is spinel's Ruby-facing surface
  * (Regexp#match, gsub/sub/scan/split, the $~/$1.. match registers, and
  * MatchData). The match-register globals are per-process singletons: the
  * generated TU reads them directly for $&/$1.. (codegen_expr.c) and marks
@@ -20,11 +20,15 @@
 /* The engine's internal flag bits. re_internal.h is the port island's own
    header and is not included here, so the three this side reads are named
    again; sp_re_raw_flags() answers a pattern's set. */
-#define SP_RE_F_IGNORECASE 1
-#define SP_RE_F_DOTALL     4   /* Ruby's /m: dot matches newline */
-#define SP_RE_F_EXTENDED   8
+#define SP_RE_F_IGNORECASE    1
+#define SP_RE_F_DOTALL        4   /* Ruby's /m: dot matches newline */
+#define SP_RE_F_EXTENDED      8
+#define SP_RE_F_FIXEDENCODING 16
+#define SP_RE_F_NOENCODING    32
+#define SP_RE_F_ENC_EUCJP     64
+#define SP_RE_F_ENC_SJIS      128
 
-/* ---- regexp engine ABI (implemented in build/regexp/*.o) ---- */
+/* ---- regexp engine ABI (implemented in build/regexp/) ---- */
 typedef struct mrb_regexp_pattern mrb_regexp_pattern;
 mrb_regexp_pattern* re_compile(const char *pattern, int64_t len, uint32_t flags);
 void re_free(mrb_regexp_pattern *pat);
@@ -136,6 +140,8 @@ sp_bool sp_re_src_linear_time(const char *src);   /* Regexp.linear_time? on a so
 const char *sp_re_inspect_str(void *pat);
 const char *sp_re_to_s_str(void *pat);
 sp_int sp_re_options(void *pat);
+sp_bool sp_re_fixed_encoding_p(void *pat);
+int sp_re_encoding_kind(void *pat);
 sp_int sp_re_hash(void *pat);
 sp_bool sp_re_eq(void *a, void *b);
 sp_bool sp_re_casefold_p(void *pat);

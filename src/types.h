@@ -7,6 +7,7 @@
  */
 #ifndef SPINEL_TYPES_H
 #define SPINEL_TYPES_H
+#include <stddef.h>
 
 /* Fast equality for short strings. The iterated analysis/codegen passes compare
    huge numbers of short keys / type names / method names; glibc's strcmp
@@ -75,16 +76,19 @@ enum {
   PF_SRANGE = 1 << 8,  /* TY_STR_RANGE */
   PF_RANDOM = 1 << 9,  /* TY_RANDOM */
   PF_TRANGE = 1 << 10, /* TY_TIME_RANGE: a Range of Times (step with a block) */
-  PF_OWNERS = 0x7ff,
-  PF_MUT      = 1 << 11,  /* mutates the receiver: the result is written back through the box */
-  PF_STR_BANG = 1 << 12, /* String value-form bang: re-enter the plain name, nil when unchanged */
-  PF_STR_SELF = 1 << 13, /* ... but a bang that answers self (succ!/next!): never nil */
-  PF_ARGS_OWN = 1 << 14, /* the arguments must be of the owner's own kind (concat) */
-  PF_VAL_SELF = 1 << 15, /* a mutator whose value is the receiver: the box itself, or for a String the box its variable holds after the write */
-  PF_SAME_OK  = 1 << 17, /* ... and contents that are the receiver's own mean no write, so no frozen check (scrub!) */
-  PF_ENC      = 1 << 18, /* ... and the new contents carry the result's encoding, which a shared handle takes, binary or text (bytesplice) */
-  PF_STR_TYPED = 1 << 19, /* a String bang for a receiver known to be a String (ty_str_typed_bang_flags), whose row is the mutator kind's for a boxed receiver (reverse!, scrub!); PF_STR_SELF on it says it answers self, PF_SAME_OK that an unchanged String is no write */
-  PF_LAST     = 1 << 16  /* answers only once no poly-receiver emitter of its own has claimed the name */
+  PF_ORANGE = 1 << 11, /* TY_OBJ_RANGE: a Range of the program's objects (step with a block) */
+  PF_OWNERS = 0xfff,
+  PF_MUT      = 1 << 12,  /* mutates the receiver: the result is written back through the box */
+  PF_STR_BANG = 1 << 13, /* String value-form bang: re-enter the plain name, nil when unchanged */
+  PF_STR_SELF = 1 << 14, /* ... but a bang that answers self (succ!/next!): never nil */
+  PF_ARGS_OWN = 1 << 15, /* the arguments must be of the owner's own kind (concat) */
+  PF_VAL_SELF = 1 << 16, /* a mutator whose value is the receiver: the box itself, or for a String the box its variable holds after the write */
+  PF_SAME_OK  = 1 << 18, /* ... and contents that are the receiver's own mean no write, so no frozen check (scrub!) */
+  PF_ENC      = 1 << 19, /* ... and the new contents carry the result's encoding, which a shared handle takes, binary or text (bytesplice) */
+  PF_STR_TYPED = 1 << 20, /* a String bang for a receiver known to be a String (ty_str_typed_bang_flags), whose row is the mutator kind's for a boxed receiver (reverse!, scrub!); PF_STR_SELF on it says it answers self, PF_SAME_OK that an unchanged String is no write */
+  PF_SPREAD   = 1 << 21, /* the owner's typed emitter takes a splat's operand list too (concat, prepend, merge): a call that spreads one re-enters it */
+  PF_SPREAD_ONLY = 1 << 22, /* ... a row for that call alone: a plain one keeps the boxed arm it has (merge) */
+  PF_LAST     = 1 << 17  /* answers only once no poly-receiver emitter of its own has claimed the name */
 };
 typedef struct {
   const char *name;
@@ -125,9 +129,6 @@ typedef enum {
   TY_BIGINT,       /* arbitrary-precision integer (sp_Bigint *) */
   TY_FLOAT,
   TY_STRING,
-  TY_STRBUF,       /* a mutable string (sp_String *); a storage refinement of
-                      TY_STRING used for locals repeatedly appended via `<<`.
-                      Demoted to TY_STRING on read, so it never escapes. */
   TY_SYMBOL,
   TY_BOOL,
   TY_RANGE,
@@ -208,6 +209,7 @@ static inline TyKind ty_poly_face_kind(unsigned owner) {
     case PF_SRANGE: return TY_STR_RANGE;
     case PF_RANDOM: return TY_RANDOM;
     case PF_TRANGE: return TY_TIME_RANGE;
+    case PF_ORANGE: return TY_OBJ_RANGE;
   }
   return TY_UNKNOWN;
 }
@@ -215,8 +217,23 @@ static inline TyKind ty_poly_face_kind(unsigned owner) {
 const char *ty_name(TyKind t);         /* legacy string tag, for diagnostics */
 int ty_builtin_ivar_less(TyKind t);    /* a builtin value that lays out no ivars */
 int ty_bivar_keyed(TyKind t);          /* ...whose ivars the runtime's map can hold */
-int ty_is_numeric(TyKind t);           /* INT or FLOAT */
+int ty_is_numeric(TyKind t);           /* INT, BIGINT, or FLOAT */
+int ty_is_string(TyKind t);            /* a String of either face: STRING or STRBUF */
+static inline int ty_is_int_or_float(TyKind t)       { return t == TY_INT || t == TY_FLOAT; }
+static inline int ty_is_untyped(TyKind t)            { return t == TY_POLY || t == TY_UNKNOWN; }
+static inline int ty_is_nil_or_void(TyKind t)        { return t == TY_NIL || t == TY_VOID; }
+static inline int ty_is_unknown_or_void(TyKind t)    { return t == TY_UNKNOWN || t == TY_VOID; }
+static inline int ty_is_nil_void_or_unknown(TyKind t){ return t == TY_NIL || t == TY_UNKNOWN || t == TY_VOID; }
+static inline int ty_is_num_array(TyKind t)          { return t == TY_INT_ARRAY || t == TY_FLOAT_ARRAY; }
+static inline int ty_is_prim_array(TyKind t)         { return t == TY_INT_ARRAY || t == TY_FLOAT_ARRAY || t == TY_STR_ARRAY; }
 int ty_never_callable(TyKind t);       /* kind can never answer #call */
+int ty_never_compares_int(TyKind t);   /* kind never compares with an Integer */
+/* The runtime check (sp_slot_*_ck) through which a slot of kind t takes a
+   boxed value: one of its kind or nil is stored, any other raises; NULL
+   for a kind that has none. Read by the emitter's store and by the
+   inference, which keeps such a slot typed where a boxed value is
+   destructured into it. */
+const char *ty_slot_check_fn(TyKind t);
 TyKind ty_promote_numeric(TyKind a, TyKind b); /* fold-accumulator numeric promotion */
 /* Can a seeded fold (sum(seed), inject(seed, :op)) keep the element's C type?
    Ruby's accumulator is the SEED's object and every step is the seed's own
@@ -373,6 +390,7 @@ static inline TyKind ty_poly_handle_face(const char *nm) {
     static const char *const ENUMERATOR[] = { "next_values", "peek_values", "with_index", 0 };
     for (int i = 0; ENUMERATOR[i]; i++) if (sp_streq(nm, ENUMERATOR[i])) return TY_ENUMERATOR;
   }
+  if (sp_streq(nm, "fixed_encoding?")) return TY_REGEX;
   return TY_UNKNOWN;
 }
 /* The same, for a call passing `argc` arguments: the zero-argument names
@@ -384,9 +402,11 @@ static inline TyKind ty_poly_handle_face_args(const char *nm, int argc) {
   if (argc == 0) return ty_poly_handle_face(nm);
   static const struct { const char *nm; TyKind k; int lo, hi; } ARGS[] = {
     { "begin", TY_MATCHDATA, 1, 1 }, { "end", TY_MATCHDATA, 1, 1 },
+    { "bytebegin", TY_MATCHDATA, 1, 1 }, { "byteend", TY_MATCHDATA, 1, 1 },
     { "offset", TY_MATCHDATA, 1, 1 }, { "byteoffset", TY_MATCHDATA, 1, 1 },
     { "match_length", TY_MATCHDATA, 1, 1 },
     { "with_index", TY_ENUMERATOR, 1, 1 },
+    { "feed", TY_ENUMERATOR, 1, 1 },
     { 0, TY_UNKNOWN, 0, 0 } };
   for (int i = 0; ARGS[i].nm; i++)
     if (sp_streq(nm, ARGS[i].nm) && argc >= ARGS[i].lo && argc <= ARGS[i].hi) return ARGS[i].k;
@@ -456,7 +476,7 @@ static inline const TyTraits *ty_traits_of(TyKind t) {
    a builtin kind whose row has a box, a String of either face, a user
    object or an object array. An unsettled kind (TY_UNKNOWN) cannot. */
 static inline int ty_boxable(TyKind t) {
-  if (t == TY_STRING || t == TY_STRBUF) return 1;
+  if (ty_is_string(t)) return 1;
   const TyTraits *tr = ty_traits_of(t);
   if (tr) return tr->box_text != 0;
   return ty_is_object(t) || ty_is_obj_array(t);
@@ -473,5 +493,19 @@ static inline int ty_is_builtin_ptr(TyKind t) {
   int n = 0; while (tr->ctype[n]) n++;
   return n > 0 && tr->ctype[n - 1] == '*';
 }
+
+/* Checked compiler allocators: exit(1) with an OOM message on allocation failure. */
+void *sp_xmalloc(size_t n);
+void *sp_xcalloc(size_t n, size_t sz);
+void *sp_xrealloc(void *ptr, size_t n);
+char *sp_xstrdup(const char *s);
+void *sp_vec_grow(void *ptr, int *cap, int need, int init, size_t elem_sz);
+
+/* Ensure dynamic array `arr` (capacity `cap`) has room for `need` elements,
+   doubling from `init` via sp_xrealloc. */
+#define SP_VEC_ENSURE(arr, cap, need, init) do { \
+  int _sp_need = (need); \
+  if (_sp_need > (cap)) (arr) = sp_vec_grow((arr), &(cap), _sp_need, (init), sizeof(*(arr))); \
+} while (0)
 
 #endif

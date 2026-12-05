@@ -32,6 +32,10 @@ int sp_gc_obj_budget_mode = 2;
 size_t sp_gc_obj_alpha1024 = 1024;
 /* Hold the object heap's collection budget at its floor. */
 int sp_gc_obj_budget_fixed = 0;
+/* SPINEL_GC_HEADROOM_KB: the most the adaptive threshold adds to the bytes
+   that survived a collection. 0, the default, leaves it at twice the
+   survivors. Scaled by the worker pool as the floor is. */
+static size_t sp_gc_headroom = 0;
 
 const char sp_str_empty_data[] = "\xff";
 /* nil.to_s, true.to_s and false.to_s answer FROZEN Strings in CRuby: a
@@ -57,8 +61,11 @@ SP_TLS int sp_ffi_bin_len = 0;   /* see sp_alloc.h: byte count for :binstr / :cb
 
 /* Object-heap collection threshold (was per-TU static in spinel_rt.h; now
    shared so sp_gc_alloc can live in sp_alloc.h and lib TUs allocate too). */
-size_t sp_gc_threshold = 256 * 1024;
-size_t sp_gc_threshold_init = 256 * 1024;
+#ifndef SP_GC_THRESHOLD_INIT
+#define SP_GC_THRESHOLD_INIT (256 * 1024)
+#endif
+size_t sp_gc_threshold = SP_GC_THRESHOLD_INIT;
+size_t sp_gc_threshold_init = SP_GC_THRESHOLD_INIT;
 int sp_gc_stress_checked = 0;
 /* Stress pins the threshold instead of merely seeding it: the retunes float
    the trigger to live*4 with the base as a FLOOR, so on any program whose
@@ -118,6 +125,9 @@ static void sp_alloc_floor_from_env(const char *name) {
 void sp_alloc_floors_from_env(void) {
   sp_alloc_floor_from_env("SPINEL_GC_THRESHOLD_KB");
   sp_alloc_floor_from_env("SPINEL_GC_THRESHOLD_OBJ_KB");
+  { const char *h = getenv("SPINEL_GC_HEADROOM_KB");
+    long v = (h && *h) ? atol(h) : 0;
+    sp_gc_headroom = v > 0 ? (size_t)v * 1024 : 0; }
   /* Level 2 overrides either floor and the allocator's one-shot check. */
   { const char *st = getenv("SPINEL_GC_STRESS");
     if (st && atoi(st) >= 2) {
@@ -136,6 +146,7 @@ void sp_alloc_worker_tune(int workers) {
   if (workers > SP_MAX_WORKERS) workers = SP_MAX_WORKERS;
   if (workers == 1) return;
   sp_gc_threshold_init *= (size_t)workers;
+  sp_gc_headroom *= (size_t)workers;
   /* Raise the CURRENT threshold to the new base, do not multiply it. The cost
      budgeted above -- N * 256 KB retained between collections -- is what the
      multiply costs when it lands on the base, which is where it lands for a
@@ -289,6 +300,19 @@ void sp_gc_retune_object(size_t before) {
   size_t freed = before > live ? before - live : 0;
 
   size_t next = sp_gc_sat_mul(freed < before / 4 ? before : live, 2);
+  /* Twice the survivors is headroom equal to the live set: a program that
+     holds 600 MB collects at 1.2 GB however little it allocates between
+     collections. With SPINEL_GC_HEADROOM_KB set, the threshold is the
+     survivors plus at most that much. Counted from the survivors on a sweep
+     that freed little too: counted from the bytes before it, each such sweep
+     would add the headroom again, until a quarter of the heap was garbage.
+     An upper bound whatever the live set: with fewer survivors than the
+     headroom, a sweep that freed little still doubled the bytes before it,
+     more than the headroom past the survivors. */
+  if (sp_gc_headroom) {
+    size_t cap = live + (sp_gc_headroom < (size_t)-1 - live ? sp_gc_headroom : (size_t)-1 - live);
+    if (next > cap) next = cap;
+  }
   sp_gc_threshold = next < sp_gc_threshold_init ? sp_gc_threshold_init : next;
 }
 /* The collector the allocation triggers call. A program built with
@@ -354,7 +378,11 @@ int sp_gc_collection_wanted(void) {
    sp_cold.o, and what it needs, into a C extension's link on macOS. */
 volatile int sp_sig_pending_flag;
 volatile int sp_gc_poll_due;
+extern int (*sp_stack_headroom_low_fn)(void);   /* lib/sp_slab.c, set by sp_fiber_fault_arm */
+extern void (*sp_stack_too_deep_fn)(void);
 void *sp_gc_alloc_nogc(size_t sz, void (*fin)(void *), void (*scn)(void *)) {
+  /* as the slow paths of sp_slab.c: raise ahead of malloc with stack to spare */
+  if (SP_EXPECT(sp_stack_headroom_low_fn && sp_stack_headroom_low_fn(), 0)) sp_stack_too_deep_fn();
   size_t need = sizeof(sp_gc_hdr) + sz;
   sp_gc_hdr *h = (sp_gc_hdr *)sp_slab_alloc(need);
   h->finalize = fin; h->scan = scn; h->size = need; h->marked = 0; h->old = 0; h->dirty = 0;
@@ -452,10 +480,18 @@ SP_CONSTRUCTOR static void sp_alloc_install_hooks(void) {
    with no locale dependency (pure integer arithmetic; see sp_dtoa.c); the
    fixed vs scientific layout is Ruby's Float#to_s rule (which differs from
    %g's), preserved from the previous strtod-probe implementation. */
+/* (a fixed text as a String, its length set: one left unset read as empty
+   where the String was appended to, `0.0.to_s << "a"`) */
+static const char *sp_float_text(const char *t, size_t n) {
+  char *r = sp_str_alloc_raw(n + 1);
+  memcpy(r, t, n + 1);
+  sp_str_set_len(r, n);
+  return r;
+}
 const char *sp_float_to_s(sp_float f) {
-  if(f!=f){char*r=sp_str_alloc_raw(4);r[0]='N';r[1]='a';r[2]='N';r[3]=0;return r;}
-  if(f==HUGE_VAL||f==-HUGE_VAL){if(f<0){char*r=sp_str_alloc_raw(10);memcpy(r,"-Infinity",10);return r;}char*r=sp_str_alloc_raw(9);memcpy(r,"Infinity",9);return r;}
-  if(f==0.0){if(signbit(f)){char*r=sp_str_alloc_raw(5);memcpy(r,"-0.0",5);return r;}char*r=sp_str_alloc_raw(4);memcpy(r,"0.0",4);return r;}
+  if(f!=f)return sp_float_text("NaN",3);
+  if(f==HUGE_VAL||f==-HUGE_VAL)return f<0?sp_float_text("-Infinity",9):sp_float_text("Infinity",8);
+  if(f==0.0)return signbit(f)?sp_float_text("-0.0",4):sp_float_text("0.0",3);
   int neg = signbit(f);
   char digits[32]; int dlen;
   int exp = sp_float_shortest(neg ? -f : f, digits, &dlen);
@@ -1034,3 +1070,43 @@ SP_CONSTRUCTOR static void sp_alloc_report_boot(void) {
   }
 }
 #endif /* !SP_NO_ALLOC_REPORT */
+
+/* Out-of-line PolyArray GC/growth helpers (declared in sp_alloc.h). Keeping
+   one extern definition avoids duplicating these in every archive object and
+   gives sp_PolyArray_scan a single canonical address across TUs for
+   --alloc-report. */
+void sp_PolyArray_scan(void *p) {
+  sp_PolyArray *a = (sp_PolyArray *)p;
+  for (sp_int i = 0; i < a->len; i++) sp_mark_rbval(a->data[i]);
+}
+
+void sp_PolyArray_fin(void *p) {
+  sp_PolyArray *a = (sp_PolyArray *)p;
+  if (SP_ARR_BUF(a) == a->inl) return;
+  sp_gc_hdr *h = (sp_gc_hdr *)((char *)a - sizeof(sp_gc_hdr));
+  sp_gc_bytes_sub(sizeof(sp_RbVal) * SP_ARR_BUF_CAP(a));
+  h->size -= sizeof(sp_RbVal) * SP_ARR_BUF_CAP(a);
+  sp_pl_free(SP_ARR_BUF(a));
+}
+
+SP_NOINLINE void sp_PolyArray_grow_to(sp_PolyArray *a, sp_int nc) {
+  sp_gc_hdr *h = (sp_gc_hdr *)((char *)a - sizeof(sp_gc_hdr));
+  if ((uintmax_t)nc > SIZE_MAX / sizeof(sp_RbVal)) sp_oom_die();
+  if (a->data == a->inl) {
+    sp_RbVal *nd = (sp_RbVal *)sp_pl_alloc(sizeof(sp_RbVal) * (size_t)nc);
+    memcpy(nd, a->inl, sizeof(sp_RbVal) * (size_t)a->len);
+    a->data = nd;
+    if (!h->finalize) { h->finalize = sp_PolyArray_fin; sp_slab_set_fin(h); }
+  }
+  else {
+    sp_gc_bytes_sub(sizeof(sp_RbVal) * a->cap); h->size -= sizeof(sp_RbVal) * a->cap;
+    a->data = (sp_RbVal *)sp_pl_realloc(a->data, sizeof(sp_RbVal) * (size_t)nc);
+  }
+  a->cap = nc;
+  h->size += sizeof(sp_RbVal) * a->cap; sp_gc_bytes_add(sizeof(sp_RbVal) * a->cap);
+}
+
+SP_NOINLINE void sp_PolyArray_grow(sp_PolyArray *a) {
+  if (a->head > 0) { int room = a->head >= a->len; SP_ARR_REBASE(a); if (room) return; }
+  sp_PolyArray_grow_to(a, (a->cap * 2) + 1);
+}

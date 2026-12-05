@@ -6,7 +6,7 @@
    TU installs at startup. Result strings are built in an off-heap scratch buffer
    and finalized onto the shared GC string heap (sp_alloc.h), so a nested
    allocation can't free a piece already copied in. */
-#include "spinel/runtime.h"  /* sp_RbVal, SP_TAG_*, hooks, sp_str_alloc, sp_int_to_s, sp_float_to_s */
+#include "spinel/runtime.h"  /* sp_RbVal, SP_TAG_*, hooks, sp_str_alloc, sp_int_to_s */
 #include "sp_json.h"          /* this package's sp_json_str / sp_json_val API */
 #include <string.h>
 #include <stdlib.h>           /* strtoll, strtod */
@@ -61,6 +61,13 @@ typedef struct {
      the 100 levels */
   int esc, allow_nan, limit_set;
   long limit;
+  /* the JSON::State the generated hook passes a program's #to_json, made at
+     its first call in the walk (sp_json_hook_state in the generated C), and
+     the depth of the value being written, the State's depth. The jbuf is on
+     the walk's own stack, so a nested walk and another Thread's walk have
+     their own State. */
+  void *hook_state;
+  int hook_depth;
 } jbuf;
 #define JB_ESC_ASCII  1   /* ascii_only: every character past ASCII as \uXXXX */
 #define JB_ESC_SCRIPT 2   /* script_safe: "/", U+2028 and U+2029 escaped too */
@@ -323,7 +330,11 @@ static void jb_int(jbuf *b, sp_int n) {
 /* A key that is an object may run a #to_s of the program's own, which may
    raise, throw, or return past the walk: the buffer moves to the heap first,
    as before any user code. */
+static int sp_json_key_user_b(jbuf *b, sp_RbVal k);
 static void sp_json_key_b(jbuf *b, sp_RbVal k) {
+  /* an object of the program's, or a String, Array or Hash subclass
+     instance, is its class's #to_s, as json_object_i converts it */
+  if (k.tag == SP_TAG_OBJ && k.v.p && sp_obj_to_s_fn && sp_json_key_user_b(b, k)) return;
   /* the usual keys straight into the buffer, without calling #to_s */
   if (sp_rbval_is_string(k)) { jb_rstr(b, sp_rbval_string_bytes(k)); return; }
   switch (k.tag) {
@@ -348,21 +359,166 @@ static void sp_json_key_b(jbuf *b, sp_RbVal k) {
 static int sp_json_is_strbuf(sp_RbVal v) {
   return v.tag == SP_TAG_OBJ && v.cls_id == SP_BUILTIN_STRBUF && v.v.p;
 }
-/* The value the user #to_json arm dispatches on: a String subclass instance
-   under its own class, read back through the generated program's hook, so
-   the subclass's #to_json is called as CRuby's json calls it. */
+/* The value the user #to_json arm dispatches on: an instance of a String,
+   Array or Hash subclass (boxed under the builtin's id) under its own class,
+   read back through the generated program's hook, so the subclass's
+   #to_json is called as CRuby's json calls it. */
 static sp_RbVal sp_json_user_view(sp_RbVal v) {
-  if (sp_json_is_strbuf(v) && sp_bsub_cls_fn) {
+  if (v.tag == SP_TAG_OBJ && v.cls_id < 0 && v.v.p && sp_bsub_cls_fn) {
     int k = sp_bsub_cls_fn(v);
     if (k >= 0) v.cls_id = k;
   }
   return v;
+}
+/* An Array or Hash subclass instance's own #to_json, which CRuby's json
+   calls where it writes a plain Array or Hash itself: its text, or NULL for
+   a plain one or a subclass with none. */
+static const char *sp_json_bsub_json(jbuf *b, sp_RbVal v) {
+  if (!sp_obj_to_json_fn || !sp_bsub_cls_fn || v.cls_id >= 0 || !v.v.p) return NULL;
+  int k = sp_bsub_cls_fn(v);
+  if (k < 0) return NULL;
+  jb_to_heap(b);   /* the user's method may raise, throw, or return past us */
+  v.cls_id = k;
+  return sp_obj_to_json_fn(v, b);
+}
+
+/* The name of a value's class, for the TypeError below */
+static const char *sp_json_cls_name(sp_RbVal r) {
+  if (r.tag == SP_TAG_NIL) return "NilClass";
+  if (r.tag == SP_TAG_BOOL) return r.v.b ? "TrueClass" : "FalseClass";
+  if (r.tag == SP_TAG_INT || r.tag == SP_TAG_BIGINT) return "Integer";
+  if (r.tag == SP_TAG_FLT) return "Float";
+  if (r.tag == SP_TAG_SYM) return "Symbol";
+  r = sp_json_user_view(r);
+  if (r.tag == SP_TAG_OBJ && r.cls_id >= 0 && sp_obj_cls_name_fn) return sp_obj_cls_name_fn(r.cls_id);
+  int kind = r.tag == SP_TAG_OBJ && sp_json_kind_fn ? sp_json_kind_fn(r) : 0;
+  return kind == 1 ? "Array" : kind == 2 ? "Hash" : "Object";
+}
+/* A key that is an object of the program's or a builtin subclass's
+   instance: its class's #to_s, which must answer a String (CRuby's
+   rb_convert_type and convert_string_subclass raise TypeError otherwise);
+   an answer that is itself a String subclass instance is generated as a
+   value, so its own #to_json writes the key. 0 where the class has no
+   #to_s of its own to call, for the arms below. */
+static int sp_json_key_user_b(jbuf *b, sp_RbVal k) {
+  int ck = k.cls_id >= 0 ? k.cls_id : sp_bsub_cls_fn ? sp_bsub_cls_fn(k) : -1;
+  if (ck < 0) return 0;
+  jb_to_heap(b);   /* the class's own #to_s may raise, throw, or return past us */
+  SP_GC_ROOT_RBVAL(k);
+  int found = 0;
+  sp_RbVal r = sp_obj_to_s_fn(ck, k.v.p, &found);
+  if (!found) return 0;
+  SP_GC_ROOT_RBVAL(r);
+  if (!sp_rbval_is_string(r)) {
+    const char *cn = sp_json_cls_name(k);
+    sp_raise_cls("TypeError", sp_sprintf("can't convert %s to String (%s#to_s gives %s)", cn, cn, sp_json_cls_name(r)));
+  }
+  const char *uj = sp_json_is_strbuf(r) && sp_obj_to_json_fn && sp_bsub_cls_fn && sp_bsub_cls_fn(r) >= 0
+                   ? sp_obj_to_json_fn(sp_json_user_view(r), b) : NULL;
+  if (uj) { jb_gcs(b, uj, (size_t)sp_str_byte_len(uj)); return 1; }
+  const char *us = sp_rbval_string_bytes(r);
+  SP_GC_ROOT_STR(us);
+  jb_rstr(b, us);
+  return 1;
+}
+
+/* The generated hook's view of the walk w (a jbuf *): its State, the
+   value's depth, and whether it is a JSON.dump walk, whose State has
+   max_nesting 0. */
+void *sp_json_walk_state(void *w) { return ((jbuf *)w)->hook_state; }
+void sp_json_walk_keep(void *w, void *st) { ((jbuf *)w)->hook_state = st; }
+int sp_json_walk_depth(void *w) { return ((jbuf *)w)->hook_depth; }
+int sp_json_walk_dump(void *w) { return ((jbuf *)w)->dump; }
+
+/* JSON.__user_call: a program object's own #to_json called through the
+   generated hook with the State walk's State st, at its depth, as json's
+   generator calls obj.to_json(state): its String, CRuby's TypeError for an
+   answer of another class, or nil where the hook has no arm for the class
+   (the State walk calls the method itself) */
+sp_RbVal sp_json_user_call(sp_RbVal v, sp_RbVal st, sp_int depth) {
+  if (!sp_obj_to_json_fn || v.tag != SP_TAG_OBJ || !v.v.p) return sp_box_nil();
+  SP_GC_ROOT_RBVAL(v);
+  SP_GC_ROOT_RBVAL(st);
+  jbuf w; memset(&w, 0, sizeof w);
+  w.hook_state = st.tag == SP_TAG_OBJ ? st.v.p : NULL;
+  w.hook_depth = (int)depth;
+  const char *t = sp_obj_to_json_fn(sp_json_user_view(v), &w);
+  return t ? sp_box_str_new(t) : sp_box_nil();
+}
+
+/* JSON.__user_json: what an object's or a Symbol's own #to_json answers --
+   a String subclass's, a reopened builtin's (Symbol, Time) -- through the
+   generated program's hook, as the C walk asks it, or nil where the program
+   gives it none, for the Ruby layer's State walk. The hook is handed that
+   walk's State st at its depth, as json's generator calls obj.to_json(state). */
+sp_RbVal sp_json_user_text(sp_RbVal v, sp_RbVal st, sp_int depth) {
+  if (!sp_obj_to_json_fn || !((v.tag == SP_TAG_OBJ && v.v.p) || v.tag == SP_TAG_SYM)) return sp_box_nil();
+  SP_GC_ROOT_RBVAL(st);
+  jbuf w; memset(&w, 0, sizeof w);
+  w.hook_state = st.tag == SP_TAG_OBJ ? st.v.p : NULL;
+  w.hook_depth = (int)depth;
+  SP_GC_ROOT(w.hook_state);
+  const char *t = sp_obj_to_json_fn(sp_json_user_view(v), &w);
+  return t ? sp_box_str_new(t) : sp_box_nil();
+}
+
+/* A program #to_json whose answer may be of any class, as the generated
+   hook (sp_obj_to_json) passes it back: a String's bytes, as the generator
+   writes them; anything else CRuby's TypeError (generate_json's
+   Check_Type). */
+const char *sp_json_obj_text(sp_RbVal r) {
+  if (sp_rbval_is_string(r)) return sp_rbval_string_bytes(r);
+  sp_raise_cls("TypeError", sp_sprintf("wrong argument type %s (expected String)", sp_json_cls_name(r)));
+  return NULL;
+}
+
+/* JSON.__user_to_s: the #to_s of a String, Array or Hash subclass
+   instance's class, or of a program object's, as its answer is (of any
+   class) in a one-element Array; nil where the class has none of its own,
+   for the Ruby layer's key conversion (json_object_i) */
+sp_RbVal sp_json_user_to_s(sp_RbVal v) {
+  if (v.tag != SP_TAG_OBJ || !v.v.p || !sp_obj_to_s_fn) return sp_box_nil();
+  int ck = v.cls_id >= 0 ? v.cls_id : sp_bsub_cls_fn ? sp_bsub_cls_fn(v) : -1;
+  if (ck < 0) return sp_box_nil();
+  SP_GC_ROOT_RBVAL(v);
+  int found = 0;
+  sp_RbVal r = sp_obj_to_s_fn(ck, v.v.p, &found);
+  if (!found) return sp_box_nil();
+  SP_GC_ROOT_RBVAL(r);
+  sp_PolyArray *a = sp_PolyArray_new();
+  sp_PolyArray_push(a, r);
+  return sp_box_poly_array(a);
 }
 
 /* What an object with no #to_json of its own generates: a String held as
    its handle is a JSON string of its bytes, as a String literal is (CRuby's
    json reads a String subclass instance's bytes, not its #to_s); any other
    object is its #to_s, as Object#to_json is. */
+/* (the runtime's class name of a boxed value, lib/sp_poly_cold.c: a builtin's
+   -- Array, Hash, String -- or a program class's; not in the package header) */
+extern const char *sp_poly_class_name(sp_RbVal v);
+/* The name of r's class, as CRuby's TypeError spells it */
+static const char *sp_json_type_name(sp_RbVal r) {
+  return r.tag == SP_TAG_NIL ? "nil" : r.tag == SP_TAG_BOOL ? (r.v.b ? "true" : "false")
+       : r.tag == SP_TAG_INT || r.tag == SP_TAG_BIGINT ? "Integer" : r.tag == SP_TAG_FLT ? "Float"
+       : r.tag == SP_TAG_SYM ? "Symbol"
+       : r.tag == SP_TAG_OBJ ? sp_poly_class_name(r) : "Object";   /* (a builtin's too: Array, Hash, String) */
+}
+/* The bytes of r, the answer of a program's #to_s or #to_json the generator
+   called, which must be a String: anything else is CRuby's TypeError (its
+   Check_Type). */
+static const char *sp_json_string_answer(sp_RbVal r) {
+  const char *s = sp_rbval_is_string(r) ? sp_rbval_string_bytes(r) : NULL;
+  if (!s) sp_raise_cls("TypeError", sp_sprintf("wrong argument type %s (expected String)", sp_json_type_name(r)));
+  return s;
+}
+/* The answer of a program's #to_json the generated hook (sp_obj_to_json)
+   dispatched whose type the analysis left boxed -- a Struct's member, an
+   attribute that may be nil, a poly slot: its String's bytes, or the
+   TypeError, as the walk takes a #to_s answer above. */
+const char *sp_json_user_answer(sp_RbVal r) {
+  return sp_json_string_answer(r);
+}
 static void sp_json_obj_text_b(jbuf *b, sp_RbVal v) {
   /* a class's own #to_s: its answer must be a String, as the generator
      takes it (`to_s.to_json`); anything else is CRuby's TypeError, where
@@ -372,14 +528,7 @@ static void sp_json_obj_text_b(jbuf *b, sp_RbVal v) {
     int found = 0;
     sp_RbVal r = sp_obj_to_s_fn(v.cls_id, v.v.p, &found);
     if (found) {
-      const char *us = sp_rbval_is_string(r) ? sp_rbval_string_bytes(r) : NULL;
-      if (!us) {
-        const char *tn = r.tag == SP_TAG_NIL ? "nil" : r.tag == SP_TAG_BOOL ? (r.v.b ? "true" : "false")
-                       : r.tag == SP_TAG_INT || r.tag == SP_TAG_BIGINT ? "Integer" : r.tag == SP_TAG_FLT ? "Float"
-                       : r.tag == SP_TAG_SYM ? "Symbol"
-                       : r.tag == SP_TAG_OBJ && r.cls_id >= 0 && sp_obj_cls_name_fn ? sp_obj_cls_name_fn(r.cls_id) : "Object";
-        sp_raise_cls("TypeError", sp_sprintf("wrong argument type %s (expected String)", tn));
-      }
+      const char *us = sp_json_string_answer(r);
       SP_GC_ROOT_STR(us);
       jb_rstr(b, us);
       return;
@@ -424,23 +573,202 @@ static int sp_json_max_depth(const jbuf *b) {
   if (!b->dump) return SP_JSON_MAX_NESTING;
   return b->dump_limit > 0 ? b->dump_limit : SP_JSON_DUMP_GUARD;
 }
-/* A Float as the json generator writes it (its vendored fpconv): the
-   shortest digits that read back as the value, then a whole number with a
-   ".0" while the exponent is under 15, a plain decimal for a fraction down
-   to 1e-7 (or one whose exponent is under 10), and scientific notation
-   otherwise, the exponent unpadded -- "1e+20", "0.00000015", "1e-10".
-   Float#to_s writes some of these differently ("1.0e+20", "1.5e-07"). */
+/* ---- A Float's digits as the json generator writes them ----
+
+   CRuby's json generator does not write a Float with Float#to_s. It prints
+   the digits with Grisu2 (Florian Loitsch, "Printing Floating-Point Numbers
+   Quickly and Accurately with Integers", PLDI 2010), which works in 64-bit
+   integers with a one-unit margin for their rounding error. Its digits
+   always read back as the value, but they are not always Float#to_s's: some
+   are one digit longer than the shortest form, some last digits are not the
+   closest, and a tie rounds up, not to even -- 93.677764892578125 is
+   "93.67776489257813" here and "93.67776489257812" from Float#to_s. So this
+   is Grisu2 with the generator's own choices, which fix every digit: the
+   cached powers below, the least of them that scales the upper boundary to a
+   binary exponent of at least -60, and a lower boundary a quarter ulp down
+   whenever the fraction bits are zero. */
+
+/* 10^k for k = -348, -340, ..., 340 as f * 2^e, f the 64-bit significand
+   rounded to nearest. Printed by
+     ruby -e '(-348..340).step(8) { |k| x = 10r**k
+       e = x.numerator.bit_length - x.denominator.bit_length - 64
+       e += 1 while x >= 2r**(e + 64); e -= 1 while x < 2r**(e + 63)
+       f = (x / 2r**e).round; f, e = f / 2, e + 1 if f == 2**64
+       printf("{0x%016xULL, %5d}, ", f, e) }' */
+#define JG_POW10_N  87
+#define JG_POW10_K0 (-348)
+#define JG_POW10_DK 8
+static const struct { uint64_t f; int e; } jg_pow10[JG_POW10_N] = {
+  {0xfa8fd5a0081c0288ULL, -1220}, {0xbaaee17fa23ebf76ULL, -1193},
+  {0x8b16fb203055ac76ULL, -1166}, {0xcf42894a5dce35eaULL, -1140},
+  {0x9a6bb0aa55653b2dULL, -1113}, {0xe61acf033d1a45dfULL, -1087},
+  {0xab70fe17c79ac6caULL, -1060}, {0xff77b1fcbebcdc4fULL, -1034},
+  {0xbe5691ef416bd60cULL, -1007}, {0x8dd01fad907ffc3cULL,  -980},
+  {0xd3515c2831559a83ULL,  -954}, {0x9d71ac8fada6c9b5ULL,  -927},
+  {0xea9c227723ee8bcbULL,  -901}, {0xaecc49914078536dULL,  -874},
+  {0x823c12795db6ce57ULL,  -847}, {0xc21094364dfb5637ULL,  -821},
+  {0x9096ea6f3848984fULL,  -794}, {0xd77485cb25823ac7ULL,  -768},
+  {0xa086cfcd97bf97f4ULL,  -741}, {0xef340a98172aace5ULL,  -715},
+  {0xb23867fb2a35b28eULL,  -688}, {0x84c8d4dfd2c63f3bULL,  -661},
+  {0xc5dd44271ad3cdbaULL,  -635}, {0x936b9fcebb25c996ULL,  -608},
+  {0xdbac6c247d62a584ULL,  -582}, {0xa3ab66580d5fdaf6ULL,  -555},
+  {0xf3e2f893dec3f126ULL,  -529}, {0xb5b5ada8aaff80b8ULL,  -502},
+  {0x87625f056c7c4a8bULL,  -475}, {0xc9bcff6034c13053ULL,  -449},
+  {0x964e858c91ba2655ULL,  -422}, {0xdff9772470297ebdULL,  -396},
+  {0xa6dfbd9fb8e5b88fULL,  -369}, {0xf8a95fcf88747d94ULL,  -343},
+  {0xb94470938fa89bcfULL,  -316}, {0x8a08f0f8bf0f156bULL,  -289},
+  {0xcdb02555653131b6ULL,  -263}, {0x993fe2c6d07b7facULL,  -236},
+  {0xe45c10c42a2b3b06ULL,  -210}, {0xaa242499697392d3ULL,  -183},
+  {0xfd87b5f28300ca0eULL,  -157}, {0xbce5086492111aebULL,  -130},
+  {0x8cbccc096f5088ccULL,  -103}, {0xd1b71758e219652cULL,   -77},
+  {0x9c40000000000000ULL,   -50}, {0xe8d4a51000000000ULL,   -24},
+  {0xad78ebc5ac620000ULL,     3}, {0x813f3978f8940984ULL,    30},
+  {0xc097ce7bc90715b3ULL,    56}, {0x8f7e32ce7bea5c70ULL,    83},
+  {0xd5d238a4abe98068ULL,   109}, {0x9f4f2726179a2245ULL,   136},
+  {0xed63a231d4c4fb27ULL,   162}, {0xb0de65388cc8ada8ULL,   189},
+  {0x83c7088e1aab65dbULL,   216}, {0xc45d1df942711d9aULL,   242},
+  {0x924d692ca61be758ULL,   269}, {0xda01ee641a708deaULL,   295},
+  {0xa26da3999aef774aULL,   322}, {0xf209787bb47d6b85ULL,   348},
+  {0xb454e4a179dd1877ULL,   375}, {0x865b86925b9bc5c2ULL,   402},
+  {0xc83553c5c8965d3dULL,   428}, {0x952ab45cfa97a0b3ULL,   455},
+  {0xde469fbd99a05fe3ULL,   481}, {0xa59bc234db398c25ULL,   508},
+  {0xf6c69a72a3989f5cULL,   534}, {0xb7dcbf5354e9beceULL,   561},
+  {0x88fcf317f22241e2ULL,   588}, {0xcc20ce9bd35c78a5ULL,   614},
+  {0x98165af37b2153dfULL,   641}, {0xe2a0b5dc971f303aULL,   667},
+  {0xa8d9d1535ce3b396ULL,   694}, {0xfb9b7cd9a4a7443cULL,   720},
+  {0xbb764c4ca7a44410ULL,   747}, {0x8bab8eefb6409c1aULL,   774},
+  {0xd01fef10a657842cULL,   800}, {0x9b10a4e5e9913129ULL,   827},
+  {0xe7109bfba19c0c9dULL,   853}, {0xac2820d9623bf429ULL,   880},
+  {0x80444b5e7aa7cf85ULL,   907}, {0xbf21e44003acdd2dULL,   933},
+  {0x8e679c2f5e44ff8fULL,   960}, {0xd433179d9c8cb841ULL,   986},
+  {0x9e19db92b4e31ba9ULL,  1013}, {0xeb96bf6ebadf77d9ULL,  1039},
+  {0xaf87023b9bf0ee6bULL,  1066},};
+
+static int jg_clz64(uint64_t x) {   /* x != 0 */
+#if defined(__GNUC__) || defined(__clang__)
+  return __builtin_clzll(x);
+#else
+  int n = 0;
+  while (!(x >> 63)) { x <<= 1; n++; }
+  return n;
+#endif
+}
+
+/* The high 64 bits of a * b, rounded half up. */
+static uint64_t jg_mul_hi(uint64_t a, uint64_t b) {
+#if defined(__SIZEOF_INT128__)
+  return (uint64_t)(((__uint128_t)a * b + ((__uint128_t)1 << 63)) >> 64);
+#else
+  uint64_t a1 = a >> 32, a0 = (uint32_t)a, b1 = b >> 32, b0 = (uint32_t)b;
+  uint64_t lo = a0 * b0, m1 = a0 * b1, m2 = a1 * b0;
+  uint64_t carry = (lo >> 32) + (uint32_t)m1 + (uint32_t)m2 + (1ULL << 31);
+  return a1 * b1 + (m1 >> 32) + (m2 >> 32) + (carry >> 32);
+#endif
+}
+
+/* The last digit is one unit of `unit` (scaled) too high or right: step it
+   down while the result stays inside the interval (rest + unit <= delta)
+   and comes nearer to the value, which is `wdist` below the upper boundary
+   that `rest` is also measured from. */
+static void jg_weed(char *digs, int n, uint64_t delta, uint64_t rest, uint64_t unit, uint64_t wdist) {
+  while (rest < wdist && delta - rest >= unit &&
+         (rest + unit < wdist || wdist - rest > rest + unit - wdist)) {
+    digs[n - 1]--;
+    rest += unit;
+  }
+}
+
+/* The digits of the scaled upper boundary `up` (binary point `s` bits up,
+   32 <= s <= 60), stopping at the first that lands within `delta` of it;
+   `wdist` is the value's own distance below it. Adds the power of ten of
+   the last digit to *k and answers the count. */
+static int jg_digits(uint64_t up, uint64_t delta, uint64_t wdist, int s, char *digs, int *k) {
+  static const uint64_t p10[20] = {
+    1ULL, 10ULL, 100ULL, 1000ULL, 10000ULL, 100000ULL, 1000000ULL, 10000000ULL,
+    100000000ULL, 1000000000ULL, 10000000000ULL, 100000000000ULL,
+    1000000000000ULL, 10000000000000ULL, 100000000000000ULL,
+    1000000000000000ULL, 10000000000000000ULL, 100000000000000000ULL,
+    1000000000000000000ULL, 10000000000000000000ULL };
+  uint64_t mask = ((uint64_t)1 << s) - 1, frac = up & mask;
+  /* up >= 2^62 - 1, so 3 <= whole < 2^32 */
+  uint32_t whole = (uint32_t)(up >> s);
+  /* from the whole part's first digit: a leading zero is not written, and
+     cannot end the walk, as all of up is still left above it */
+  int n = 0, kappa = 1;
+  while (kappa < 10 && whole >= p10[kappa]) kappa++;
+  while (kappa > 0) {
+    uint32_t pow = (uint32_t)p10[--kappa];
+    uint32_t d = whole / pow;
+    whole -= d * pow;
+    digs[n++] = (char)('0' + d);
+    uint64_t rest = ((uint64_t)whole << s) + frac;
+    if (rest <= delta) {
+      *k += kappa;
+      jg_weed(digs, n, delta, rest, (uint64_t)pow << s, wdist);
+      return n;
+    }
+  }
+  for (;;) {   /* ends within 17 digits: delta grows tenfold a step */
+    frac *= 10; delta *= 10; kappa--;
+    unsigned d = (unsigned)(frac >> s);
+    frac &= mask;
+    if (d || n) digs[n++] = (char)('0' + d);
+    if (frac < delta) {
+      *k += kappa;
+      jg_weed(digs, n, delta, frac, mask + 1, wdist * p10[-kappa]);
+      return n;
+    }
+  }
+}
+
+/* The json generator's digits of a finite, non-zero |v| into `digs` (no
+   NUL, at most 17): answers their count, with *k set so that |v| reads back
+   from digs * 10^*k. */
+static int jg_grisu2(double v, char *digs, int *k) {
+  uint64_t bits;
+  memcpy(&bits, &v, sizeof bits);
+  uint64_t m = bits & ((1ULL << 52) - 1);
+  int be = (int)((bits >> 52) & 0x7ff), e = -1074;
+  if (be) { m |= 1ULL << 52; e = be - 1075; }
+  /* v = m * 2^e. Its boundaries lie halfway to its neighbours: the upper one
+     (2m + 1) * 2^(e-1), the lower one (2m - 1) * 2^(e-1), or (4m - 1) *
+     2^(e-2) when the fraction bits are zero -- as the generator takes it
+     even for the least normal, whose lower neighbour is no nearer. All
+     three are scaled to the upper one's normalized exponent. */
+  int us = jg_clz64(2 * m + 1);
+  uint64_t up = (2 * m + 1) << us;
+  int ue = e - 1 - us;
+  int ls = m == 1ULL << 52 ? 2 : 1;
+  uint64_t lo = ((m << ls) - 1) << (us + 1 - ls);
+  uint64_t w = m << (us + 1);   /* = m << jg_clz64(m) */
+  /* the least cached power that scales the upper boundary to a binary
+     exponent of at least -60 (the next would pass -32): from an estimate,
+     stepped to it */
+  int i = (int)(((-61 - ue) * 0.30102999566398114 + 348) / JG_POW10_DK);
+  if (i < 0) i = 0;
+  if (i > JG_POW10_N - 1) i = JG_POW10_N - 1;
+  while (i < JG_POW10_N - 1 && ue + jg_pow10[i].e + 64 < -60) i++;
+  while (i > 0 && ue + jg_pow10[i - 1].e + 64 >= -60) i--;
+  uint64_t c = jg_pow10[i].f;
+  int s = -(ue + jg_pow10[i].e + 64);
+  w = jg_mul_hi(w, c);
+  up = jg_mul_hi(up, c) - 1;   /* a unit inside each boundary, for the */
+  lo = jg_mul_hi(lo, c) + 1;   /* rounding of the products */
+  *k = -(JG_POW10_K0 + JG_POW10_DK * i);
+  return jg_digits(up, up - lo, up - w, s, digs, k);
+}
+
+/* A Float as the json generator writes it: its Grisu2 digits (jg_grisu2,
+   above), then a whole number with a ".0" while the exponent is under 15, a
+   plain decimal for a fraction down to 1e-7 (or one whose exponent is under
+   10), and scientific notation otherwise, the exponent unpadded -- "1e+20",
+   "0.00000015", "1e-10". Float#to_s writes some of these differently
+   ("1.0e+20", "1.5e-07"), and some digits too. */
 static int sp_json_float_fmt(double d, char out[64]) {
-  /* the shortest digits that read back as d (Float#to_s's), and the decimal
-     exponent of the first: one integer computation where probing
-     snprintf("%.*e") with strtod at each precision took up to 17 of each,
-     which was most of a float-heavy JSON.generate */
   int neg = signbit(d) != 0;
-  char digits[32]; int nd = 1, e10 = 0;
+  char digits[32]; int nd = 1, K = 0;   /* value = digits * 10^K */
   digits[0] = '0';
-  if (d != 0.0) e10 = sp_float_shortest(neg ? -d : d, digits, &nd);
-  while (nd > 1 && digits[nd - 1] == '0') nd--;   /* "1000" at 1e20 -> "1" */
-  int K = e10 - (nd - 1);              /* value = digits * 10^K */
+  if (d != 0.0) nd = jg_grisu2(d, digits, &K);
   int ex = K + nd - 1; if (ex < 0) ex = -ex;
   int o = 0;
   if (neg) out[o++] = '-';
@@ -515,6 +843,7 @@ const char *sp_json_val(sp_RbVal v) {
   SP_GC_ROOT_RBVAL(v);   /* see sp_json_pretty below */
   char stk[JB_STACK_N]; jbuf b; JB_ON_STACK(b, stk);
   SP_GC_ROOT_STR(b.heap);
+  SP_GC_ROOT(b.hook_state);
   sp_json_val_b(&b, v, 0);
   return jb_finish(&b);
 }
@@ -528,6 +857,7 @@ const char *sp_json_dump(sp_RbVal v, sp_int limit) {
   b.dump = 1;
   b.dump_limit = limit > 0 ? (int)(limit > SP_JSON_DUMP_GUARD ? SP_JSON_DUMP_GUARD : limit) : 0;
   SP_GC_ROOT_STR(b.heap);
+  SP_GC_ROOT(b.hook_state);
   sp_json_val_b(&b, v, 0);
   return jb_finish(&b);
 }
@@ -551,7 +881,7 @@ static void sp_json_leaf_b(jbuf *b, sp_RbVal v) {
          the hook answers NULL where the program has none */
       if (sp_obj_to_json_fn) {
         jb_to_heap(b);   /* the user's method may raise, throw, or return past us */
-        const char *uj = sp_obj_to_json_fn(v);
+        const char *uj = sp_obj_to_json_fn(v, b);
         if (uj) { jb_gcs(b, uj, (size_t)sp_str_byte_len(uj)); return; }
       }
       jb_sym(b, (sp_sym)v.v.i); return;
@@ -565,8 +895,13 @@ static void sp_json_leaf_b(jbuf *b, sp_RbVal v) {
 /* `depth` counts the containers already entered, so a container reached at
    depth 100 would be the 101st level. */
 static void sp_json_val_b(jbuf *b, sp_RbVal v, int depth) {
+  b->hook_depth = depth;
   if (v.tag != SP_TAG_OBJ) { sp_json_leaf_b(b, v); return; }
   int kind = sp_json_kind_fn ? sp_json_kind_fn(v) : 0;
+  if (kind == 1 || kind == 2) {
+    const char *uj = sp_json_bsub_json(b, v);
+    if (uj) { jb_gcs(b, uj, (size_t)sp_str_byte_len(uj)); return; }
+  }
   if (kind == 1) {  /* array */
     if (depth >= sp_json_max_depth(b)) sp_json_too_deep(b);
     sp_int n = sp_json_len_fn(v);
@@ -592,6 +927,7 @@ static void sp_json_val_b(jbuf *b, sp_RbVal v, int depth) {
          runs, should that #to_s take it out of the Hash */
       SP_GC_ROOT_RBVAL(k);
       SP_GC_ROOT_RBVAL(val);
+      b->hook_depth = depth + 1;   /* (a key's own hook runs inside the Hash, as the State's depth is there) */
       sp_json_key_b(b, k);
       jb_c(b, ':');
       sp_json_val_b(b, val, depth + 1);
@@ -621,7 +957,7 @@ static void sp_json_val_b(jbuf *b, sp_RbVal v, int depth) {
      is the user's to keep */
   if (sp_obj_to_json_fn) {
     jb_to_heap(b);   /* the user's method may raise, throw, or return past us */
-    const char *uj = sp_obj_to_json_fn(sp_json_user_view(v));
+    const char *uj = sp_obj_to_json_fn(sp_json_user_view(v), b);
     if (uj) { jb_gcs(b, uj, (size_t)sp_str_byte_len(uj)); return; }
   }
   { jb_to_heap(b);   /* the class's own #to_s can raise or allocate */
@@ -637,7 +973,25 @@ static void sp_json_indent(jbuf *b, int depth) {
   for (int i = 0; i < depth; i++) jb_add(b, "  ", 2);
 }
 
+static void sp_json_pretty_val(jbuf *b, sp_RbVal v, int depth);
+/* the user's #to_json answers a compact document; re-read so it lays out
+   with the surrounding indentation instead of on one line */
+static void sp_json_pretty_user(jbuf *b, const char *uj, int depth) {
+  /* the re-parsed document is this walk's only reference to it */
+  sp_RbVal d = sp_json_parse(uj);
+  SP_GC_ROOT_RBVAL(d);
+  /* written as the user's text has it: neither checked as UTF-8 nor
+     escaped for ascii_only or script_safe */
+  int raw = b->raw, esc = b->esc;
+  b->raw = 1;
+  b->esc = 0;
+  sp_json_pretty_val(b, d, depth);
+  b->raw = raw;
+  b->esc = esc;
+}
+
 static void sp_json_pretty_val(jbuf *b, sp_RbVal v, int depth) {
+  b->hook_depth = depth;
   if (b->raw && sp_rbval_is_string(v)) {
     /* A String of a re-read document goes straight into the buffer. */
     jb_rstr(b, sp_rbval_string_bytes(v));
@@ -645,6 +999,10 @@ static void sp_json_pretty_val(jbuf *b, sp_RbVal v, int depth) {
   }
   if (v.tag == SP_TAG_OBJ) {
     int kind = sp_json_kind_fn ? sp_json_kind_fn(v) : 0;
+    if (kind == 1 || kind == 2) {   /* (an Array or Hash subclass's own #to_json) */
+      const char *uj = sp_json_bsub_json(b, v);
+      if (uj) { sp_json_pretty_user(b, uj, depth); return; }
+    }
     if (kind == 1) {  /* array */
       if (depth >= sp_json_max_depth(b)) sp_json_too_deep(b);
       sp_int n = sp_json_len_fn(v);
@@ -675,6 +1033,7 @@ static void sp_json_pretty_val(jbuf *b, sp_RbVal v, int depth) {
         sp_json_hpair_fn(v, i, &k, &val);
         SP_GC_ROOT_RBVAL(k);
         SP_GC_ROOT_RBVAL(val);
+        b->hook_depth = depth + 1;   /* (as in the compact walk) */
         sp_json_key_b(b, k);
         jb_add(b, ": ", 2);
         sp_json_pretty_val(b, val, depth + 1);
@@ -684,25 +1043,11 @@ static void sp_json_pretty_val(jbuf *b, sp_RbVal v, int depth) {
       jb_c(b, '}');
       return;
     }
-    /* the user's #to_json answers a compact document; re-read it so it lays
-       out with the surrounding indentation instead of on one line */
+    /* the user's own #to_json, laid out by sp_json_pretty_user */
     if (sp_obj_to_json_fn) {
       jb_to_heap(b);   /* the user's method may raise, throw, or return past us */
-      const char *uj = sp_obj_to_json_fn(sp_json_user_view(v));
-      if (uj) {
-        /* the re-parsed document is this walk's only reference to it */
-        sp_RbVal d = sp_json_parse(uj);
-        SP_GC_ROOT_RBVAL(d);
-        /* written as the user's text has it: neither checked as UTF-8 nor
-           escaped for ascii_only or script_safe */
-        int raw = b->raw, esc = b->esc;
-        b->raw = 1;
-        b->esc = 0;
-        sp_json_pretty_val(b, d, depth);
-        b->raw = raw;
-        b->esc = esc;
-        return;
-      }
+      const char *uj = sp_obj_to_json_fn(sp_json_user_view(v), b);
+      if (uj) { sp_json_pretty_user(b, uj, depth); return; }
     }
     /* Same fallback as the flat walk: Object#to_json is to_s.to_json, and a
        JSON string has no interior structure for the pretty printer to lay out,
@@ -727,6 +1072,7 @@ const char *sp_json_pretty(sp_RbVal v) {
   SP_GC_ROOT_RBVAL(v);
   char stk[JB_STACK_N]; jbuf b; JB_ON_STACK(b, stk);
   SP_GC_ROOT_STR(b.heap);
+  SP_GC_ROOT(b.hook_state);
   sp_json_pretty_val(&b, v, 0);
   return jb_finish(&b);
 }
@@ -743,6 +1089,7 @@ const char *sp_json_generate_with(sp_RbVal v, int esc, int allow_nan, int limit_
   b.limit_set = limit_set;
   b.limit = (long)max_nesting;
   SP_GC_ROOT_STR(b.heap);
+  SP_GC_ROOT(b.hook_state);
   if (pretty) sp_json_pretty_val(&b, v, 0);
   else sp_json_val_b(&b, v, 0);
   return jb_finish(&b);
@@ -779,6 +1126,10 @@ typedef struct {
   int in_array;                 /* arrays open around the read */
   int nkeys; jkey keys[JP_KEYS];   /* by length, then bytes */
   sp_RbVal *held;               /* the cached keys, kept alive for the parse */
+  /* decimal_class: a float is answered as its text, a String also pushed
+     here (a PolyArray the parse roots), so JSON::Parser can tell it from a
+     JSON string by identity; NULL otherwise */
+  sp_RbVal *dec;
 } jrd;
 
 /* A parse error says what json 2.18.0's parser (the gate's reference, Ruby
@@ -1071,6 +1422,15 @@ static sp_RbVal jp_number(jrd *j) {
     ee = j->p;
   }
   size_t n = (size_t)(j->p - start);
+  if (is_float && j->dec) {
+    char *t = sp_str_alloc(n);
+    memcpy(t, start, n);
+    sp_str_set_len(t, n);
+    sp_RbVal str = sp_box_str_new(t);
+    SP_GC_ROOT_RBVAL(str);
+    sp_PolyArray_push((sp_PolyArray *)j->dec->v.p, str);
+    return str;
+  }
   /* an Integer of at most 18 digits cannot pass int64: its value is read
      straight off the input, with no copy for strtoll */
   if (!is_float && n - (*start == '-') <= 18) {
@@ -1156,9 +1516,10 @@ static sp_RbVal jp_object(jrd *j, int depth) {
     }
     j->p++;
     sp_RbVal v = jp_value(j, depth + 1);
-    sp_int before = sp_json_len_fn(box);
+    int check_duplicate = !j->allow_duplicate_key && !duplicate;
+    sp_int before = check_duplicate ? sp_json_len_fn(box) : 0;
     sp_json_hash_set_fn(box, key, v);
-    if (!j->allow_duplicate_key && !duplicate && before == sp_json_len_fn(box)) duplicate = key;
+    if (check_duplicate && before == sp_json_len_fn(box)) duplicate = key;
     jp_ws(j);
     if (j->p < j->end && *j->p == ',') {
       j->p++; jp_ws(j);
@@ -1201,8 +1562,14 @@ static sp_RbVal jp_value(jrd *j, int depth) {
   jp_raise(j, j->p, "unexpected character: ", 1);
 }
 
+static sp_RbVal jp_parse(const char *s, sp_int max_nesting, int allow_duplicate_key,
+                         int allow_nan, int allow_trailing_comma, int allow_control_characters, sp_RbVal *dec);
 sp_RbVal sp_json_parse_with(const char *s, sp_int max_nesting, int allow_duplicate_key,
                             int allow_nan, int allow_trailing_comma, int allow_control_characters) {
+  return jp_parse(s, max_nesting, allow_duplicate_key, allow_nan, allow_trailing_comma, allow_control_characters, NULL);
+}
+static sp_RbVal jp_parse(const char *s, sp_int max_nesting, int allow_duplicate_key,
+                         int allow_nan, int allow_trailing_comma, int allow_control_characters, sp_RbVal *dec) {
   /* The reader walks `s` in place while the parse allocates every container
      and string it builds, so the input has to stay rooted for the whole walk:
      a caller passing it straight in (`JSON.parse File.read path`) holds it in
@@ -1218,7 +1585,7 @@ sp_RbVal sp_json_parse_with(const char *s, sp_int max_nesting, int allow_duplica
   j.allow_nan = allow_nan;
   j.allow_trailing_comma = allow_trailing_comma;
   j.allow_control_characters = allow_control_characters;
-  j.in_array = 0; j.nkeys = 0; j.held = &held;
+  j.in_array = 0; j.nkeys = 0; j.held = &held; j.dec = dec;
   j.p = s ? s : "";
   j.start = j.p;
   j.end = j.p + (s ? sp_str_byte_len(s) : 0);
@@ -1232,3 +1599,48 @@ sp_RbVal sp_json_parse_limit(const char *s, sp_int max_nesting) {
 }
 
 sp_RbVal sp_json_parse(const char *s) { return sp_json_parse_limit(s, SP_JSON_MAX_NESTING); }
+
+/* JSON::Parser#parse (json.rb): the options read in Ruby, passed down as the
+   flags the C parser acts on by itself. Everything that calls the program's
+   code (on_load, object_class, array_class, create_additions) stays in Ruby,
+   which walks this answer afterwards. */
+#define SP_JSON_PF_DUPLICATES 1
+#define SP_JSON_PF_NAN        2
+#define SP_JSON_PF_TRAILING   4
+#define SP_JSON_PF_CONTROL    8
+#define SP_JSON_PF_SYMBOLIZE 16
+#define SP_JSON_PF_DECIMAL   32
+/* With SP_JSON_PF_DECIMAL the answer is [tree, floats]: each float of the
+   document is its text, a String in the tree that is also in `floats`. */
+sp_RbVal sp_json_parse_flags(const char *s, sp_int max_nesting, sp_int flags) {
+  sp_RbVal dec = sp_box_nil();
+  SP_GC_ROOT_RBVAL(dec);
+  if (flags & SP_JSON_PF_DECIMAL) dec = sp_box_poly_array(sp_PolyArray_new());
+  sp_RbVal v = jp_parse(s, max_nesting, (flags & SP_JSON_PF_DUPLICATES) != 0, (flags & SP_JSON_PF_NAN) != 0,
+                        (flags & SP_JSON_PF_TRAILING) != 0, (flags & SP_JSON_PF_CONTROL) != 0,
+                        (flags & SP_JSON_PF_DECIMAL) ? &dec : NULL);
+  SP_GC_ROOT_RBVAL(v);
+  if ((flags & SP_JSON_PF_SYMBOLIZE) && sp_json_symbolize_fn) v = sp_json_symbolize_fn(v);
+  if (!(flags & SP_JSON_PF_DECIMAL)) return v;
+  sp_RbVal pair = sp_box_poly_array(sp_PolyArray_new());
+  SP_GC_ROOT_RBVAL(pair);
+  sp_PolyArray_push((sp_PolyArray *)pair.v.p, v);
+  sp_PolyArray_push((sp_PolyArray *)pair.v.p, dec);
+  return pair;
+}
+
+/* JSON::State's Ruby walk (json.rb) hands its leaves here: a String as a
+   JSON string, under the State's ascii_only / script_safe (JB_ESC_* bits),
+   checked as UTF-8 as the C walk checks it; a Float as json writes it, or
+   NaN / Infinity only with allow_nan. */
+const char *sp_json_escape(const char *s, sp_int esc) {
+  SP_GC_ROOT_STR(s);
+  char stk[JB_STACK_N]; jbuf b; JB_ON_STACK(b, stk);
+  b.esc = (int)esc;
+  jb_rstr(&b, s ? s : "");
+  return jb_finish(&b);
+}
+const char *sp_json_float_text(double d, sp_int allow_nan) {
+  return sp_json_scalar_o(sp_box_float(d), allow_nan != 0);
+}
+

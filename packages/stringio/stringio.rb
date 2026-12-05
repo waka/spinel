@@ -28,6 +28,8 @@ module StringIOPackage
   native_new [],                 "sp_StringIO_new"
   native_new [:string],          "sp_StringIO_new_s"
   native_new [:string, :string], "sp_StringIO_new_sm"
+  native_new [:string, :int],    "sp_StringIO_new_si"   # IO::* flags
+  native_new [:string, :any],    "sp_StringIO_new_sa"   # either, or nil, at run time
 
   native_method :string,   [], :string,  "sp_StringIO_string"
   native_method :pos,      [], :int,     "sp_StringIO_pos"
@@ -57,7 +59,7 @@ module StringIOPackage
   native_method :putc,     [:any], :any, "sp_StringIO_putc_v"
   native_method :flush,    [], :self,    "sp_StringIO_flush"
   native_method :read,     [], :string,  "sp_StringIO_read"
-  native_method :read,     [:int], :string, "sp_StringIO_read_n"
+  native_method :read,     [:any], :string, "sp_StringIO_read_opt"
   native_method :read,     [:rest], :string, "sp_StringIO_read_va"
   native_method :gets,     [], :string?, "sp_StringIO_gets"
   native_method :gets,     [:string], :string?, "sp_StringIO_gets_sep"
@@ -86,6 +88,25 @@ module StringIOPackage
   native_method :eof,      [], :bool,    "sp_StringIO_eof_p"
   native_method :close,    [], :void,    "sp_StringIO_close"
   native_method :closed?,  [], :bool,    "sp_StringIO_closed_p"
+  native_method :close_read,    [], :nil,  "sp_StringIO_close_read"
+  native_method :close_write,   [], :nil,  "sp_StringIO_close_write"
+  native_method :closed_read?,  [], :bool, "sp_StringIO_closed_read_p"
+  native_method :closed_write?, [], :bool, "sp_StringIO_closed_write_p"
+  native_method :lineno=,  [:int], :int, "sp_StringIO_set_lineno"
+  # the bytes #ungetc / #ungetbyte push back (below, in Ruby)
+  native_method :__ungetbytes, [:string], :nil, "sp_StringIO_ungetbytes"
+  # the StringIO's own encoding: 0 its String's, 1 BINARY, 2 UTF-8, 3..6
+  # UTF-16LE, UTF-16BE, UTF-32LE, UTF-32BE (a byte order mark's: read as
+  # BINARY, and a write raises)
+  native_method :__set_enc, [:int], :self, "sp_StringIO_set_enc"
+  native_method :__enc,     [], :int,      "sp_StringIO_enc"
+  # BINARY from now on, its String too when the StringIO can write it. A
+  # native :self like #flush: a Ruby `def binmode` answering a StringIO
+  # mistyped `x.binmode` where x may also be an IO (the IO arm's sp_File *)
+  native_method :binmode,   [], :self,     "sp_StringIO_binmode"
+  # #reopen's in-place restart (below, in Ruby): the String, the sides its
+  # mode leaves closed (1 read, 2 write), truncate, append
+  native_method :__reopen,  [:string, :int, :int, :int], :nil, "sp_StringIO_restart"
   native_method :sync,     [], :bool,    "sp_StringIO_sync"
   native_method :isatty,   [], :bool,    "sp_StringIO_isatty"
   native_method :tty?,     [], :bool,    "sp_StringIO_isatty"
@@ -98,6 +119,9 @@ end
 # With a block, yields the io and returns the block's value; without, acts
 # as .new.
 class StringIO
+  # Enumerable over its lines, which #each yields, as CRuby's StringIO is
+  include Enumerable
+
   def self.open(init = nil, mode = nil)
     io = if mode
       StringIO.new(init, mode)
@@ -116,11 +140,19 @@ class StringIO
   # readpartial / sysread / read_nonblock: read(n), but EOFError at the end
   # of the string, as CRuby's StringIO does. read_nonblock answers nil there
   # instead when given exception: false. A given buffer is emptied at the end.
-  # Neither passes its buffer on to the other: that changed how the buffer
-  # parameter is passed, and the caller's buffer stopped seeing the replace.
-  def readpartial(maxlen, outbuf = nil)
-    raise ArgumentError, "negative length #{maxlen} given" if maxlen < 0
-    s = maxlen == 0 ? String.new : read(maxlen)   # a new BINARY String, as CRuby's
+  # Without a length (or a nil one) each reads the rest, "" at the end, as
+  # read does. Neither passes its buffer on to the other: that changed how
+  # the buffer parameter is passed, and the caller's buffer stopped seeing
+  # the replace.
+  def readpartial(maxlen = nil, outbuf = nil)
+    if maxlen.nil?
+      s = read
+      return s unless outbuf
+      outbuf.replace(s)
+      return outbuf
+    end
+    n = __read_len(maxlen)
+    s = n == 0 ? String.new : read(n)   # a new BINARY String, as CRuby's
     if s.nil?
       outbuf.replace("") if outbuf
       raise EOFError, "end of file reached"
@@ -133,8 +165,14 @@ class StringIO
 
   def read_nonblock(maxlen, outbuf = nil, exception: true)
     raise FrozenError, "can't modify frozen StringIO" if frozen?
-    raise ArgumentError, "negative length #{maxlen} given" if maxlen < 0
-    s = maxlen == 0 ? String.new : read(maxlen)   # a new BINARY String, as CRuby's
+    if maxlen.nil?
+      s = read
+      return s unless outbuf
+      outbuf.replace(s)
+      return outbuf
+    end
+    n = __read_len(maxlen)
+    s = n == 0 ? String.new : read(n)   # a new BINARY String, as CRuby's
     if s.nil?
       outbuf.replace("") if outbuf
       raise EOFError, "end of file reached" if exception
@@ -145,11 +183,28 @@ class StringIO
     outbuf
   end
 
-  # The iteration surface, plain Ruby over gets / getc / getbyte. The BLOCK
-  # form only: CRuby answers an Enumerator when no block is given, and a
-  # method returning either that or `self` is a union spinel's typing has no
-  # slot for -- `readlines.each` / `each_char.to_a` say the same thing here.
+  # a read length: an Integer, or what #to_int makes one; not negative
+  def __read_len(maxlen)
+    n = if maxlen.is_a?(Integer)
+      maxlen
+    elsif maxlen.respond_to?(:to_int)
+      maxlen.to_int
+    else
+      raise TypeError, "no implicit conversion of #{maxlen.class} into Integer"
+    end
+    raise ArgumentError, "negative length #{n} given" if n < 0
+    n
+  end
+
+  # syswrite: write, of one argument (the bytes written)
+  def syswrite(s)
+    write(s)
+  end
+
+  # The iteration surface, plain Ruby over gets / getc / getbyte. Without a
+  # block each answers an Enumerator, as CRuby's does.
   def each_line(sep = "\n", limit = nil, chomp: false)
+    return to_enum(:each_line, sep, limit, chomp: chomp) unless block_given?
     # new locals: the spliced parameters would follow a block that rebinds the
     # variables passed in
     s = sep.is_a?(String) ? sep.to_s : sep
@@ -179,6 +234,7 @@ class StringIO
 
 
   def each_char
+    return to_enum(:each_char) unless block_given?
     while (ch = getc)
       yield ch
     end
@@ -186,8 +242,178 @@ class StringIO
   end
 
   def each_byte
+    return to_enum(:each_byte) unless block_given?
     while !eof?
       yield getbyte
+    end
+    self
+  end
+
+  def each_codepoint
+    return to_enum(:each_codepoint) unless block_given?
+    while (ch = getc)
+      # a position inside a multibyte character: getc answers the stray bytes
+      raise ArgumentError, "invalid byte sequence in #{ch.encoding}" unless ch.valid_encoding?
+      yield ch.ord
+    end
+    self
+  end
+
+  # #ungetc / #ungetbyte: push a String's bytes (an Integer: the character
+  # of that codepoint, or that byte) back in front of the position, as
+  # CRuby's StringIO does; nil pushes nothing. Both answer nil.
+  def ungetc(c)
+    return nil if c.nil?
+    if c.is_a?(Integer)
+      __ungetbytes(external_encoding == Encoding::BINARY ? c.chr : c.chr(Encoding::UTF_8))
+    else
+      __ungetbytes(__str_arg(c))
+    end
+    nil
+  end
+
+  def ungetbyte(c)
+    return nil if c.nil?
+    if c.is_a?(Integer)
+      __ungetbytes((c & 0xff).chr)
+    else
+      __ungetbytes(__str_arg(c))
+    end
+    nil
+  end
+
+  # a String argument, through #to_str, else TypeError (CRuby's StringValue)
+  def __str_arg(c)
+    return c if c.is_a?(String)
+    raise TypeError, "no implicit conversion of #{c.class} into String" unless c.respond_to?(:to_str)
+    c.to_str
+  end
+
+  # printf: the formatted String, written; nil, as IO#printf answers
+  def printf(fmt, *args)
+    write(format(fmt, *args))
+    nil
+  end
+
+  # write_nonblock never blocks on a String: it is #write
+  def write_nonblock(s, exception: true)
+    write(s)
+  end
+
+  # A StringIO is always in sync
+  def sync=(v)
+    v
+  end
+
+  # The StringIO's own encoding once #binmode or #set_encoding set one, else
+  # its String's
+  def external_encoding
+    e = __enc
+    if e == 1
+      Encoding::BINARY
+    elsif e == 2
+      Encoding::UTF_8
+    elsif e == 3
+      Encoding::UTF_16LE
+    elsif e == 4
+      Encoding::UTF_16BE
+    elsif e == 5
+      Encoding::UTF_32LE
+    elsif e == 6
+      Encoding::UTF_32BE
+    else
+      string.encoding
+    end
+  end
+
+  def internal_encoding
+    nil
+  end
+
+  # An Encoding or its name ("ext:int" takes the first); nil is the default
+  # external, UTF-8. Spinel's Strings are UTF-8 or BINARY, so another
+  # encoding raises rather than read as one of them.
+  def set_encoding(ext, int = nil, **opts)
+    name = ext.nil? ? "UTF-8" : ext.to_s.split(":").first.to_s.upcase
+    if name == "UTF-8"
+      __set_enc(2)
+    elsif name == "ASCII-8BIT" || name == "BINARY"
+      __set_enc(1)
+    else
+      raise NotImplementedError, "StringIO#set_encoding(#{name}): spinel's Strings are UTF-8 or ASCII-8BIT"
+    end
+    self
+  end
+
+  # A byte order mark at the start is skipped, and the StringIO's encoding
+  # becomes its encoding (its String's too when it can write it), as CRuby's;
+  # nil when there is none or the StringIO is not readable. Spinel has no
+  # UTF-16/32 Strings: under their marks the StringIO reads BINARY, and a
+  # write raises NotImplementedError.
+  def set_encoding_by_bom
+    raise FrozenError, "can't modify frozen StringIO: #{inspect}" if frozen?
+    return nil if closed_read?
+    s = string
+    n = s.bytesize
+    b0 = n > 0 ? s.getbyte(0) : -1
+    b1 = n > 1 ? s.getbyte(1) : -1
+    if n >= 3 && b0 == 0xEF && b1 == 0xBB && s.getbyte(2) == 0xBF
+      __bom(3, 2)
+      Encoding::UTF_8
+    elsif n >= 4 && b0 == 0xFF && b1 == 0xFE && s.getbyte(2) == 0 && s.getbyte(3) == 0
+      __bom(4, 5)
+      Encoding::UTF_32LE
+    elsif n >= 2 && b0 == 0xFF && b1 == 0xFE
+      __bom(2, 3)
+      Encoding::UTF_16LE
+    elsif n >= 2 && b0 == 0xFE && b1 == 0xFF
+      __bom(2, 4)
+      Encoding::UTF_16BE
+    elsif n >= 4 && b0 == 0 && b1 == 0 && s.getbyte(2) == 0xFE && s.getbyte(3) == 0xFF
+      __bom(4, 6)
+      Encoding::UTF_32BE
+    end
+  end
+
+  def __bom(len, enc)
+    self.pos = len
+    __set_enc(enc)
+  end
+
+  # #reopen: start over -- with no argument on an empty String, read-write;
+  # on a String (and a mode: a String, or IO::* flags); or as a copy of
+  # another StringIO (#to_strio converts), CRuby's argument forms. Position
+  # and line number restart at 0 (a copy takes the other's).
+  def reopen(*args)
+    if args.empty?
+      __reopen(+"", 0, 0, 0)
+    elsif args.size == 1 && !args[0].is_a?(String)
+      o = args[0]
+      o = o.to_strio if !o.is_a?(StringIO) && o.respond_to?(:to_strio)
+      raise TypeError, "can't convert #{args[0].class} into StringIO" unless o.is_a?(StringIO)
+      # read before the restart: o may be self
+      str = o.string
+      sides = (o.closed_read? ? 1 : 0) | (o.closed_write? ? 2 : 0)
+      pos = o.pos
+      lineno = o.lineno
+      __reopen(str, sides, 0, 0)
+      self.pos = pos
+      self.lineno = lineno
+    else
+      str = __str_arg(args[0])
+      if args.size == 1
+        __reopen(str, str.frozen? ? 2 : 0, 0, 0)
+      elsif args[1].is_a?(Integer)
+        m = args[1]
+        acc = m & 3
+        sides = acc == File::WRONLY ? 1 : (acc == File::RDWR ? 0 : 2)
+        __reopen(str, sides, (m & File::TRUNC) != 0 ? 1 : 0, (m & File::APPEND) != 0 ? 1 : 0)
+      else
+        ms = __str_arg(args[1])
+        c = ms[0]
+        sides = ms.include?("+") ? 0 : (c == "r" ? 2 : 1)
+        __reopen(str, sides, c == "w" ? 1 : 0, c == "a" ? 1 : 0)
+      end
     end
     self
   end

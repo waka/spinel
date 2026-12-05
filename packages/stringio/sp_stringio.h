@@ -29,11 +29,18 @@ typedef struct sp_StringIO_s {
   sp_String *str;
   int ro;              /* no write: 1 opened on a frozen String (even after
                           #string=), 2 handed one by #string= */
+  int lock;            /* 1 while a thread writes (sio_lock, threaded build) */
+  int enc;             /* the StringIO's own encoding, set by #binmode /
+                          #set_encoding: 0 none (its String's), SIO_ENC_BINARY,
+                          SIO_ENC_UTF8; 3..6 the UTF-16LE/16BE/32LE/32BE
+                          #set_encoding_by_bom found, read as BINARY */
 } sp_StringIO;
 
 sp_StringIO *sp_StringIO_new(sp_int cls_id);
 sp_StringIO *sp_StringIO_new_s(sp_int cls_id, const char *init);
 sp_StringIO *sp_StringIO_new_sm(sp_int cls_id, const char *init, const char *mode);
+sp_StringIO *sp_StringIO_new_si(sp_int cls_id, const char *init, sp_int flags);
+sp_StringIO *sp_StringIO_new_sa(sp_int cls_id, const char *init, sp_RbVal mode);
 const char *sp_StringIO_string(sp_StringIO *s);
 sp_int sp_StringIO_pos(sp_StringIO *s);
 sp_int sp_StringIO_set_pos(sp_StringIO *s, sp_int p);
@@ -49,6 +56,8 @@ sp_int sp_StringIO_putc_i(sp_StringIO *s, sp_int ch);                 /* the [:i
 sp_RbVal sp_StringIO_putc_v(sp_StringIO *s, sp_RbVal v);             /* a run-time value; answers it */
 const char *sp_StringIO_read(sp_StringIO *s);
 const char *sp_StringIO_read_n(sp_StringIO *s, sp_int n);
+/* read(length): to the end for a nil length, as read with none */
+const char *sp_StringIO_read_opt(sp_StringIO *s, sp_RbVal n);
 const char *sp_StringIO_gets(sp_StringIO *s);
 const char *sp_StringIO_getc(sp_StringIO *s);
 sp_RbVal sp_StringIO_getbyte(sp_StringIO *s);   /* nil at the end */
@@ -57,6 +66,16 @@ const char *sp_StringIO_readchar(sp_StringIO *s);
 sp_int sp_StringIO_rewind(sp_StringIO *s);
 sp_int sp_StringIO_seek(sp_StringIO *s, sp_int off);
 sp_int sp_StringIO_tell(sp_StringIO *s);
+void sp_StringIO_close_read(sp_StringIO *s);
+void sp_StringIO_close_write(sp_StringIO *s);
+sp_bool sp_StringIO_closed_read_p(sp_StringIO *s);
+sp_bool sp_StringIO_closed_write_p(sp_StringIO *s);
+sp_int sp_StringIO_set_lineno(sp_StringIO *s, sp_int n);
+void sp_StringIO_ungetbytes(sp_StringIO *s, const char *d);
+sp_StringIO *sp_StringIO_set_enc(sp_StringIO *s, sp_int e);
+sp_int sp_StringIO_enc(sp_StringIO *s);
+sp_StringIO *sp_StringIO_binmode(sp_StringIO *s);
+void sp_StringIO_restart(sp_StringIO *s, const char *str, sp_int sides, sp_int trunc, sp_int append);
 sp_bool sp_StringIO_eof_p(sp_StringIO *s);
 sp_int sp_StringIO_truncate(sp_StringIO *s, sp_int l);
 void sp_StringIO_close(sp_StringIO *s);
@@ -95,6 +114,8 @@ void sp_StringIO_scan_gc(void *p);          /* GC scan: what a subclass's scan m
 void sp_StringIO_init(sp_StringIO *s, sp_int cls_id);
 void sp_StringIO_init_s(sp_StringIO *s, sp_int cls_id, const char *init);
 void sp_StringIO_init_sm(sp_StringIO *s, sp_int cls_id, const char *init, const char *mode);
+void sp_StringIO_init_si(sp_StringIO *s, sp_int cls_id, const char *init, sp_int flags);
+void sp_StringIO_init_sa(sp_StringIO *s, sp_int cls_id, const char *init, sp_RbVal mode);
 /* --share-strings: the forms over the String as its shared handle (the
    binding's `native_share`): opened on it, with a mode, or on a String of
    its own; and #string answering that handle itself */

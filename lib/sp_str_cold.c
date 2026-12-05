@@ -38,7 +38,20 @@ void sp_re_set_lit_match(const char *str, sp_int beg, sp_int end);
    rb_enc_isprint refuses: a C1 control (Cc), a line or paragraph separator
    (Zl, Zp), a surrogate (Cs) and an unassigned codepoint (Cn). A format
    character (Cf) and a space (Zs) print as they are. */
+#ifndef SP_STR_INSPECT_UNICODE
+#define SP_STR_INSPECT_UNICODE 1
+#endif
 static int sp_cp_inspect_escapes(uint32_t cp) {
+#if !SP_STR_INSPECT_UNICODE
+  /* -DSP_STR_INSPECT_UNICODE=0 (small-flash targets): no 16 KB category
+     table. The classes that do not change between Unicode versions stay
+     escaped -- C1 controls, the line and paragraph separators, surrogates,
+     noncharacters, past U+10FFFF -- and an unassigned codepoint prints as
+     itself, where CRuby escapes it. */
+  return (cp >= 0x80 && cp <= 0x9f) || cp == 0x2028 || cp == 0x2029 ||
+         (cp >= 0xd800 && cp <= 0xdfff) || (cp >= 0xfdd0 && cp <= 0xfdef) ||
+         (cp & 0xfffe) == 0xfffe || cp > 0x10ffff;
+#endif
   size_t lo = 0, hi = RE_PROP_GC_RUN_COUNT;
   while (hi - lo > 1) {
     size_t mid = (lo + hi) / 2;
@@ -323,18 +336,20 @@ const char*sp_str_delete_suffix(const char*s,const char*p){SP_GC_ROOT_STR(s);SP_
    length-tracked heap string so any interior NUL survives. (A frozen
    literal with an embedded NUL is still truncated at the C level -- that
    needs length-tracked literals, out of scope.) */
-const char*sp_str_strip(const char*s){SP_GC_ROOT_STR(s);if(!s)sp_nil_recv("strip");size_t len=sp_str_byte_len(s);size_t a=0;while(a<len&&(isspace((unsigned char)s[a])||s[a]=='\0'))a++;size_t b=len;while(b>a&&(isspace((unsigned char)s[b-1])||s[b-1]=='\0'))b--;size_t n=b-a;char*r=sp_str_alloc(n);memcpy(r,s+a,n);r[n]=0;return sp_str_bin_like(s,r);}
+const char*sp_str_strip(const char*s){SP_GC_ROOT_STR(s);if(!s)sp_nil_recv("strip");size_t len=sp_str_byte_len(s);size_t a=0;while(a<len&&(isspace((unsigned char)s[a])||s[a]=='\0'))a++;sp_str_lstrip_check(s,a,len);sp_str_rstrip_check(s);size_t b=len;while(b>a&&(isspace((unsigned char)s[b-1])||s[b-1]=='\0'))b--;size_t n=b-a;char*r=sp_str_alloc(n);memcpy(r,s+a,n);r[n]=0;return sp_str_bin_like(s,r);}
 const char*sp_str_chomp(const char*s){SP_GC_ROOT_STR(s);if(!s)sp_nil_recv("chomp");size_t l=sp_str_byte_len(s);if(l>=2&&s[l-2]=='\r'&&s[l-1]=='\n')l-=2;else if(l>0&&s[l-1]=='\n')l--;else if(l>0&&s[l-1]=='\r')l--;char*r=sp_str_alloc_raw(l+1);memcpy(r,s,l);r[l]=0;sp_str_set_len(r,l);return sp_str_bin_like(s,r);}
 /* Issue #881: `"hello!".chomp("!")` strips the explicit separator.
    Empty sep strips any trailing newlines (CRuby paragraph mode).
-   NULL sep is caller's responsibility (codegen routes nil to a
-   no-op before calling). */
+   A NULL sep is nil, which strips nothing: the answer is a copy. */
 const char *sp_str_chomp_sep(const char *s, const char *sep) {SP_GC_ROOT_STR(s);SP_GC_ROOT_STR(sep);
   if (!s) sp_nil_recv("chomp");
   size_t l = sp_str_byte_len(s);   /* byte-exact (#4527) */
   /* "\n" is the record separator's own case: it also takes a trailing "\r\n" or "\r" */
   if (sep && sep[0] == '\n' && sp_str_byte_len(sep) == 1) return sp_str_chomp(s);
-  if (!sep || !sp_str_byte_len(sep)) {
+  if (!sep) {
+    /* nil: nothing is removed */
+  }
+  else if (!sp_str_byte_len(sep)) {
     /* Empty sep = paragraph mode: strip trailing \r\n pairs and
        standalone \n's, but NOT standalone \r's. A trailing \r that
        is not part of a \r\n pair stops the stripping. */
@@ -354,7 +369,7 @@ else {
   sp_str_set_len(r, l);
   return sp_str_bin_like(s,r);
 }
-const char*sp_str_chop(const char*s){SP_GC_ROOT_STR(s);if(!s)sp_nil_recv("chop");size_t l=sp_str_byte_len(s);if(l>0){if(l>=2&&s[l-2]=='\r'&&s[l-1]=='\n')l-=2;else{l--;/* back up over any UTF-8 continuation bytes to the char boundary (#3085) */while(l>0&&((unsigned char)s[l]&0xC0)==0x80)l--;}}char*r=sp_str_alloc_raw(l+1);memcpy(r,s,l);r[l]=0;sp_str_set_len(r,l);return sp_str_bin_like(s,r);}
+const char*sp_str_chop(const char*s){SP_GC_ROOT_STR(s);if(!s)sp_nil_recv("chop");size_t l=sp_str_byte_len(s);if(l>0){if(l>=2&&s[l-2]=='\r'&&s[l-1]=='\n')l-=2;else{l--;/* back up over any UTF-8 continuation bytes to the char boundary (#3085); a BINARY String's bytes are its characters */if(!sp_str_is_binary(s))while(l>0&&((unsigned char)s[l]&0xC0)==0x80)l--;}}char*r=sp_str_alloc_raw(l+1);memcpy(r,s,l);r[l]=0;sp_str_set_len(r,l);return sp_str_bin_like(s,r);}
 /* byte-exact search and lengths: strstr/strlen stop at an embedded NUL, so a
    pattern or subject holding one matched the wrong place or not at all (the
    opportunistic NUL policy -- fix what is met). */
@@ -413,9 +428,9 @@ const char*sp_str_undump(const char*s){SP_GC_ROOT_STR(s);
     }
     else out[oi++]=c;
   }
-  out[oi]=0;sp_str_set_len(out,oi);return out;
+  out[oi]=0;sp_str_set_len(out,oi);return sp_str_bin_like(s,out);   /* the dumped String's encoding, as CRuby's undump keeps it */
 }
-const char*sp_str_succ_impl(const char*s){SP_GC_ROOT_STR(s);if(!s)sp_nil_recv("succ");size_t l=sp_str_byte_len(s);if(l==0){char*r=sp_str_alloc_raw(1);r[0]=0;sp_str_set_len(r,0);return sp_str_bin_like(s,r);}/* Find start of last codepoint */size_t lc=l-1;while(lc>0&&((unsigned char)s[lc]&0xC0)==0x80)lc--;if((unsigned char)s[lc]>=0x80){/* Multibyte tail: increment its codepoint */uint32_t cp;sp_utf8_decode(s+lc,&cp);cp++;char enc[4];int el=sp_utf8_encode(cp,enc);char*r=sp_str_alloc_raw(lc+el+1);memcpy(r,s,lc);memcpy(r+lc,enc,el);r[lc+el]=0;sp_str_set_len(r,lc+(size_t)el);return sp_str_bin_like(s,r);}/* ASCII tail: CRuby's alnum-aware carry. The rightmost alphanumeric
+const char*sp_str_succ_impl(const char*s){SP_GC_ROOT_STR(s);if(!s)sp_nil_recv("succ");size_t l=sp_str_byte_len(s);if(l==0){char*r=sp_str_alloc_raw(1);r[0]=0;sp_str_set_len(r,0);return sp_str_bin_like(s,r);}/* a BINARY String's bytes are its characters: no alphanumeric among them, and the last byte steps with a carry (0xFF to 0x00, a 0x01 prepended past the first byte), as CRuby's does */if(sp_str_is_binary(s)){sp_int k=(sp_int)l-1;while(k>=0&&!((((unsigned char)s[k])>='0'&&((unsigned char)s[k])<='9')||(((unsigned char)s[k])>='a'&&((unsigned char)s[k])<='z')||(((unsigned char)s[k])>='A'&&((unsigned char)s[k])<='Z')))k--;if(k<0){char*r=sp_str_alloc_raw(l+2);memcpy(r+1,s,l);r[l+1]=0;sp_int i=(sp_int)l;for(;i>=1;i--){if((unsigned char)r[i]!=0xFF){r[i]=(char)((unsigned char)r[i]+1);break;}r[i]=0;}if(i>=1){memmove(r,r+1,l);r[l]=0;sp_str_set_len(r,l);}else{r[0]=1;sp_str_set_len(r,l+1);}return sp_str_bin_like(s,r);}}else{/* Find start of last codepoint */size_t lc=l-1;while(lc>0&&((unsigned char)s[lc]&0xC0)==0x80)lc--;if((unsigned char)s[lc]>=0x80){/* Multibyte tail: increment its codepoint */uint32_t cp;sp_utf8_decode(s+lc,&cp);cp++;char enc[4];int el=sp_utf8_encode(cp,enc);char*r=sp_str_alloc_raw(lc+el+1);memcpy(r,s,lc);memcpy(r+lc,enc,el);r[lc+el]=0;sp_str_set_len(r,lc+(size_t)el);return sp_str_bin_like(s,r);}}/* ASCII tail: CRuby's alnum-aware carry. The rightmost alphanumeric
    increments; a wrap (9->0, z->a, Z->A) carries into the adjacent character
    when it is alphanumeric of any class, else into the nearest alphanumeric
    to the left of the SAME class (digit vs alpha); with no carry target left,

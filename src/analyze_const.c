@@ -58,6 +58,8 @@
 
 #include "analyze_internal.h"
 #include "builtin_names.h"
+#include "call_plan.h"
+#include "holder.h"
 
 typedef struct {
   Compiler *c;
@@ -252,7 +254,7 @@ static void cw_stmt_walk(ConstWalk *w, int id, int depth) {
       return;
     }
     case NK_LoadNode: {
-      /* --load-model=graph: a require naming its file runs no code of its
+      /* a require naming its file runs no code of its
          own; the file's top level is walked at its load, in load order
          (prog_top_stmts). One whose path is computed may load any. */
       const char *how = nt_str(nt, id, "how");
@@ -279,14 +281,16 @@ static void cw_top_stmt(void *w, int id) { cw_stmt(w, id, 0); }
 
 /* The constant a node reads by name: a bare or path constant, or the name
    const_get and its kin are given. */
-static const char *cw_read_name(const NodeTable *nt, int id) {
+static const char *cw_read_name(Compiler *c, int id) {
+  const NodeTable *nt = c->nt;
   switch (nt_kind(nt, id)) {
     case NK_ConstantReadNode: case NK_ConstantPathNode:
-      return nt_const_key_or_name(nt, id);   /* (const_key_at) */
+      /* (const_key_at: a read the class pass stamped with its class, `Billing::Invoice` beside a
+         top-level Invoice, names that class's key, not the value slot of its leaf) */
+      return const_key_at(c, id);
     case NK_CallNode: {
       const char *cn = nt_str(nt, id, "name");
-      int a = nt_ref(nt, id, "arguments"), an = 0;
-      const int *av = a >= 0 ? nt_arr(nt, a, "arguments", &an) : NULL;
+      int an; const int *av = nt_call_args(nt, id, &an);
       if (!cn || !is_const_query_name(cn) || an < 1) return NULL;
       NodeKind ak = nt_kind(nt, av[0]);
       return ak == NK_SymbolNode ? nt_str(nt, av[0], "value") : ak == NK_StringNode ? nt_str(nt, av[0], "content") : NULL;
@@ -330,13 +334,8 @@ static int cw_cref_at(ConstWalk *w, int id) {
       snprintf(buf, sizeof buf, "%s", q);
     }
     for (int i = 0; i < w->ncrefs; i++) if (sp_streq(w->crefs[i], buf)) return i + 1;
-    if (w->ncrefs == w->ccrefs) {
-      w->ccrefs = w->ccrefs ? w->ccrefs * 2 : 16;
-      w->crefs = realloc(w->crefs, sizeof(char *) * (size_t)w->ccrefs);
-      if (!w->crefs) { fprintf(stderr, "spinel: out of memory\n"); exit(1); }
-    }
-    w->crefs[w->ncrefs] = strdup(buf);
-    if (!w->crefs[w->ncrefs]) { fprintf(stderr, "spinel: out of memory\n"); exit(1); }
+    SP_VEC_ENSURE(w->crefs, w->ccrefs, w->ncrefs + 1, 16);
+    w->crefs[w->ncrefs] = sp_xstrdup(buf);
     return ++w->ncrefs;
   }
   return 0;
@@ -356,6 +355,8 @@ int an_const_read_finds(Compiler *c, int id, const char *name) {
 }
 
 static int const_class_presence(Compiler *c, int id, int program);
+static void plain_headers_build(Compiler *c);
+static void plain_headers_free(void);
 
 /* 1 + the Integer or Float literal write node `first` assigns when it is
    its constant's only write (LocalVar.const_lit), else 0 */
@@ -389,10 +390,10 @@ void an_const_presence(Compiler *c) {
   const NodeTable *nt = c->nt;
   ConstWalk w = { .c = c, .nt = nt, .clean = 1, .par = comp_parent_map(c) };
   size_t nn = (size_t)(nt->count > 0 ? nt->count : 1), nc = (size_t)(c->nconsts > 0 ? c->nconsts : 1);
-  w.settled = calloc(nn, 1);
-  w.seen = calloc(nc, 1);
-  w.plain = calloc(nc, 1);
-  char *listed_only = calloc(nc, 1);      /* per constant: early only to a `constants` listing */
+  w.settled = sp_xcalloc(nn, 1);
+  w.seen = sp_xcalloc(nc, 1);
+  w.plain = sp_xcalloc(nc, 1);
+  char *listed_only = sp_xcalloc(nc, 1);      /* per constant: early only to a `constants` listing */
   if (!w.settled || !w.seen || !w.plain ||
       !listed_only) {
     fprintf(stderr, "spinel: out of memory\n"); exit(1);
@@ -405,7 +406,7 @@ void an_const_presence(Compiler *c) {
       if (dn && is_const_missing_name(dn)) w.cmissing = 1;
       if (dn && (is_native_decl_name(dn) || is_method_missing_name(dn))) w.native_own = 1;
     }
-    else if (k == NK_ClassNode || k == NK_ModuleNode) {
+    else if (nt_is_class_or_mod_kind(k)) {
       const char *cn = class_def_key(c, id);
       if (cn && (is_builtin_class_name(cn) || is_builtin_reopen_name(cn))) w.reopened = 1;
       if (is_math_module_name(cn)) w.math_own = 1;
@@ -419,8 +420,7 @@ void an_const_presence(Compiler *c) {
     }
   }
   prog_top_stmts(c, cw_top_stmt, &w);   /* the files' top levels, in load order */
-  char *first_settled = calloc(nc, 1), *early_reads = calloc(nc, 1);
-  if (!first_settled || !early_reads) { fprintf(stderr, "spinel: out of memory\n"); exit(1); }
+  char *first_settled = sp_xcalloc(nc, 1), *early_reads = sp_xcalloc(nc, 1);
   for (int i = 0; i < c->nconsts; i++) {
     int early, first = elab_const_first_write(c, c->consts[i].name, &early);
     first_settled[i] = first >= 0 && w.settled[first];
@@ -430,9 +430,16 @@ void an_const_presence(Compiler *c) {
   /* Every read and listing asks at its statement's point, including the
      defining statement of a body that may run later. */
   for (int id = 0; id < nt->count; id++) {
-    const char *rn = cw_read_name(nt, id), *cn = nt_kind(nt, id) == NK_CallNode ? nt_str(nt, id, "name") : NULL;
+    const char *rn = cw_read_name(c, id), *cn = nt_kind(nt, id) == NK_CallNode ? nt_str(nt, id, "name") : NULL;
     LocalVar *lv = rn && !cw_path_target(&w, id) ? comp_const(c, rn) : NULL;
-    int listed = cn && is_constants_list_name(cn), computed = cn && !rn && is_const_query_name(cn) && nt_ref(nt, id, "arguments") >= 0;
+    /* (a send lists as the call it sends; one of a computed name onto self in a class body may send `constants`,
+       and the dynamic send's arm, made after this pass, lists at the send's point) */
+    const char *sn = cn ? call_sent_name(nt, id, NULL) : NULL;
+    int rv = cn ? nt_ref(nt, id, "receiver") : -1;
+    const Scope *ss = cn && !sn ? comp_scope_of(c, id) : NULL;
+    int body_send = ss && !ss->name && is_send_family(cn) && (rv < 0 || nt_kind(nt, rv) == NK_SelfNode) && holder_cbody(c, id) >= 0;
+    int listed = cn && (sn ? is_constants_list_name(sn) : body_send),
+        computed = cn && !rn && is_const_query_name(cn) && nt_ref(nt, id, "arguments") >= 0;
     /* `A.const_defined?(:X)` with X keyed by owner only (A__X, B__X: two
        modules own an X) asks the slot A's chain finds; a receiver known
        only at run time asks each constant of that leaf */
@@ -440,7 +447,7 @@ void an_const_presence(Compiler *c) {
     if (leaf_q) {
       int r = nt_ref(nt, id, "receiver");
       NodeKind rk = r >= 0 ? nt_kind(nt, r) : NK_NONE;
-      if (rk == NK_ConstantReadNode || rk == NK_ConstantPathNode) {
+      if (nt_is_const_ref_kind(rk)) {
         lv = const_defined_slot(c, const_get_recv_class(c, id, r), rn);
         if (lv) leaf_q = 0;
       }
@@ -470,15 +477,14 @@ void an_const_presence(Compiler *c) {
      read tests it early. */
   for (int i = 0; i < c->nconsts; i++)
     if (c->consts[i].const_early &&
-        ((w.cmissing && !listed_only[i]) || comp_class_index(c, c->consts[i].name) >= 0))
+        ((w.cmissing && !listed_only[i]) || comp_class_c_name_exists(c, c->consts[i].name)))
       c->consts[i].const_early = 0;
   /* the name a flagged read shows ahead of the constant: "" at the top
      level. Each mark is a string (nt_node_set_str); every mark is found
      first and set after the last read of w.par (comp_parent_map, which the
      edits nt_parents names replace), below the presence marks. */
-  int *cref = calloc(nn, sizeof(int));   /* per node: 1 + its cw_cref_at, 0 for no flagged read */
-  char *own = calloc(nn, 1);             /* per node: a read that asks its own class's flag */
-  if (!cref || !own) { fprintf(stderr, "spinel: out of memory\n"); exit(1); }
+  int *cref = sp_xcalloc(nn, sizeof(int));
+  char *own = sp_xcalloc(nn, 1);
   for (int id = 0; id < nt->count; id++) {
     LocalVar *lv = nt_kind(nt, id) == NK_ConstantReadNode ? comp_const_at(c, id) : NULL;
     if (lv && lv->const_early && cw_placed(&w, id)) cref[id] = 1 + cw_cref_at(&w, id);
@@ -492,16 +498,20 @@ void an_const_presence(Compiler *c) {
     if (c->classes[ci].def_node >= 0 && nt_kind(nt, c->classes[ci].def_node) == NK_ConstantPathWriteNode)
       for (int e = c->classes[ci].enclosing_class; e >= 0 && !c->classes[e].path_ns; e = c->classes[e].enclosing_class)
         c->classes[e].path_ns = 1;
+  plain_headers_build(c);
   NodeKind kinds[] = { NK_ConstantReadNode, NK_ConstantPathNode };
   for (int k = 0; k < 2; k++) NT_FOREACH_KIND(nt, kinds[k], id) {
     int parent = w.par[id];
     NodeKind pk = nt_kind(nt, parent);
-    if (cw_path_target(&w, id) || ((pk == NK_ClassNode || pk == NK_ModuleNode) && nt_ref(nt, parent, "constant_path") == id)) continue;
+    if (cw_path_target(&w, id) || ((nt_is_class_or_mod_kind(pk)) && nt_ref(nt, parent, "constant_path") == id)) continue;
     int ci = const_class_presence(c, id, 1);
     if (!ci) continue;
     c->classes[ci - 1].presence_read = 1;
-    if (nt_kind(nt, c->classes[ci - 1].def_node) == NK_ConstantPathWriteNode && id < (int)nn) own[id] = 1;
+    if (id >= (int)nn) continue;
+    if (!an_class_needs_presence(c, ci - 1)) own[id] = 2;   /* a plain header's class (plain_presence) */
+    else if (nt_kind(nt, c->classes[ci - 1].def_node) == NK_ConstantPathWriteNode) own[id] = 1;
   }
+  plain_headers_free();
   /* Class#subclasses lists the subclasses whose header has run, as CRuby's
      does while classes load (a library walking a class's descendants from
      class bodies sees only those loaded so far): the call asks each
@@ -529,7 +539,8 @@ void an_const_presence(Compiler *c) {
   for (int id = 0; id < (int)nn && id < nt->count; id++) {
     /* (a read a desugar made with its holder's name keeps it) */
     if (cref[id] && !nt_str(nt, id, "const_cref")) nt_node_set_str((NodeTable *)nt, id, "const_cref", cref[id] > 1 ? w.crefs[cref[id] - 2] : "");
-    if (own[id]) nt_node_set_str((NodeTable *)nt, id, "own_presence", "1");
+    if (own[id] == 1) nt_node_set_str((NodeTable *)nt, id, "own_presence", "1");
+    if (own[id] == 2) nt_node_set_str((NodeTable *)nt, id, "plain_presence", "1");
   }
   free(cref); free(own);
   for (int i = 0; i < w.ncrefs; i++) free(w.crefs[i]);
@@ -552,16 +563,103 @@ int const_has_flag(const LocalVar *lv) {
    builder is written under (path_ns) only. */
 static int header_in_unplaced_file(Compiler *c, int ci) {
   int node = c->classes[ci].def_node;
-  return prog_has_files(c) && node >= 0 && elab_point_from(c, node).region > 0;
+  return node >= 0 && elab_point_from(c, node).region > 0;
 }
 int an_class_needs_presence(Compiler *c, int ci) {
   if (ci < 0 || ci >= c->nclasses) return 0;
   /* A builtin already exists; a later header only reopens it. */
   if (c->classes[ci].is_builtin_const || builtin_class_id(c->classes[ci].name) ||
       is_builtin_exception_name(c->classes[ci].name)) return 0;
+  /* (a singleton class the passes made for one object, `def U.inspect`, is no constant of the program) */
+  if (c->classes[ci].is_singleton_of || c->object_standin == ci + 1) return 0;
   int node = c->classes[ci].def_node;
   if (node >= 0 && nt_kind(c->nt, node) == NK_ConstantPathWriteNode) return 1;
+  /* (a builder under a condition, `K = Class.new { } unless defined?(K)`: the class is present once it has run,
+     and a read ahead of it or after it, which it may not have, asks) */
+  if (node >= 0 && nt_kind(c->nt, node) == NK_ConstantWriteNode && elab_point_may(c, node)) return 1;
   return c->classes[ci].path_ns || header_in_unplaced_file(c, ci);
+}
+/* A class of the program's own that only plain headers (`class K`, `module
+   K`) open, each a statement the load phase runs at its point in region 0
+   without a condition, is present once the first of them has run, as an
+   assignment makes its constant: a read the program writes ahead of it
+   raises NameError. 1 + that header, or 0 for any other class: one a
+   constant write binds (`K = Class.new`, an alias of it), or a header
+   opens that has no point (in a method, a block, a file loaded from a
+   method or under a condition), whose presence the record cannot tell. A
+   header with the class's leaf name the record does not map to a class
+   counts as one of its own. */
+/* (the table class_first_header answers from, built once per constant
+   pass over every header and constant write at once: per class, 1 + its
+   first header, 0 for none seen, -1 for a class that does not qualify) */
+static int *plain_first, plain_nclasses;
+static const char *class_leaf(const char *full) {
+  const char *l = full ? strrchr(full, ':') : NULL;
+  return l ? l + 1 : full;
+}
+static const Compiler *leaf_c;
+static int leaf_cmp(const void *a, const void *b) {
+  return strcmp(class_leaf(leaf_c->classes[*(const int *)a].name), class_leaf(leaf_c->classes[*(const int *)b].name));
+}
+/* Disqualify each class whose leaf name is `leaf` (`by`: the class indices
+   sorted by leaf) */
+static void plain_drop_leaf(Compiler *c, const int *by, int n, const char *leaf) {
+  int a = 0, b = n;
+  while (a < b) { int m = (a + b) / 2; if (strcmp(class_leaf(c->classes[by[m]].name), leaf) < 0) a = m + 1; else b = m; }
+  for (; a < n && sp_streq(class_leaf(c->classes[by[a]].name), leaf); a++) plain_first[by[a]] = -1;
+}
+static void plain_headers_build(Compiler *c) {
+  const NodeTable *nt = c->nt;
+  int n = c->nclasses, nb = 0;
+  free(plain_first);
+  plain_first = sp_xcalloc((size_t)(n ? n : 1), sizeof *plain_first);
+  int *by = sp_xmalloc(sizeof(int) * (size_t)(n ? n : 1));
+  plain_nclasses = n;
+  for (int ci = 0; ci < n; ci++) {
+    const char *full = c->classes[ci].name;
+    int def = c->classes[ci].def_node;
+    NodeKind dk = def >= 0 ? nt_kind(nt, def) : NK_NONE;
+    if (!full || c->classes[ci].is_builtin_const || builtin_class_id(full) || is_builtin_exception_name(full) ||
+        (!nt_is_class_or_mod_kind(dk))) plain_first[ci] = -1;
+    if (full) by[nb++] = ci;
+  }
+  leaf_c = c;
+  qsort(by, (size_t)nb, sizeof *by, leaf_cmp);
+  NodeKind hk[] = { NK_ClassNode, NK_ModuleNode };
+  for (int k = 0; k < 2; k++) NT_FOREACH_KIND(nt, hk[k], id) {
+    const char *hl = class_leaf(class_def_name(nt, id));
+    if (!hl) continue;
+    int hc = elab_header_class(c, id, NULL, NULL);
+    /* (a header the record maps to no class counts as one of each class
+       with its leaf name) */
+    if (hc < 0 || hc >= n) { plain_drop_leaf(c, by, nb, hl); continue; }
+    if (plain_first[hc] < 0) continue;
+    LoadPoint hp = elab_point_of(c, id);
+    if (hp.region != 0 || elab_point_may(c, id) || elab_in_method_body(c, id)) plain_first[hc] = -1;
+    else if (!plain_first[hc] || elab_cmp(hp, elab_point_of(c, plain_first[hc] - 1)) == PROG_BEFORE) plain_first[hc] = id + 1;
+  }
+  NodeKind wk[] = { NK_ConstantWriteNode, NK_ConstantPathWriteNode };
+  for (int k = 0; k < 2; k++) NT_FOREACH_KIND(nt, wk[k], id) {
+    int t = k ? nt_ref(nt, id, "target") : id;
+    const char *wn = t >= 0 ? nt_str(nt, t, "name") : NULL;
+    if (wn) plain_drop_leaf(c, by, nb, wn);
+  }
+  free(by);
+}
+static void plain_headers_free(void) { free(plain_first); plain_first = NULL; plain_nclasses = 0; }
+static int class_first_header(Compiler *c, int ci) {
+  (void)c;
+  return plain_first && ci >= 0 && ci < plain_nclasses && plain_first[ci] > 0 ? plain_first[ci] : 0;
+}
+/* Is this constant read one the program wrote (parsed, or a copy of one
+   parsed), not one a pass made to test or name a class it already holds
+   (a value path's arms, a rescue's class list)? */
+static int const_read_written(const NodeTable *nt, int id) {
+  for (int k = 0; k < 32 && id >= 0; k++) {
+    if (!nt->orig_lo || id < nt->orig_lo) return 1;
+    id = nt_clone_source(nt, id);
+  }
+  return 0;
 }
 /* The lexical class and its enclosing classes already exist when their
    bodies or methods run. The scope walk owns both of these facts. A path
@@ -572,21 +670,29 @@ int an_class_needs_presence(Compiler *c, int ci) {
    each, and marks those that ask `own_presence`), not a reference to the
    class the passes made of self later. */
 static int const_class_presence(Compiler *c, int id, int program) {
-  const char *nm = key_name(c, id);
+  /* (a class test a split made: no instance of a class not yet defined exists) */
+  if (nt_int(c->nt, id, "class_test", 0)) return 0;
   NodeKind ik = nt_kind(c->nt, id);
-  int ci = !nm ? -1 : ik == NK_ConstantReadNode || ik == NK_ConstantPathNode ? const_node_class_index(c, id) : comp_class_index(c, nm);
-  if (!an_class_needs_presence(c, ci)) return 0;
-  int def = c->classes[ci].def_node, in_own = 0;
+  int ci = nt_is_const_ref_kind(ik) ? const_node_class_index(c, id) : -1;
+  int plain = 0;
+  if (!an_class_needs_presence(c, ci)) {
+    /* (a plain header's class: the constant pass answers each read once and
+       marks those that ask `plain_presence`, so a later ask costs no walk
+       and no rebuild of the record) */
+    if (!program) return ci >= 0 && nt_str(c->nt, id, "plain_presence") ? ci + 1 : 0;
+    plain = const_read_written(c->nt, id) ? class_first_header(c, ci) : 0;
+    if (!plain) return 0;
+  }
+  int def = plain ? plain - 1 : c->classes[ci].def_node, in_own = 0;
   Scope *scope = comp_scope_of(c, id);
   int own = scope && scope->class_id >= 0 ? scope->class_id : id < c->node_cap ? c->node_cbody[id] : -1;
   for (; own >= 0 && !in_own; own = c->classes[own].enclosing_class) in_own = own == ci;
   if (nt_kind(c->nt, def) != NK_ConstantPathWriteNode) {
     if (in_own) return 0;
     if (header_in_unplaced_file(c, ci)) return ci + 1;
-    /* a header a path builder is written under: a read that can run ahead
-       of the header (top-level code, BEGIN, a method or a proc made before
-       it), or after one that may not have run (under a condition), asks its
-       flag */
+    /* a read that can run ahead of the header (top-level code, BEGIN, a
+       method or a proc made before it), or after one that may not have run
+       (under a condition), asks its flag */
     LoadPoint rp = elab_point_from(c, id);
     return rp.region >= 0 && (elab_point_may(c, def) || elab_cmp(rp, elab_point_of(c, def)) != PROG_AFTER) ? ci + 1 : 0;
   }
@@ -602,7 +708,7 @@ static int const_class_presence(Compiler *c, int id, int program) {
 int an_class_presence_write(Compiler *c, int id) {
   NodeKind k = nt_kind(c->nt, id);
   int ci = -1;
-  if (k == NK_ClassNode || k == NK_ModuleNode) ci = elab_header_class(c, id, NULL, NULL);
+  if (nt_is_class_or_mod_kind(k)) ci = elab_header_class(c, id, NULL, NULL);
   else if (k == NK_ConstantWriteNode || k == NK_ConstantPathWriteNode) {
     /* (the class this write defines: `K = Class.new`) */
     ci = comp_class_of_def(c, id);
@@ -616,8 +722,12 @@ ConstReadEffect an_const_read_effect(Compiler *c, int id) {
   NodeKind k = nt_kind(c->nt, id);
   if (!nt_kind_is_constant(k)) return (ConstReadEffect){0};
   LocalVar *lv = comp_const_at(c, id);
+  /* (a read copied after the constant pass, whose class that pass gave no
+     flag, asks none) */
+  int cp = const_class_presence(c, id, 0);
+  if (cp && !an_class_presence_is_read(c, cp - 1)) cp = 0;
   return (ConstReadEffect){ const_has_flag(lv) && (k != NK_ConstantPathNode || const_path_reaches_leaf_const(c, id)) ? lv : NULL,
-                           elab_autoload_read(c, id), const_class_presence(c, id, 0) };
+                           elab_autoload_read(c, id), cp };
 }
 
 /* A definition-only file still runs a header's presence store when a
@@ -635,6 +745,16 @@ int an_const_read_keeps_class(Compiler *c, int id) {
 int an_const_read_is_value(Compiler *c, int id) {
   NodeKind k = nt_kind(c->nt, id);
   const char *nm = const_key_at(c, id);
-  return (nt_kind_is_constant(k)) && nm &&
-         comp_class_index(c, nm) < 0 && !is_builtin_class_name(nm) && comp_const(c, nm);
+  if (!nt_kind_is_constant(k) || !nm || is_builtin_class_name(nm) || !comp_const(c, nm)) return 0;
+  int ci = const_node_class_index(c, id);
+  if (ci < 0) return 1;
+  /* Reassigned constants (e.g. `K = A; K = B if cond`) have no single class
+     provable across all paths; keep them on the run-time value route. */
+  int core = -1;
+  if (elab_class_ref_at(c, id, &core) < 0 && elab_class_ref_one(c, id) < 0) return 1;
+  /* A constant alias holding another class (`BLOCK = Probe::Block`) stays on
+     the value route rather than becoming a static path lookup (#4259). */
+  const char *leaf = nt_str(c->nt, id, "name");
+  if (!leaf || !c->classes[ci].name || !sp_streq(c->classes[ci].name, leaf)) return 1;
+  return 0;
 }

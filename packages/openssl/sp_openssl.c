@@ -478,15 +478,70 @@ const char *sp_x509_pem(const char *der) {
    context has none; OpenSSL sends them only to a server that asks. */
 static int sp_ssl_use_chain(SSL_CTX *ctx, const char *chain, const char *curve, const char *priv);
 
-static int sp_ssl_setup(sp_int fd, const char *hostname, sp_int verify, sp_int verify_hostname, sp_RbVal cert_store,
-                        const char *chain, const char *curve, const char *priv) {
+/* The protocol bounds SSLContext#min_version= and #max_version= set, 0 where
+   the program set none. TLS 1.2 is the floor a context without a minimum
+   gets: 1.0 and 1.1 are withdrawn, and a server offering only those is not
+   one to fall back to silently. A program that sets a lower minimum has
+   asked for it, which is not silent. The bounds were checked when they were
+   set (sp_ssl_proto_check), so this fails only as SSL_CTX_new could. */
+static int sp_ssl_bounds(SSL_CTX *ctx, sp_int min, sp_int max) {
+  if (!SSL_CTX_set_min_proto_version(ctx, min ? (int)min : TLS1_2_VERSION)) {
+    sp_ssl_note("SSL_CTX_set_min_proto_version");
+    return 0;
+  }
+  if (!SSL_CTX_set_max_proto_version(ctx, (int)max)) {
+    sp_ssl_note("SSL_CTX_set_max_proto_version");
+    return 0;
+  }
+  return 1;
+}
+
+/* min_version= and max_version='s check, made when they are called, as
+   CRuby makes it on its context: 0 when OpenSSL takes both bounds, 1 when it
+   refuses the minimum, 2 the maximum. The context is built and dropped, as
+   sp_ssl_server_check's is. */
+sp_int sp_ssl_proto_check(sp_int min, sp_int max) {
+  SSL_CTX *ctx = SSL_CTX_new(TLS_method());
+  sp_int r = 0;
+
+  if (!ctx) return 1;
+  if (!SSL_CTX_set_min_proto_version(ctx, (int)min)) r = 1;
+  else if (!SSL_CTX_set_max_proto_version(ctx, (int)max)) r = 2;
+  SSL_CTX_free(ctx);
+  ERR_clear_error();
+  return r;
+}
+
+/* The host name check takes the subject's CN where CRuby's
+   verify_certificate_identity takes it: for a certificate whose
+   subjectAltName names no DNS name and no IP address. OpenSSL's own rule is
+   not that, and not one rule: 3.x looks at the CN unless there is a DNS name
+   (so beside an IP address too), and 4 never does unless asked. So the leaf
+   is looked at before the chain is verified, and the check told which. */
+static int sp_ssl_verify_chain(X509_STORE_CTX *sctx, void *arg) {
+  (void)arg;
+  X509 *leaf = X509_STORE_CTX_get0_cert(sctx);
+  int named = 0;
+  GENERAL_NAMES *gens = leaf ? X509_get_ext_d2i(leaf, NID_subject_alt_name, NULL, NULL) : NULL;
+  for (int i = 0; i < sk_GENERAL_NAME_num(gens); i++) {
+    int type = sk_GENERAL_NAME_value(gens, i)->type;
+    if (type == GEN_DNS || type == GEN_IPADD) named = 1;
+  }
+  GENERAL_NAMES_free(gens);
+  X509_VERIFY_PARAM_set_hostflags(X509_STORE_CTX_get0_param(sctx),
+                                  X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS |
+                                  (named ? X509_CHECK_FLAG_NEVER_CHECK_SUBJECT : X509_CHECK_FLAG_ALWAYS_CHECK_SUBJECT));
+  return X509_verify_cert(sctx);
+}
+
+static int sp_ssl_setup(sp_int fd, const char *sni, const char *verify_host, sp_int verify, sp_int verify_hostname,
+                        sp_RbVal cert_store, const char *chain, const char *curve, const char *priv,
+                        sp_int min, sp_int max) {
   sp_ssl_errbuf[0] = 0;
 
   SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
   if (!ctx) { sp_ssl_note("SSL_CTX_new"); return -1; }
-  /* TLS 1.2 is the floor: 1.0 and 1.1 are withdrawn and a server offering
-     only those is not one to fall back to silently. */
-  SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
+  if (!sp_ssl_bounds(ctx, min, max)) { SSL_CTX_free(ctx); return -1; }
   /* A write that had to wait is retried from Ruby with the same bytes, and
      nothing promises they are at the same address; OpenSSL refuses a retry
      from a moved buffer unless this is set. */
@@ -522,18 +577,35 @@ else {
   /* The handshake step is SSL_do_handshake, which a server's connection
      shares; this is what makes it a client's. */
   SSL_set_connect_state(ssl);
-  if (hostname && hostname[0]) {
-    SSL_set_tlsext_host_name(ssl, hostname);     /* SNI */
-    if (verify && verify_hostname) {
-      /* Without this the chain validates and the NAME does not, which is the
-         classic way to have TLS and no security. */
-      SSL_set_hostflags(ssl, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
-      if (!SSL_set1_host(ssl, hostname)) {
-        sp_ssl_note("SSL_set1_host");
-        SSL_free(ssl); SSL_CTX_free(ctx);
-        return -1;
-      }
+  size_t sni_len = sni ? sp_str_byte_len(sni) : 0;
+  if (sni_len > 0) {
+    if (memchr(sni, '\0', sni_len) != NULL) {
+      sp_ssl_note("hostname contains null byte");
+      SSL_free(ssl); SSL_CTX_free(ctx);
+      return -1;
     }
+    if (!SSL_set_tlsext_host_name(ssl, sni)) {
+      sp_ssl_note("SSL_set_tlsext_host_name");
+      SSL_free(ssl); SSL_CTX_free(ctx);
+      return -1;
+    }
+  }
+  size_t vlen = verify_host ? sp_str_byte_len(verify_host) : 0;
+  if (verify && verify_hostname && vlen > 0) {
+    if (memchr(verify_host, '\0', vlen) != NULL) {
+      sp_ssl_note("hostname contains null byte");
+      SSL_free(ssl); SSL_CTX_free(ctx);
+      return -1;
+    }
+    /* Without this the chain validates and the NAME does not, which is the
+       classic way to have TLS and no security. */
+    SSL_set_hostflags(ssl, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
+    if (!SSL_set1_host(ssl, verify_host)) {
+      sp_ssl_note("SSL_set1_host");
+      SSL_free(ssl); SSL_CTX_free(ctx);
+      return -1;
+    }
+    SSL_CTX_set_cert_verify_callback(ctx, sp_ssl_verify_chain, NULL);
   }
   if (!SSL_set_fd(ssl, (int)fd)) {
     sp_ssl_note("SSL_set_fd");
@@ -599,9 +671,10 @@ static void sp_ssl_handshake_step(sp_ssl_conn *c) {
    exists -- the handshake may well be unfinished, and sp_ssl_want says so --
    or -1 when the connection could not be built. The handle is kept across
    calls so the handshake can be resumed. */
-sp_int sp_ssl_connect_nb(sp_int fd, const char *hostname, sp_int verify, sp_int verify_hostname, sp_RbVal cert_store,
-                         const char *chain, const char *curve, const char *priv) {
-  int i = sp_ssl_setup(fd, hostname, verify, verify_hostname, cert_store, chain, curve, priv);
+sp_int sp_ssl_connect_nb(sp_int fd, const char *sni, const char *verify_host, sp_int verify, sp_int verify_hostname,
+                         sp_RbVal cert_store, const char *chain, const char *curve, const char *priv,
+                         sp_int min, sp_int max) {
+  int i = sp_ssl_setup(fd, sni, verify_host, verify, verify_hostname, cert_store, chain, curve, priv, min, max);
   if (i < 0) { sp_ssl_want_state = 4; return -1; }
   sp_ssl_conn *c = &sp_ssl_tab[i];
   int fl = fcntl(c->fd, F_GETFL, 0);
@@ -712,6 +785,59 @@ const char *sp_ssl_peer_subject(sp_int h) {
   X509_NAME_oneline(X509_get_subject_name(cert), buf, (int)sizeof buf);
   X509_free(cert);
   return sp_str_dup_external(buf);
+}
+
+/* SSLSocket#peer_cert: the peer's leaf certificate as its DER, which Ruby
+   makes an X509::Certificate of, as it makes one of any DER. "" when the
+   peer sent none -- a client a server did not ask, or no handshake yet --
+   and SSLSocket#peer_cert answers nil for that, as CRuby's does. */
+static SP_TLS sp_x509_out sp_ssl_peer_out;
+
+const char *sp_ssl_peer_cert(sp_int h) {
+  sp_ssl_conn *c = sp_ssl_at(h);
+  X509 *cert;
+  size_t at = 0;
+  int ok;
+
+  sp_ffi_bin_len = 0;
+  if (!c || !(cert = SP_SSL_PEER_CERT(c->ssl))) return "";
+  ok = sp_x509_append(&sp_ssl_peer_out, &at, cert);
+  X509_free(cert);
+  if (!ok) return sp_x509_fail("i2d_X509");
+  sp_ffi_bin_len = (int)at - 4;
+  return sp_ssl_peer_out.p + 4;
+}
+
+/* SSLSocket#export_keying_material: `length` bytes both ends of the
+   connection derive alike from the label and the context, the RFC 5705
+   exporter (RFC 8446 7.5 under TLS 1.3), which DTLS-SRTP and channel
+   binding take their keys from. `use_context` is 0 for no context at all,
+   which TLS 1.2 tells apart from an empty one.
+   Answers 0x01 || the bytes, or "" with the reason in sp_ssl_last_error: a
+   zero-length export is a legitimate answer, so the status rides in the
+   answer itself, as sp_aes_gcm_decrypt's does. */
+const char *sp_ssl_export_keying_material(sp_int h, const char *label, sp_int length,
+                                          const char *context, sp_int use_context) {
+  sp_ssl_conn *c = sp_ssl_at(h);
+  char *out;
+
+  sp_ssl_errbuf[0] = 0;
+  if (!c || length < 0 || (size_t)length > (size_t)INT_MAX - 2) {
+    sp_ssl_note("SSL_export_keying_material");
+    return sp_str_from_bytes("", 0);
+  }
+  out = sp_str_alloc((size_t)length + 1);
+  out[0] = 1;
+  if (SSL_export_keying_material(c->ssl, (unsigned char *)out + 1, (size_t)length,
+                                 label, sp_str_byte_len(label),
+                                 (const unsigned char *)context, sp_str_byte_len(context),
+                                 use_context ? 1 : 0) != 1) {
+    sp_ssl_note("SSL_export_keying_material");
+    return sp_str_from_bytes("", 0);
+  }
+  out[length + 1] = 0;
+  sp_str_set_len(out, (size_t)length + 1);
+  return sp_str_as_binary(out);
 }
 
 const char *sp_ssl_version(sp_int h) {
@@ -1271,6 +1397,77 @@ const char *sp_aes_gcm_decrypt(const char *name, const char *key, const char *iv
   }
   out[cn + 1] = 0;
   sp_str_set_len(out, cn + 1);
+  return sp_str_as_binary(out);
+}
+
+/* ---------- AES-CTR, one update per call ----------
+
+   Counter mode is the GCM keystream without the tag, and SRTP's AES-CM is
+   this mode with the IV it builds per packet. As for GCM the Ruby Cipher
+   holds the state and each call here is stateless: the IV the message
+   started from, and how many bytes of it updates have already answered.
+   The counter block is the IV plus offset / 16, a big-endian add over all
+   128 bits that wraps as OpenSSL's own increment does, and offset % 16
+   keystream bytes are run off before the data, so one update is one call
+   whatever the sizes of the updates before it.
+
+   Same rule as sp_gcm_by_name: the three names are the gate, not whatever
+   EVP knows. */
+static const EVP_CIPHER *sp_ctr_by_name(const char *name) {
+  if (strcmp(name, "aes-128-ctr") == 0) return EVP_aes_128_ctr();
+  if (strcmp(name, "aes-192-ctr") == 0) return EVP_aes_192_ctr();
+  if (strcmp(name, "aes-256-ctr") == 0) return EVP_aes_256_ctr();
+  return NULL;
+}
+
+/* The ciphertext of data at byte offset `offset` of the message the IV
+   starts, which is also its plaintext: the transform is its own inverse.
+   An empty answer for non-empty data is a failure, with the reason in
+   sp_ssl_last_error; the answer is otherwise exactly as long as the data. */
+const char *sp_aes_ctr(const char *name, const char *key, const char *iv,
+                       sp_int offset, const char *data) {
+  static const unsigned char zeros[16] = {0};
+  const EVP_CIPHER *c = sp_ctr_by_name(name);
+  size_t n = sp_str_byte_len(data);
+  unsigned char counter[16], skipped[16];
+  uint64_t blocks;
+  unsigned carry = 0;
+  EVP_CIPHER_CTX *ctx;
+  char *out;
+  int got = 0, run = 0, ok;
+
+  sp_ssl_errbuf[0] = 0;
+  if (!c) { sp_ssl_note("unsupported cipher"); return sp_str_from_bytes("", 0); }
+  if ((int)sp_str_byte_len(key) != EVP_CIPHER_key_length(c) || sp_str_byte_len(iv) != 16) {
+    sp_ssl_note("key or iv is not the cipher's length");
+    return sp_str_from_bytes("", 0);
+  }
+  if (offset < 0 || n > INT_MAX) {
+    sp_ssl_note("AES-CTR offset or length out of range");
+    return sp_str_from_bytes("", 0);
+  }
+  memcpy(counter, iv, 16);
+  blocks = (uint64_t)offset / 16;
+  for (int i = 15; i >= 0 && (blocks || carry); i--) {
+    unsigned sum = counter[i] + (unsigned)(blocks & 0xff) + carry;
+    counter[i] = (unsigned char)sum;
+    carry = sum >> 8;
+    blocks >>= 8;
+  }
+  if (!(ctx = EVP_CIPHER_CTX_new())) { sp_ssl_note("EVP_CIPHER_CTX_new"); return sp_str_from_bytes("", 0); }
+  out = sp_str_alloc(n);
+  ok = EVP_EncryptInit_ex(ctx, c, NULL, (const unsigned char *)key, counter) &&
+       (offset % 16 == 0 ||
+        EVP_EncryptUpdate(ctx, skipped, &run, zeros, (int)(offset % 16))) &&
+       EVP_EncryptUpdate(ctx, (unsigned char *)out, &got, (const unsigned char *)data, (int)n);
+  EVP_CIPHER_CTX_free(ctx);
+  OPENSSL_cleanse(skipped, sizeof skipped);
+  if (!ok || (size_t)got != n) {
+    sp_ssl_note("AES-CTR update failed");
+    return sp_str_from_bytes("", 0);
+  }
+  out[n] = 0;
+  sp_str_set_len(out, n);
   return sp_str_as_binary(out);
 }
 
@@ -1980,6 +2177,488 @@ static EVP_PKEY *sp_ec_evp_private(const char *curve, const char *priv) {
   return k;
 }
 
+/* ---- Building an X509::Certificate, and X509::Name ----
+
+   The same shape as the rest of the X509 calls: a certificate is its DER, a
+   name is its DER, and each call parses what Ruby holds, changes or reads
+   it, and answers bytes; no X509 * or X509_NAME * outlives the call.
+
+   A certificate that has not been signed yet cannot be encoded (its
+   signature algorithm is empty, which DER refuses), so Ruby holds its
+   fields until #sign, and sp_x509_build makes the certificate from them in
+   the call that signs it. A certificate that has a DER takes a field change
+   as a build over that DER without a key: the old signature stays, as it
+   does in CRuby, until the certificate is signed again. */
+
+/* The reason of the last error OpenSSL queued, as CRuby words it: the
+   caller's name for the step, the reason, and the error's data. */
+static void sp_x509_reason(const char *what) {
+  const char *data = NULL, *reason;
+  int flags = 0;
+  unsigned long e;
+#if !defined(LIBRESSL_VERSION_NUMBER) && OPENSSL_VERSION_NUMBER >= 0x30000000L
+  e = ERR_peek_last_error_all(NULL, NULL, NULL, &data, &flags);
+#else
+  e = ERR_peek_last_error_line_data(NULL, NULL, &data, &flags);
+#endif
+  reason = e ? ERR_reason_error_string(e) : NULL;
+  if (!(flags & ERR_TXT_STRING) || (data && !*data)) data = NULL;
+  if (!reason) snprintf(sp_ssl_errbuf, sizeof sp_ssl_errbuf, "%s", what ? what : "unknown error");
+  else if (what && data) snprintf(sp_ssl_errbuf, sizeof sp_ssl_errbuf, "%s: %s (%s)", what, reason, data);
+  else if (what) snprintf(sp_ssl_errbuf, sizeof sp_ssl_errbuf, "%s: %s", what, reason);
+  else snprintf(sp_ssl_errbuf, sizeof sp_ssl_errbuf, "%s", reason);
+  ERR_clear_error();
+}
+
+static SP_TLS sp_x509_out sp_x509_build_out, sp_x509_field_out, sp_x509_name_out;
+
+static X509_NAME *sp_x509_name_from_der(const char *der) {
+  const unsigned char *p = (const unsigned char *)der;
+  size_t len = sp_str_byte_len(der);
+  /* "" is no name: it fails to decode, as CRuby's Name.new("") does; an
+     empty name is 30 00, which Name.new starts from */
+  if (len > (size_t)INT_MAX) return NULL;
+  return d2i_X509_NAME(NULL, &p, (long)len);
+}
+
+static const char *sp_x509_name_answer(X509_NAME *name, const char *what) {
+  int n = name ? i2d_X509_NAME(name, NULL) : -1;
+  unsigned char *p;
+  if (n <= 0 || !sp_x509_room(&sp_x509_name_out, (size_t)n)) {
+    X509_NAME_free(name);
+    sp_x509_reason(what);
+    sp_ffi_bin_len = 0;
+    return "";
+  }
+  p = (unsigned char *)sp_x509_name_out.p;
+  i2d_X509_NAME(name, &p);
+  X509_NAME_free(name);
+  sp_ffi_bin_len = n;
+  return sp_x509_name_out.p;
+}
+
+/* Name.new(der): the name, encoded again, or "" if it does not parse. */
+const char *sp_x509_name_der(const char *der) {
+  sp_ssl_errbuf[0] = 0;
+  return sp_x509_name_answer(sp_x509_name_from_der(der), NULL);
+}
+
+/* Name#add_entry: the name with one more entry at its end, of ASN.1 string
+   type `type` (CRuby passes the type as it is, UTF8STRING by default). */
+const char *sp_x509_name_add(const char *der, const char *field, const char *value, sp_int type) {
+  X509_NAME *name;
+  size_t len = sp_str_byte_len(value);
+
+  sp_ssl_errbuf[0] = 0;
+  ERR_clear_error();
+  if (!(name = sp_x509_name_from_der(der))) return sp_x509_name_answer(NULL, "d2i_X509_NAME");
+  if (len > (size_t)INT_MAX ||
+      !X509_NAME_add_entry_by_txt(name, field, (int)type, (const unsigned char *)value, (int)len, -1, 0)) {
+    X509_NAME_free(name);
+    sp_x509_reason("X509_NAME_add_entry_by_txt");
+    sp_ffi_bin_len = 0;
+    return "";
+  }
+  return sp_x509_name_answer(name, "i2d_X509_NAME");
+}
+
+/* Name#to_s: X509_NAME_oneline's "/CN=x/O=y", as CRuby's to_s with no
+   format. */
+const char *sp_x509_name_oneline(const char *der) {
+  X509_NAME *name = sp_x509_name_from_der(der);
+  char *s;
+  size_t n;
+
+  sp_ssl_errbuf[0] = 0;
+  if (!name || !(s = X509_NAME_oneline(name, NULL, 0))) {
+    X509_NAME_free(name);
+    sp_x509_reason("X509_NAME_oneline");
+    sp_ffi_bin_len = 0;
+    return "";
+  }
+  X509_NAME_free(name);
+  n = strlen(s);
+  if (!sp_x509_room(&sp_x509_name_out, n + 1)) { OPENSSL_free(s); sp_ffi_bin_len = 0; return ""; }
+  memcpy(sp_x509_name_out.p, s, n);
+  OPENSSL_free(s);
+  sp_ffi_bin_len = (int)n;
+  return sp_x509_name_out.p;
+}
+
+static int sp_x509_put(sp_x509_out *o, size_t *at, const void *bytes, size_t n) {
+  unsigned char *p;
+  if (n > (size_t)INT_MAX || !sp_x509_room(o, *at + 4 + n)) return 0;
+  p = (unsigned char *)o->p + *at;
+  p[0] = (unsigned char)(n >> 24);
+  p[1] = (unsigned char)(n >> 16);
+  p[2] = (unsigned char)(n >> 8);
+  p[3] = (unsigned char)n;
+  if (n) memcpy(p + 4, bytes, n);
+  *at += 4 + n;
+  return 1;
+}
+
+/* Name#to_a: each entry as three length-prefixed parts, its short name (or
+   its OID, for one OpenSSL has no name for), its value's bytes, and its
+   ASN.1 type as decimal digits. The name is found as CRuby finds it: the
+   long name OBJ_obj2txt gives, and the short name of that. */
+const char *sp_x509_name_entries(const char *der) {
+  X509_NAME *name = sp_x509_name_from_der(der);
+  size_t at = 0;
+  int count;
+
+  sp_ssl_errbuf[0] = 0;
+  if (!name) { sp_x509_reason("d2i_X509_NAME"); sp_ffi_bin_len = 0; return ""; }
+  count = X509_NAME_entry_count(name);
+  if (!sp_x509_room(&sp_x509_name_out, 1)) { X509_NAME_free(name); sp_ffi_bin_len = 0; return ""; }
+  for (int i = 0; i < count; i++) {
+    const X509_NAME_ENTRY *e = X509_NAME_get_entry(name, i);
+    const ASN1_STRING *v = X509_NAME_ENTRY_get_data(e);
+    const ASN1_OBJECT *obj = X509_NAME_ENTRY_get_object(e);
+    char buf[256], type[16];
+    char *longname = buf;
+    const char *label;
+    int nid, need = OBJ_obj2txt(buf, sizeof buf, obj, 0);
+    /* an OID longer than the buffer, OBJ_obj2txt cut short: the length it
+       answers is the whole text's, so the text is taken again in full */
+    if (need >= (int)sizeof buf && (longname = OPENSSL_malloc((size_t)need + 1)) != NULL)
+      OBJ_obj2txt(longname, need + 1, obj, 0);
+    else if (need >= (int)sizeof buf) {
+      X509_NAME_free(name);
+      sp_ffi_bin_len = 0;
+      return "";
+    }
+    if (need <= 0) longname[0] = 0;
+    label = (nid = OBJ_ln2nid(longname)) != NID_undef ? OBJ_nid2sn(nid) : longname;
+    snprintf(type, sizeof type, "%d", ASN1_STRING_type(v));
+    int put = sp_x509_put(&sp_x509_name_out, &at, label, strlen(label)) &&
+              sp_x509_put(&sp_x509_name_out, &at, ASN1_STRING_get0_data(v), (size_t)ASN1_STRING_length(v)) &&
+              sp_x509_put(&sp_x509_name_out, &at, type, strlen(type));
+    if (longname != buf) OPENSSL_free(longname);
+    if (!put) {
+      X509_NAME_free(name);
+      sp_ffi_bin_len = 0;
+      return "";
+    }
+  }
+  X509_NAME_free(name);
+  sp_ffi_bin_len = (int)at;
+  return sp_x509_name_out.p;
+}
+
+/* Name#cmp: X509_NAME_cmp's order, as -1, 0 or 1; -2 if either does not
+   parse. */
+sp_int sp_x509_name_cmp(const char *a, const char *b) {
+  X509_NAME *x = sp_x509_name_from_der(a), *y = sp_x509_name_from_der(b);
+  int r = -2;
+  if (x && y) {
+    r = X509_NAME_cmp(x, y);
+    r = r < 0 ? -1 : r > 0 ? 1 : 0;
+  }
+  X509_NAME_free(x);
+  X509_NAME_free(y);
+  ERR_clear_error();
+  return r;
+}
+
+/* Seconds since the epoch of a civil UTC date (proleptic Gregorian), so no
+   timegm is needed: Windows has none. */
+static int64_t sp_x509_days_from_civil(int64_t y, unsigned m, unsigned d) {
+  int64_t era;
+  unsigned yoe, doy, doe;
+  y -= m <= 2;
+  era = (y >= 0 ? y : y - 399) / 400;
+  yoe = (unsigned)(y - era * 400);
+  doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+  doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+  return era * 146097 + (int64_t)doe - 719468;
+}
+
+static int sp_x509_time_epoch(const ASN1_TIME *t, int64_t *out) {
+  struct tm tm;
+  memset(&tm, 0, sizeof tm);
+  if (!t || ASN1_STRING_length(t) == 0) return 0;
+#if defined(LIBRESSL_VERSION_NUMBER) && LIBRESSL_VERSION_NUMBER < 0x3060000fL
+  if (ASN1_time_parse((const char *)ASN1_STRING_get0_data(t), (size_t)ASN1_STRING_length(t), &tm, 0) == -1)
+    return 0;
+#elif OPENSSL_VERSION_NUMBER >= 0x10101000L
+  if (!ASN1_TIME_to_tm(t, &tm)) return 0;
+#else
+  {
+    int days = 0, secs = 0, ok;
+    ASN1_TIME *epoch = ASN1_TIME_set(NULL, 0);
+    ok = epoch && ASN1_TIME_diff(&days, &secs, epoch, t);
+    ASN1_TIME_free(epoch);
+    if (!ok) return 0;
+    *out = (int64_t)days * 86400 + secs;
+    return 1;
+  }
+#endif
+  *out = sp_x509_days_from_civil((int64_t)tm.tm_year + 1900, (unsigned)tm.tm_mon + 1, (unsigned)tm.tm_mday) * 86400 +
+         tm.tm_hour * 3600 + tm.tm_min * 60 + tm.tm_sec;
+  return 1;
+}
+
+/* One field record of what Ruby hands sp_x509_build: a code byte, a 4-byte
+   big-endian length and the field's bytes. */
+static int sp_x509_apply(X509 *x, char code, const unsigned char *v, size_t n) {
+  char num[64];
+  const unsigned char *p = v;
+  int ok = 0;
+
+  /* the serial is an INTEGER of any size, as CRuby's goes through a BN, so
+     only the fixed-width fields go through num */
+  if ((code == 'v' || code == 'b' || code == 'a') && n >= sizeof num) return 0;
+  if (code == 'v' || code == 'b' || code == 'a') {
+    memcpy(num, v, n);
+    num[n] = 0;
+  }
+  switch (code) {
+  case 'v':
+    return X509_set_version(x, strtol(num, NULL, 10));
+  case 's': {
+    BIGNUM *bn = NULL;
+    ASN1_INTEGER *ai = NULL;
+    char *dec = n < (size_t)INT_MAX ? OPENSSL_malloc(n + 1) : NULL;
+    if (!dec) return 0;
+    memcpy(dec, v, n);
+    dec[n] = 0;
+    ok = BN_dec2bn(&bn, dec) > 0 && (ai = BN_to_ASN1_INTEGER(bn, NULL)) && X509_set_serialNumber(x, ai);
+    OPENSSL_free(dec);
+    ASN1_INTEGER_free(ai);
+    BN_free(bn);
+    return ok;
+  }
+  case 'S':
+  case 'I': {
+    X509_NAME *name = n <= (size_t)INT_MAX ? d2i_X509_NAME(NULL, &p, (long)n) : NULL;
+    ok = name && (code == 'S' ? X509_set_subject_name(x, name) : X509_set_issuer_name(x, name));
+    X509_NAME_free(name);
+    return ok;
+  }
+  case 'b':
+  case 'a': {
+    long long secs = strtoll(num, NULL, 10);
+    ASN1_TIME *t = code == 'b' ? X509_getm_notBefore(x) : X509_getm_notAfter(x);
+    return ASN1_TIME_set(t, (time_t)secs) != NULL;
+  }
+  case 'k': {
+    EVP_PKEY *k = n <= (size_t)INT_MAX ? d2i_PUBKEY(NULL, &p, (long)n) : NULL;
+    ok = k && X509_set_pubkey(x, k);
+    EVP_PKEY_free(k);
+    return ok;
+  }
+  }
+  return 0;
+}
+
+/* The certificate in `base` (a new one when it is empty) with the fields in
+   `fields` set on it, signed with the key when one is given (an EC key as
+   its curve and scalar, an RSA key as an empty curve and its PKCS#1 DER,
+   as SSLContext hands keys to the C) over the digest `md_name`. Answers
+   the DER, or "" with the reason: an unsigned new certificate cannot be
+   encoded, and answers DER's own reason for that, as CRuby's to_der does. */
+const char *sp_x509_build(const char *base, const char *fields, const char *curve,
+                          const char *key, const char *md_name) {
+  const unsigned char *f = (const unsigned char *)fields;
+  size_t flen = sp_str_byte_len(fields), at = 0;
+  int signing = sp_str_byte_len(key) > 0;
+  const EVP_MD *md = NULL;
+  X509 *x;
+
+  sp_ssl_errbuf[0] = 0;
+  ERR_clear_error();
+  /* first, as it raises DigestError for a name OpenSSL does not know, and
+     nothing is allocated yet */
+  if (signing) md = sp_openssl_md(md_name);
+  if (sp_str_byte_len(base) == 0) x = X509_new();
+  else if (!(x = sp_x509_from_der(base))) { SP_MD_FREE(md); return sp_x509_fail("d2i_X509"); }
+  if (!x) { SP_MD_FREE(md); return sp_x509_fail("X509_new"); }
+  while (at < flen) {
+    size_t n;
+    char code;
+    if (flen - at < 5) { X509_free(x); SP_MD_FREE(md); return sp_x509_fail("malformed certificate fields"); }
+    code = (char)f[at];
+    n = ((size_t)f[at + 1] << 24) | ((size_t)f[at + 2] << 16) | ((size_t)f[at + 3] << 8) | f[at + 4];
+    at += 5;
+    if (n > flen - at) { X509_free(x); SP_MD_FREE(md); return sp_x509_fail("malformed certificate fields"); }
+    if (!sp_x509_apply(x, code, f + at, n)) {
+      X509_free(x);
+      SP_MD_FREE(md);
+      sp_x509_reason(NULL);
+      sp_ffi_bin_len = 0;
+      return "";
+    }
+    at += n;
+  }
+  if (signing) {
+    EVP_PKEY *k = curve[0] ? sp_ec_evp_private(curve, key) : sp_rsa_evp_private(key);
+    int ok = k && X509_sign(x, k, md) > 0;
+    SP_MD_FREE(md);
+    EVP_PKEY_free(k);
+    if (!ok) { X509_free(x); sp_x509_reason("X509_sign"); sp_ffi_bin_len = 0; return ""; }
+  }
+  /* A field changed on a certificate that was read, and not signed again:
+     OpenSSL 3.0 keeps the TBS encoding it read and i2d_X509 writes that one
+     out, the change dropped, where 3.2 and later write the change. Encoding
+     it again here gives the changed fields under the old signature on every
+     version, as CRuby shows them. X509_sign does this itself. */
+  else if (flen > 0 && sp_str_byte_len(base) > 0 && i2d_re_X509_tbs(x, NULL) <= 0) {
+    X509_free(x);
+    sp_x509_reason("i2d_re_X509_tbs");
+    sp_ffi_bin_len = 0;
+    return "";
+  }
+  {
+    int n = i2d_X509(x, NULL);
+    unsigned char *p;
+    if (n <= 0 || !sp_x509_room(&sp_x509_build_out, (size_t)n)) {
+      X509_free(x);
+      sp_x509_reason(NULL);
+      sp_ffi_bin_len = 0;
+      return "";
+    }
+    p = (unsigned char *)sp_x509_build_out.p;
+    i2d_X509(x, &p);
+    X509_free(x);
+    sp_ffi_bin_len = n;
+    return sp_x509_build_out.p;
+  }
+}
+
+/* One field of the certificate in `der`, for the readers: version, serial,
+   the two times as decimal digits (a time OpenSSL cannot read answers ""),
+   the subject and the issuer as their DER, the public key as its
+   SubjectPublicKeyInfo DER, and the signature algorithm as OpenSSL names it.
+   "" with the reason when the DER does not parse. */
+const char *sp_x509_field(const char *der, sp_int code) {
+  X509 *x = sp_x509_from_der(der);
+  char num[512];
+  const char *out = num;
+  size_t n = 0;
+
+  sp_ssl_errbuf[0] = 0;
+  if (!x) return sp_x509_fail("d2i_X509");
+  num[0] = 0;
+  switch ((char)code) {
+  case 'v':
+    snprintf(num, sizeof num, "%ld", X509_get_version(x));
+    n = strlen(num);
+    break;
+  case 's': {
+    /* every digit, as CRuby's serial is the INTEGER as a BN: num is for
+       the fixed-width fields */
+    BIGNUM *bn = ASN1_INTEGER_to_BN(X509_get0_serialNumber(x), NULL);
+    char *dec = bn ? BN_bn2dec(bn) : NULL;
+    size_t len = dec ? strlen(dec) : 0;
+    BN_free(bn);
+    X509_free(x);
+    if (!dec || !sp_x509_room(&sp_x509_field_out, len + 1)) {
+      OPENSSL_free(dec);
+      return sp_x509_fail("ASN1_INTEGER_to_BN");
+    }
+    memcpy(sp_x509_field_out.p, dec, len);
+    OPENSSL_free(dec);
+    ERR_clear_error();
+    sp_ffi_bin_len = (int)len;
+    return sp_x509_field_out.p;
+  }
+  case 'b':
+  case 'a': {
+    int64_t secs;
+    if (sp_x509_time_epoch(code == 'b' ? X509_get0_notBefore(x) : X509_get0_notAfter(x), &secs))
+      snprintf(num, sizeof num, "%lld", (long long)secs);
+    n = strlen(num);
+    break;
+  }
+  case 'S':
+  case 'I': {
+    X509_NAME *name = (X509_NAME *)(code == 'S' ? X509_get_subject_name(x) : X509_get_issuer_name(x));
+    int len = i2d_X509_NAME(name, NULL);
+    unsigned char *p;
+    if (len <= 0 || !sp_x509_room(&sp_x509_field_out, (size_t)len)) { X509_free(x); return sp_x509_fail("i2d_X509_NAME"); }
+    p = (unsigned char *)sp_x509_field_out.p;
+    i2d_X509_NAME(name, &p);
+    X509_free(x);
+    sp_ffi_bin_len = len;
+    return sp_x509_field_out.p;
+  }
+  case 'k': {
+    EVP_PKEY *k = X509_get0_pubkey(x);
+    int len = k ? i2d_PUBKEY(k, NULL) : -1;
+    unsigned char *p;
+    if (len <= 0 || !sp_x509_room(&sp_x509_field_out, (size_t)len)) {
+      X509_free(x);
+      sp_x509_reason("X509_get_pubkey");
+      sp_ffi_bin_len = 0;
+      return "";
+    }
+    p = (unsigned char *)sp_x509_field_out.p;
+    i2d_PUBKEY(k, &p);
+    X509_free(x);
+    sp_ffi_bin_len = len;
+    return sp_x509_field_out.p;
+  }
+  case 'g': {
+    const X509_ALGOR *alg = X509_get0_tbs_sigalg(x);
+    const ASN1_OBJECT *obj = NULL;
+    char buf[256];
+    int need;
+    if (alg) X509_ALGOR_get0(&obj, NULL, NULL, alg);
+    if (!obj || (need = OBJ_obj2txt(buf, sizeof buf, obj, 0)) <= 0) {
+      X509_free(x);
+      return sp_x509_fail("OBJ_obj2txt");
+    }
+    if (!sp_x509_room(&sp_x509_field_out, (size_t)need + 1)) {
+      X509_free(x);
+      return sp_x509_fail("out of memory");
+    }
+    if (need < (int)sizeof buf) memcpy(sp_x509_field_out.p, buf, (size_t)need);
+    else if (OBJ_obj2txt(sp_x509_field_out.p, need + 1, obj, 0) != need) {
+      X509_free(x);
+      return sp_x509_fail("OBJ_obj2txt");
+    }
+    X509_free(x);
+    ERR_clear_error();
+    sp_ffi_bin_len = need;
+    return sp_x509_field_out.p;
+  }
+  default:
+    X509_free(x);
+    return sp_x509_fail("unknown certificate field");
+  }
+  X509_free(x);
+  ERR_clear_error();
+  if (!sp_x509_room(&sp_x509_field_out, n + 1)) return sp_x509_fail("out of memory");
+  memcpy(sp_x509_field_out.p, out, n);
+  sp_ffi_bin_len = (int)n;
+  return sp_x509_field_out.p;
+}
+
+/* Certificate#verify: 1 when the key verifies the signature, 0 when it does
+   not, -1 with the reason when the DER or the key does not parse. */
+sp_int sp_x509_verify(const char *der, const char *spki) {
+  X509 *x = sp_x509_from_der(der);
+  const unsigned char *p = (const unsigned char *)spki;
+  EVP_PKEY *k = NULL;
+  int r;
+
+  sp_ssl_errbuf[0] = 0;
+  if (!x) { sp_x509_reason("d2i_X509"); return -1; }
+  if (sp_str_byte_len(spki) > (size_t)INT_MAX ||
+      !(k = d2i_PUBKEY(NULL, &p, (long)sp_str_byte_len(spki)))) {
+    X509_free(x);
+    sp_x509_reason("d2i_PUBKEY");
+    return -1;
+  }
+  r = X509_verify(x, k);
+  EVP_PKEY_free(k);
+  X509_free(x);
+  if (r < 0) { sp_x509_reason(NULL); return -1; }
+  ERR_clear_error();
+  return r > 0 ? 1 : 0;
+}
+
 /* A context's own certificates and key, a server's or a client's: the
    certificate before the key, so SSL_CTX_use_PrivateKey is the call that
    finds a key that is not the certificate's, with CRuby's reason for it.
@@ -2049,9 +2728,10 @@ static SSL_CTX *sp_ssl_server_ctx(const char *chain, const char *curve, const ch
    `verify` is the SSL_VERIFY_* bits a server's verify_mode holds, 0 unless
    the program set it (4a in #9341): with SSL_VERIFY_PEER the server asks
    for a client certificate and validates one against `cert_store`, which
-   is empty when the context has none, as CRuby's is. */
+   is empty when the context has none, as CRuby's is. `min` and `max` are
+   the context's protocol bounds, as for a client (sp_ssl_bounds). */
 sp_int sp_ssl_accept_nb(sp_int fd, const char *chain, const char *curve, const char *priv,
-                        sp_int verify, sp_RbVal cert_store) {
+                        sp_int verify, sp_RbVal cert_store, sp_int min, sp_int max) {
   SSL_CTX *ctx;
   SSL *ssl;
   int i;
@@ -2059,6 +2739,7 @@ sp_int sp_ssl_accept_nb(sp_int fd, const char *chain, const char *curve, const c
   sp_ssl_want_state = 4;
   sp_ssl_errbuf[0] = 0;
   if (!(ctx = sp_ssl_server_ctx(chain, curve, priv))) return -1;
+  if (!sp_ssl_bounds(ctx, min, max)) { SSL_CTX_free(ctx); return -1; }
   SSL_CTX_set_verify(ctx, (int)verify, NULL);
   if (cert_store.tag != SP_TAG_NIL) {
     sp_X509_Store *store = (sp_X509_Store *)cert_store.v.p;

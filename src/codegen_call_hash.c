@@ -17,8 +17,6 @@
    consumer takes the oint) and otherwise reads it as the plain scalar through
    sp_oint_arg (TypeError for nil) -- the same wrap the dispatcher applies to an
    oint producer, applied here because this emitter decides the form. */
-static void oint_open(Compiler *c, int id, TyKind t, Buf *b) { if (!node_is_oint(c, id)) buf_printf(b, "%s(", oint_arg(t)); }
-static void oint_close(Compiler *c, int id, Buf *b) { if (!node_is_oint(c, id)) buf_puts(b, ")"); }
 
 /* any?(pattern) / none? / one? / count with one argument and no block:
    compare each [key, value] pair by == (sp_poly_eq covers array-vs-array
@@ -124,11 +122,16 @@ int emit_op_hash_default_proc(Compiler *c, const BopCtx *x, Buf *b) {
       "  _sp_proc_poly_ret = (src && src->dproc && argc >= 2)"
       " ? src->dproc(h, %s, src->dproc_self) : sp_box_nil();\n"
       "  return 0;\n}\n"
+      /* the Proc keeps the default proc it was read with: a shell holding
+         a copy, so a later default= or default_proc= on the hash does not
+         change a Proc already returned */
       "static sp_Proc *_hdp_%s(sp_%sHash *h) {\n"
       "  if (!h || !h->dproc) return NULL;\n"
       "  SP_GC_ROOT(h);\n"
-      "  return sp_proc_new_meta((void *)_hdp_tramp_%s, h, sp_bm_cap_scan, 2, FALSE, 0, NULL, NULL);\n}\n",
-      hnn, hnn, hnn, hnn, hnn, kexpr, hnn, hnn, hnn);
+      "  sp_%sHash *snap = sp_%sHash_new(); SP_GC_ROOT(snap);\n"
+      "  snap->dproc = h->dproc; snap->dproc_self = h->dproc_self;\n"
+      "  return sp_proc_new_meta((void *)_hdp_tramp_%s, snap, sp_bm_cap_scan, 2, FALSE, 0, NULL, NULL);\n}\n",
+      hnn, hnn, hnn, hnn, hnn, kexpr, hnn, hnn, hnn, hnn, hnn);
   }
   buf_printf(b, "_hdp_%s(", hnn);
   emit_expr(c, recv, b);
@@ -208,9 +211,8 @@ int emit_op_hash_aref(Compiler *c, const BopCtx *x, Buf *b) {
      can never exist in the hash, so always return the hash's default
      value. A Symbol on a String-keyed hash was excepted here and
      coerced to its name; that was an older Hash.new{} model (#4531). */
-  if (hash_kt != TY_POLY && hash_kt != TY_UNKNOWN &&
+  if (!ty_is_untyped(hash_kt) &&
       arg_ktr.kind != RK_BOXED && arg_kt != TY_UNKNOWN && arg_kt != hash_kt &&
-      !(hash_kt == TY_STRING && arg_kt == TY_STRBUF) &&
       !hash_bigint_key(c, argv[0], hash_kt) &&
       !hash_nil_key_stored(c, argv[0], hash_kt)) {
     TyKind vt = ty_hash_val(rt);
@@ -312,10 +314,10 @@ int emit_op_hash_default(Compiler *c, const BopCtx *x, Buf *b) {
        (self, key); default() (or a hash with no proc) returns default_v
        (#2464). Only the poly-value variants carry a dproc. */
     /* A key the typed table cannot hold goes to its foreign-key miss path. */
-    TyKind dkt = argc == 1 ? comp_ntype(c, argv[0]) : TY_UNKNOWN;
+    TyKind dkt = argc == 1 ? repr_of(c, argv[0]).as_ty : TY_UNKNOWN;
     int dkey_ok = rt == TY_POLY_POLY_HASH ||
                   (rt == TY_SYM_POLY_HASH && dkt == TY_SYMBOL) ||
-                  (rt == TY_STR_POLY_HASH && (dkt == TY_STRING || dkt == TY_STRBUF));
+                  (rt == TY_STR_POLY_HASH && (ty_is_string(dkt)));
     if (argc == 1) buf_printf(b, "; SP_GC_ROOT(_t%d)", t);
     if (argc == 1 && dkey_ok) {
       int k = ++g_tmp;
@@ -385,7 +387,7 @@ int emit_op_hash_fetch(Compiler *c, const BopCtx *x, Buf *b) {
   /* (a String value is read as the Hash holds it, the handle: its miss
      arm is the handle's NULL, so the conditional keeps the handle's type) */
   const char *miss_v = vo ? "sp_oint_nil()" : vt == TY_POLY ? "sp_box_nil()" :
-                       typed_elem_held(rt) == TY_STRBUF ? "(sp_String *)NULL" : default_value_from_compiler(c, vt);
+                       typed_elem_is_handle(rt) ? "(sp_String *)NULL" : default_value_from_compiler(c, vt);
   int th = ++g_tmp, tk = ++g_tmp;
   char keytmp[32], htmp[32];
   snprintf(keytmp, sizeof keytmp, "_t%d", tk);
@@ -460,7 +462,7 @@ int emit_op_hash_to_s(Compiler *c, const BopCtx *x, Buf *b) {
    or where the call is a safe navigation. */
 static void emit_hash_recv_named(Compiler *c, const BopCtx *x, Buf *b) {
   int named = !recv_never_nil(c, x->recv) && !nt_safe_nav(c->nt, x->id) &&
-              !repr_of(c, x->recv).nil_tested;
+              !view_nil_tested(c, x->recv);
   if (named) buf_puts(b, "sp_nil_recv_named(");
   if (x->rtext) buf_puts(b, x->rtext);
   else emit_expr(c, x->recv, b);
@@ -472,7 +474,7 @@ static void emit_hash_recv_named(Compiler *c, const BopCtx *x, Buf *b) {
    (elem_held), and an Integer value carries its nil where analyze marked
    the Hash as able to hold one (hash_vals_nullable, DESIGN.md D3b-ii). */
 static int hash_typed_val_may_nil(Compiler *c, int recv, TyKind rt) {
-  return typed_elem_held(rt) == TY_STRBUF || hash_int_vals_nil(c, recv, rt);
+  return typed_elem_is_handle(rt) || hash_int_vals_nil(c, recv, rt);
 }
 /* The loop body copying each pair of such a Hash _t<th> (kind rt) whose
    value is not nil into _t<tf>, at the walk's index _t<ti> */
@@ -606,36 +608,47 @@ int emit_op_hash_set_default(Compiler *c, const BopCtx *x, Buf *b) {
      as a setter's argument is, and the same value is the result. A
      nil-typed value (a nil literal, or a call that returns nil as void)
      is evaluated for its effects and stored as nil. */
-  TyKind at = comp_ntype(c, argv[0]);
-  int shared_default = strbuf_hash_default_arg(c, x->id) >= 0;
-  if (shared_default) at = TY_STRBUF;
-  int is_nil = at == TY_NIL || at == TY_VOID;
+  TyKind at = repr_of(c, argv[0]).as_ty;
+  int str_default = ty_is_string(at);
+  int is_nil = ty_is_nil_or_void(at);
   int held = !is_nil && (ty_is_object(at) || c_type_name(at));
+  /* an Integer or a Float that may be nil (sp_oint, sp_ofloat) is held with
+     its nil, for a hash that keeps a nil default: unwrapped, a nil raised */
+  int ohold = held && (ty_is_int_or_float(at)) && node_is_oint(c, argv[0]) &&
+              (rt == TY_SYM_POLY_HASH || rt == TY_STR_POLY_HASH || rt == TY_POLY_POLY_HASH ||
+               (at == TY_INT && (rt == TY_STR_INT_HASH || rt == TY_INT_INT_HASH)));
   int t = ++g_tmp, tv = ++g_tmp;
   char av[32];
   snprintf(av, sizeof av, is_nil ? "0" : "_t%d", tv);
   buf_printf(b, "({ %s _t%d = ", c_type_name(rt), t); emit_expr(c, recv, b);
   buf_printf(b, "; SP_GC_ROOT(_t%d);", t);
-  if (shared_default) {
+  if (str_default) {
     buf_printf(b, " sp_String *_t%d = ", tv); emit_strbuf_handle_of(c, argv[0], b);
     buf_printf(b, "; SP_GC_ROOT(_t%d);", tv);
   }
-  else if (held) { buf_puts(b, " "); emit_ctype(c, at, b); buf_printf(b, " _t%d = ", tv); emit_expr(c, argv[0], b); buf_puts(b, ";"); }
+  else if (ohold) {
+    buf_printf(b, " %s _t%d = ", at == TY_FLOAT ? "sp_ofloat" : "sp_oint", tv);
+    emit_oint_expr(c, argv[0], at, b);
+    buf_puts(b, ";");
+  }
+  else if (held) {
+    buf_puts(b, " "); emit_ctype(c, at, b); buf_printf(b, " _t%d = ", tv); emit_expr(c, argv[0], b); buf_puts(b, ";");
+    if (needs_root(at)) { buf_puts(b, " "); emit_gc_root_tmp(c, at, tv, b); }
+  }
   else if (is_nil) { buf_puts(b, " (void)("); emit_expr_for_effect(c, argv[0], b); buf_puts(b, ");"); }
   buf_printf(b, " if (_t%d && sp_gc_is_frozen(_t%d)) sp_raise_frozen_hash_at(_t%d, %s);",
              t, t, t, hash_box_cls(rt));
-  /* --share-strings: a String the rule shares is the default itself (`h.default
-     << x`, `h[:missing] << x` change it): its handle, boxed */
-  Buf dref; memset(&dref, 0, sizeof dref);
-  int dhandle = !shared_default && held && (at == TY_STRING || at == TY_STRBUF) && strbuf_var_handle(c, argv[0], &dref);
   /* A default that is an object is a reference the hash's scan marks, stored
      into a hash that can be old: the store takes the barrier, recorded after
      it, since the value's own expression can allocate and would clear a
      record made before it. A nil or an Integer default stores no reference. */
   if (rt == TY_SYM_POLY_HASH || rt == TY_STR_POLY_HASH || rt == TY_POLY_POLY_HASH) {
+    /* the default replaces a default proc, as CRuby's does */
+    buf_printf(b, " if (_t%d) { _t%d->dproc = NULL; _t%d->dproc_self = NULL; }", t, t, t);
     buf_printf(b, is_nil ? " if (_t%d) _t%d->default_v = " : " if (_t%d) { _t%d->default_v = ", t, t);
     if (is_nil) buf_puts(b, "sp_box_nil()");
-    else if (dhandle) buf_printf(b, "sp_box_nullable_obj(%s, SP_BUILTIN_STRBUF)", dref.p);
+    else if (ohold) buf_printf(b, "%s(%s)", at == TY_FLOAT ? "sp_box_ofloat" : "sp_box_oint", av);
+    else if (str_default) buf_printf(b, "sp_box_nullable_obj(%s, SP_BUILTIN_STRBUF)", av);
     else if (held) emit_boxed_text(c, at, av, b); else emit_boxed(c, argv[0], b);
     if (is_nil) buf_puts(b, ";");
     else buf_printf(b, "; sp_gc_wb((void *)_t%d); }", t);
@@ -652,6 +665,10 @@ int emit_op_hash_set_default(Compiler *c, const BopCtx *x, Buf *b) {
   else if (rt == TY_STR_INT_HASH || rt == TY_INT_INT_HASH) {
     /* a nil default is the hash's default_nil flag, not a value */
     if (is_nil) buf_printf(b, " if (_t%d) { _t%d->default_nil = 1; _t%d->default_v = 0; }", t, t, t);
+    /* (a nilable Integer: its nil is the flag) */
+    else if (ohold)
+      buf_printf(b, " if (_t%d) { _t%d->default_nil = %s.nil; _t%d->default_v = %s.nil ? 0 : %s.v; }",
+                 t, t, av, t, av, av);
     /* a boxed default that is nil is the flag too (the comment above: nil
        is kept); any other is unboxed as before */
     else if (held && at == TY_POLY)
@@ -660,6 +677,7 @@ int emit_op_hash_set_default(Compiler *c, const BopCtx *x, Buf *b) {
     else {
       buf_printf(b, " if (_t%d) { _t%d->default_nil = 0; _t%d->default_v = ", t, t, t);
       if (held && at == TY_POLY) buf_printf(b, "sp_poly_hval_i(%s)", av);
+      else if (str_default) emit_coerce_text_h(c, argv[0], TY_STRING, 1, TY_INT, 0, CO_HOLD, av, "a Hash default", b);
       else if (held) emit_coerce_text(c, argv[0], at, TY_INT, CO_HOLD, av, "a Hash default", b);
       else emit_coerce(c, argv[0], TY_INT, CO_HOLD, "a Hash default", b);
       buf_puts(b, "; }");
@@ -671,6 +689,7 @@ int emit_op_hash_set_default(Compiler *c, const BopCtx *x, Buf *b) {
     int one_h = !is_nil;
     if (one_h) buf_puts(b, "SP_STR_HDL(");
     if (is_nil) buf_puts(b, "NULL");
+    else if (str_default) buf_puts(b, av);
     else if (held && at == TY_POLY) buf_printf(b, "sp_poly_hval_s(%s)", av);
     else if (held) emit_coerce_text(c, argv[0], at, TY_STRING, CO_HOLD, av, "a Hash default", b);
     else emit_coerce(c, argv[0], TY_STRING, CO_HOLD, "a Hash default", b);
@@ -679,9 +698,10 @@ int emit_op_hash_set_default(Compiler *c, const BopCtx *x, Buf *b) {
     else buf_printf(b, "; sp_gc_wb((void *)_t%d); }", t);
   }
   buf_puts(b, " ");
-  if (shared_default && !repr_of(c, x->id).demand) buf_printf(b, "sp_strbuf_read(%s)", av);
+  if (str_default && repr_of(c, x->id).as_ty == TY_STRING) buf_printf(b, "sp_strbuf_read(%s)", av);
+  /* (the setter's value: the argument as the call's own slot holds it) */
+  else if (ohold && !node_is_oint(c, x->id)) buf_printf(b, "%s(%s)", at == TY_FLOAT ? "sp_ofloat_arg" : "sp_oint_arg", av);
   else if (held || is_nil) buf_puts(b, av); else emit_expr(c, argv[0], b);
-  free(dref.p);
   buf_puts(b, "; })"); return 1;
 }
 
@@ -692,7 +712,6 @@ int emit_op_hash_set_default(Compiler *c, const BopCtx *x, Buf *b) {
 int emit_op_hash_merge_bang_many(Compiler *c, const BopCtx *x, Buf *b) {
   int recv = x->recv;
   TyKind rt = x->rt;
-  const char *hn = ty_hash_cname(rt);
   int argc;
   const int *argv = call_args(c->nt, x->id, &argc);
   if (rt == TY_POLY_POLY_HASH) return 0;
@@ -749,7 +768,7 @@ int emit_op_hash_shift(Compiler *c, const BopCtx *x, Buf *b) {
     buf_printf(b, " sp_PolyArray_push(_t%d, ", tp); emit_held_boxed_text(c, typed_elem_held(rt), gx, b); buf_puts(b, ");");
   }
   buf_printf(b, " _t%d = sp_box_poly_array(_t%d);", tr, tp);
-  buf_printf(b, " sp_%sHash_delete%s(_t%d, _t%d); }", hn, rt == TY_STR_POLY_HASH ? "_bytes" : "", th, tk);
+  buf_printf(b, " sp_%sHash_delete(_t%d, _t%d); }", hn, th, tk);
   buf_printf(b, " _t%d; })", tr);
   return 1;
 }
@@ -790,11 +809,12 @@ int emit_op_hash_delete(Compiler *c, const BopCtx *x, Buf *b) {
        entries), the call's answer that handle or its bytes
        (typed_elem_read_open) */
     TyKind ht = typed_elem_held(rt);
+    int hh = typed_elem_is_handle(rt);
     buf_printf(b, "; %s _t%d = sp_%sHash_has_key%s(_t%d, _t%d) ? sp_%sHash_get%s%s(_t%d, _t%d) : %s;",
-               c_type_name(ht), tv, hn, ks, th, tk, hn, ks, typed_elem_store_sfx(rt), th, tk,
-               vt == TY_POLY ? "sp_box_nil()" : ht == TY_STRBUF ? "NULL" : default_value_from_compiler(c, vt));
+               c_type_name_h(ht, hh), tv, hn, ks, th, tk, hn, ks, typed_elem_store_sfx(rt), th, tk,
+               vt == TY_POLY ? "sp_box_nil()" : hh ? "NULL" : default_value_from_compiler(c, vt));
   }
-  buf_printf(b, " sp_%sHash_delete%s(_t%d, _t%d); ", hn, rt == TY_STR_POLY_HASH ? "_bytes" : ks, th, tk);
+  buf_printf(b, " sp_%sHash_delete%s(_t%d, _t%d); ", hn, ks, th, tk);
   if (vt == TY_INT) { oint_open(c, x->id, TY_INT, b); buf_printf(b, "_t%d", tv); oint_close(c, x->id, b); buf_puts(b, "; })"); }
   else {
     int rd = typed_elem_read_open(rt, x->id, b);
@@ -929,7 +949,7 @@ int emit_op_hash_nil_recv(Compiler *c, const BopCtx *x, Buf *b) {
 int emit_hash_has_value(Compiler *c, int recv, int arg, TyKind rt, const char *hn, int poly,
                         const char *name, Buf *b) {
   int guard = !recv_never_nil(c, recv);
-  int string_values = !poly && typed_elem_held(rt) == TY_STRBUF;
+  int string_values = !poly && typed_elem_is_handle(rt);
   int root = operand_may_allocate(c, arg);
   if (guard || (string_values && (root || order_runs_code(c, recv) || order_runs_code(c, arg)))) {
     Buf rx = expr_buf(c, recv);
@@ -937,8 +957,8 @@ int emit_hash_has_value(Compiler *c, int recv, int arg, TyKind rt, const char *h
     int t = nil_recv_open(c, recv, rx.p ? rx.p : "", ct, NULL, root, b);
     free(rx.p);
     Repr needle = repr_of(c, arg);
-    int nil_needle = string_values && (needle.ty == TY_NIL || needle.ty == TY_VOID ||
-                                       needle.as_ty == TY_NIL || needle.as_ty == TY_VOID);
+    int nil_needle = string_values && (ty_is_nil_or_void(needle.ty) ||
+                                       ty_is_nil_or_void(needle.as_ty));
     Buf pre = {0}, value = {0};
     emit_split_pre(c, arg, nil_needle ? emit_expr_for_effect : poly ? emit_boxed : emit_expr,
                    &pre, &value);
@@ -1081,7 +1101,7 @@ int emit_op_hash_assoc(Compiler *c, const BopCtx *x, Buf *b) {
   /* store argument */
   /* (one-String mode: ENV.assoc's pair holds the argument itself, which
      the caller can change, so its handle is held and boxed) */
-  int one_k = env && !is_rassoc && comp_ntype(c, argv[0]) == TY_STRING;
+  int one_k = env && !is_rassoc && repr_of(c, argv[0]).as_ty == TY_STRING;
   int tk = one_k ? ++g_tmp : 0;
   if (one_k) {
     buf_printf(b, " sp_String *_t%d = SP_STR_HDL(", tk); emit_expr(c, argv[0], b);
@@ -1208,7 +1228,7 @@ int emit_call_openstruct_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, 
      fixed method surface. Any other bare name is a member access; the names
      it answers with its own, Object's or Kernel's method
      (ostruct_keeps_method) fall through to their generic handlers. */
-  if (recv >= 0 && comp_ntype(c, recv) == TY_OPENSTRUCT) {
+  if (recv >= 0 && repr_of(c, recv).as_ty == TY_OPENSTRUCT) {
     if (sp_streq(name, "to_h") && argc == 0) {
       buf_puts(b, "sp_OpenStruct_to_h("); emit_expr(c, recv, b); buf_puts(b, ")");
       return 1;
@@ -1216,7 +1236,7 @@ int emit_call_openstruct_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, 
     /* dup / clone copy the member table. The generic identity shortcut handed
        back the receiver itself, so a write through the copy landed in the
        original. */
-    if ((is_copy_alias(name)) && argc == 0) {
+    if (is_object_copy(name) && argc == 0) {
       buf_puts(b, "sp_OpenStruct_dup("); emit_expr(c, recv, b);
       buf_printf(b, ", %d)", sp_streq(name, "clone") ? 1 : 0);
       return 1;
@@ -1235,7 +1255,7 @@ int emit_call_openstruct_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, 
     }
     if (sp_streq(name, "respond_to?") && argc >= 1) {
       buf_puts(b, "(sp_OpenStruct_has("); emit_expr(c, recv, b); buf_puts(b, ", ");
-      if (comp_ntype(c, argv[0]) == TY_SYMBOL) emit_expr(c, argv[0], b);
+      if (repr_of(c, argv[0]).as_ty == TY_SYMBOL) emit_expr(c, argv[0], b);
       else { buf_puts(b, "sp_sym_intern("); emit_str_expr(c, argv[0], b); buf_puts(b, ")"); }
       buf_puts(b, ") ? 1 : 0)");
       return 1;
@@ -1256,7 +1276,7 @@ int emit_call_openstruct_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, 
     }
     if (sp_streq(name, "[]") && argc == 1) {
       buf_puts(b, "sp_OpenStruct_get("); emit_expr(c, recv, b); buf_puts(b, ", ");
-      if (comp_ntype(c, argv[0]) == TY_SYMBOL) emit_expr(c, argv[0], b);
+      if (repr_of(c, argv[0]).as_ty == TY_SYMBOL) emit_expr(c, argv[0], b);
       else { buf_puts(b, "sp_sym_intern("); emit_str_expr(c, argv[0], b); buf_puts(b, ")"); }
       buf_puts(b, ")");
       return 1;
@@ -1265,7 +1285,7 @@ int emit_call_openstruct_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, 
       int tv = ++g_tmp;
       buf_printf(b, "({ sp_RbVal _v%d = ", tv); emit_boxed(c, argv[1], b);
       buf_printf(b, "; SP_GC_ROOT_RBVAL(_v%d); sp_OpenStruct_set(", tv); emit_expr(c, recv, b); buf_puts(b, ", ");
-      if (comp_ntype(c, argv[0]) == TY_SYMBOL) emit_expr(c, argv[0], b);
+      if (repr_of(c, argv[0]).as_ty == TY_SYMBOL) emit_expr(c, argv[0], b);
       else { buf_puts(b, "sp_sym_intern("); emit_str_expr(c, argv[0], b); buf_puts(b, ")"); }
       buf_printf(b, ", _v%d); _v%d; })", tv, tv);
       return 1;
@@ -1314,7 +1334,7 @@ int emit_call_hash_value_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, 
   /* A literal Hash.new(d) receiver that never narrowed: .default and []
      both fold to the default value (no write can have reached the hash);
      the key/receiver still evaluate for their side effects. */
-  if (recv >= 0 && (rt == TY_UNKNOWN || rt == TY_POLY) &&
+  if (recv >= 0 && (ty_is_untyped(rt)) &&
       ((sp_streq(name, "default") && argc <= 1) ||   /* default(key) too (#2409) */
        (sp_streq(name, "values_at") && argc >= 1) || /* all keys miss -> defaults (#2408) */
        (sp_streq(name, "[]") && argc == 1))) {
@@ -1350,7 +1370,7 @@ int emit_call_hash_value_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, 
      hash lvalue; a literal {} receiver just yields the value. */
   if (recv >= 0 && sp_streq(name, "default=") && argc == 1 && !ty_is_hash(rt) &&
       nt_type(nt, recv) &&
-      (nt_kind(nt, recv) == NK_HashNode || nt_kind(nt, recv) == NK_KeywordHashNode)) {
+      (nt_is_hash_kind(nt_kind(nt, recv)))) {
     TyKind vt = repr_of(c, argv[0]).as_ty;
     int t = ++g_tmp;
     buf_puts(b, "({ ");

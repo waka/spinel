@@ -27,7 +27,7 @@ module Enumerable
       each { |x| yield x, memo }
       memo
     else
-      __enum_pairs(map { |x| [x, memo] })
+      __enum_pairs(map { |x| [x, memo] }, self, memo)
     end
   end
 
@@ -59,13 +59,12 @@ module Enumerable
       end
       if self.is_a?(Array)
         # an Array is walked again each round, as Array#cycle does (a
-        # change to it between rounds shows)
-        unless empty?
-          r = 0
-          while forever || r < rounds
-            each { |x| yield x }
-            r += 1
-          end
+        # change to it between rounds shows), while it is not empty: a
+        # block that empties it ends the walk
+        r = 0
+        while !empty? && (forever || r < rounds)
+          each { |x| yield x }
+          r += 1
         end
       elsif forever || rounds > 0
         seen = []
@@ -94,7 +93,7 @@ module Enumerable
       each { |x| (yield(x) ? yes : no) << x }
       [yes, no]
     else
-      each
+      __enum_named(each)
     end
   end
 
@@ -104,7 +103,7 @@ module Enumerable
       each { |x| (groups[yield(x)] ||= []) << x }
       groups
     else
-      each
+      __enum_named(each)
     end
   end
 
@@ -140,7 +139,7 @@ module Enumerable
         best
       end
     else
-      each
+      n.nil? ? __enum_named(each) : each
     end
   end
 
@@ -176,7 +175,7 @@ module Enumerable
         best
       end
     else
-      each
+      n.nil? ? __enum_named(each) : each
     end
   end
 
@@ -212,7 +211,7 @@ module Enumerable
       end
       [min, max]
     else
-      each
+      __enum_named(each)
     end
   end
 
@@ -278,7 +277,7 @@ module Enumerable
       end
       out
     else
-      each
+      __enum_named(each)
     end
   end
 
@@ -310,7 +309,7 @@ module Enumerable
       end
       out
     else
-      each
+      __enum_named(each)
     end
   end
 
@@ -434,7 +433,7 @@ module Enumerable
       end
       found
     else
-      each
+      nil.equal?(ifnone) ? __enum_named(each) : each
     end
   end
 
@@ -538,7 +537,7 @@ module Enumerable
       out = []
       each do |x|
         break unless yield x
-        out << x
+        out << __enum_item(self, x)
       end
       out
     else
@@ -601,10 +600,13 @@ module Enumerable
   # do not cover.
   def inject
     if block_given?
-      acc = first
+      # one walk: the first element is the seed as it comes, so #each runs
+      # once (a `first` ahead of the walk ran it twice)
+      acc = nil
       skip = true
       each do |x|
         if skip
+          acc = x
           skip = false
         else
           acc = yield(acc, x)
@@ -622,10 +624,13 @@ module Enumerable
 
   def reduce
     if block_given?
-      acc = first
+      # one walk: the first element is the seed as it comes, so #each runs
+      # once (a `first` ahead of the walk ran it twice)
+      acc = nil
       skip = true
       each do |x|
         if skip
+          acc = x
           skip = false
         else
           acc = yield(acc, x)

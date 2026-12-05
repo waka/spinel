@@ -5,6 +5,8 @@ require 'shellwords'
 require_relative '../../tools/cext-record'
 ENV["SPINEL_CEXT_STAGE6_ENV"] = "from literal eval"
 ROOT = File.expand_path('../..', __dir__)
+# backtrace(3) is libexecinfo's on the BSDs
+PLATFORM_LIBS = RbConfig::CONFIG['host_os'].match?(/freebsd|netbsd|openbsd/) ? ['-lexecinfo'] : []
 def command(*args, env: {}, chdir: ROOT)
   out, err, status = Open3.capture3(env, *args, chdir: chdir)
   raise "#{args.join(' ')} (#{status})\n#{out}#{err}" unless status.success?
@@ -20,8 +22,8 @@ Dir.mktmpdir('spinel-cext-send-') do |tmp|
   FileUtils.cp(File.join(ROOT, 'test/cext/send/sample.c'), File.join(native, 'send_sample.c'))
   FileUtils.cp(File.join(ROOT, 'test/cext/send/program.rb'), File.join(native, 'program.rb'))
   command(RbConfig.ruby, '-rmkmf', '-e', 'create_makefile("send_sample")', chdir: native)
-  command('make', chdir: native)
-  expected = command(RbConfig.ruby, File.join(native, 'program.rb'))
+  command('make', env: CextRecord::MAKE_ENV, chdir: native)
+  expected = command(RbConfig.ruby, '-EUTF-8', File.join(native, 'program.rb'))
   exe = File.join(tmp, 'program')
   command(File.join(ROOT, 'bin/spinel'), File.join(tmp, 'program.rb'),
     '--link', File.join(tmp, 'send_sample.a'), '-o', exe)
@@ -35,7 +37,7 @@ Dir.mktmpdir('spinel-cext-send-') do |tmp|
   cc = Shellwords.split(ENV.fetch('CC', RbConfig::CONFIG['CC']))
   bridge_exe = File.join(tmp, 'bridge-check')
   command(*cc, '-O2', '-Wno-all', "-I#{ROOT}/lib", "-I#{ROOT}/include", File.join(tmp, 'bridge-check.c'),
-    File.join(tmp, 'send_sample.a'), File.join(ROOT, 'lib/libspinel_cext_rt.a'), '-lm', '-o', bridge_exe)
+    File.join(tmp, 'send_sample.a'), File.join(ROOT, 'lib/libspinel_cext_rt.a'), *PLATFORM_LIBS, '-lm', '-o', bridge_exe)
   command(bridge_exe)
   command(bridge_exe, env: {'SPINEL_GC_STRESS' => '1'})
   _out, err, status = Open3.capture3(bridge_exe, 'known', rlimit_core: 0)

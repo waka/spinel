@@ -7,10 +7,10 @@
 # A Range whose ends are boxed keeps the Integer representation under
 # promote, where every Integer slot is boxed and that representation keeps
 # a Range of them fast (infer_type's RangeNode arm). An end that reads an
-# element of a container of boxed values is boxed there too. A String or
-# Float end that arrives through a method's answer or a local is not: the
+# element of a container of boxed values is boxed there too, and so is a
+# local one of whose writes is such an element, a Float or a String. A
+# String or Float end that arrives through a method's answer is not: the
 # Range raises ArgumentError or NotImplementedError where CRuby walks it.
-test/poly_range_bsearch_float_arm.rb
 test/range_boxed_endpoints.rb
 
 # Date#to_s appends its month-and-day suffix to the year's to_s, which
@@ -19,3 +19,8 @@ test/range_boxed_endpoints.rb
 # one-String mode carries it; a test leaves with that mode as the default.
 test/date_plus_inherited_by_datetime.rb
 test/alias_date_compare_without_coercion.rb
+
+# A fused lazy chain's `first(n)` declares its count as an sp_int and reads
+# a count of a method call as it is; promote boxes the call's Integer, so
+# the C does not build (sp_RbVal into sp_int).
+test/lazy_chain_in_instance_eval_block.rb

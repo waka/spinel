@@ -68,21 +68,26 @@ sp_int (*sp_json_len_fn)(sp_RbVal) = NULL;
 sp_RbVal (*sp_json_aref_fn)(sp_RbVal, sp_int) = NULL;
 void (*sp_json_hpair_fn)(sp_RbVal, sp_int, sp_RbVal *, sp_RbVal *) = NULL;
 sp_RbVal (*sp_json_mk_hash_fn)(void) = NULL;
+sp_RbVal (*sp_json_symbolize_fn)(sp_RbVal) = NULL;
 sp_sym (*sp_json_sym_intern_fn)(const char *) = NULL;
+sp_sym (*sp_sym_intern_n_fn)(const char *, size_t) = NULL;
 void (*sp_json_hash_set_fn)(sp_RbVal, const char *, sp_RbVal) = NULL;
 const char *(*sp_poly_inspect_fn)(sp_RbVal) = NULL;
 const char *(*sp_poly_to_s_fn)(sp_RbVal) = NULL;
 sp_RbVal (*sp_obj_to_hash_fn)(sp_RbVal) = NULL;
 /* A user class's own #to_json, keyed by cls_id: the json package asks for it
    before falling back to the generic field reflection. */
-const char *(*sp_obj_to_json_fn)(sp_RbVal) = NULL;
+const char *(*sp_obj_to_json_fn)(sp_RbVal, void *) = NULL;
 sp_RbVal (*sp_obj_to_h_fn)(sp_RbVal) = NULL;
 sp_RbVal (*sp_obj_struct_values_fn)(sp_RbVal) = NULL;
 const char *const *sp_poly_root_lacks_names = NULL;
 const char *const *sp_poly_enum_lacks_names = NULL;
 sp_RbVal (*sp_obj_to_a_fn)(sp_RbVal) = NULL;
 sp_RbVal (*sp_obj_each_a_fn)(sp_RbVal) = NULL;
+sp_RbVal (*sp_obj_each_gen_fn)(sp_RbVal) = NULL;
+int (*sp_obj_yields_pair_fn)(sp_RbVal) = NULL;
 sp_RbVal (*sp_obj_to_ary_fn)(sp_RbVal) = NULL;
+sp_RbVal (*sp_obj_dig_fn)(sp_RbVal, sp_int, const sp_RbVal *, int *) = NULL;
 sp_RbVal (*sp_obj_deconstruct_fn)(sp_RbVal) = NULL;
 int (*sp_obj_is_data_fn)(int) = NULL;
 sp_RbVal (*sp_obj_with_fn)(sp_RbVal, sp_RbVal) = NULL;
@@ -94,12 +99,15 @@ const char *(*sp_obj_to_path_fn)(int cls_id, void *p) = NULL;
 int (*sp_obj_conv_fn)(int cls_id, void *p, int which, sp_RbVal *out) = NULL;
 const char *(*sp_obj_cls_name_fn)(int cls_id) = NULL;
 int (*sp_bsub_cls_fn)(sp_RbVal v) = NULL;
+int (*sp_blank_slate_fn)(int cls_id, const char *m) = NULL;
 int (*sp_cls_visible_fn)(int cls_id) = NULL;
 int (*sp_cls_reopen_fn)(int bid) = NULL;
 int (*sp_class_le_id_fn)(int sub, int super) = NULL;
 sp_RbVal (*sp_class_cmp_fn)(sp_RbVal a, sp_RbVal b) = NULL;
 int (*sp_class_kind_of_name_fn)(int cls, const char *name) = NULL;
 int (*sp_class_is_module_fn)(sp_Class c) = NULL;
+SP_TLS int sp_poly_bsub_ran = 0;
+SP_TLS int sp_builtin_hook_depth = 0;
 sp_marshal_vt sp_marshal_v = {0};   /* filled by the generated TU (sp_tu_init) */
 
 /* The concurrent sweep (sp_sched.c): start takes the lists the barrier
@@ -169,6 +177,10 @@ static int sp_gc_full_interval = SP_GC_FULL_INTERVAL;
    stays where the last sweep left it. */
 size_t sp_gc_old_live = 0;   /* what the last full found live in the old generation */
 #define SP_GC_OLD_GROWTH_SLACK (4u * 1024u * 1024u)
+/* Promoted garbage the default cadence may carry before the reading below
+   takes the cadence under the default: the same slack, by the same reasoning,
+   that an old generation is allowed past what is live in it. */
+#define SP_GC_PROMOTED_DEAD_FLOOR SP_GC_OLD_GROWTH_SLACK
 static int sp_gc_full_interval_fixed = 0;   /* SPINEL_GC_FULL_INTERVAL pins it */
 int sp_gc_full_runs = 0;    /* read by GC.stat (lib/sp_cold.c) */
 int sp_gc_trim_wanted = 0;  /* a full cycle asks the trimmer thread for a malloc_trim (sp_sched.c) */
@@ -656,9 +668,7 @@ int sp_gc_pin_overflow = 0;
    all -- rather than silently dropping a holder. */
 void sp_gc_pin_remembered_slow(void *obj) {
   if (!obj) return;
-  { unsigned char pm = ((unsigned char *)obj)[-1];
-    if (pm == 0xfd || pm == 0xf9 || pm == 0xff || pm == 0xf1 || pm == 0xf0 ||
-        pm == 0xfe || pm == 0xfb || pm == 0xfa) return; }
+  if (sp_gc_is_non_hdr_marker(((const unsigned char *)obj)[-1])) return;
   sp_gc_hdr *h = (sp_gc_hdr *)obj - 1;
   if (h->pinned) return;
   /* The slot is claimed BEFORE the bit goes up, which is the opposite order to
@@ -689,9 +699,7 @@ void sp_gc_wb_slow(void *obj) {
      byte is 0xfd, so reaching past it for `old` walks off the end of a global
      (ASAN: global-buffer-overflow, and a wandering segfault without it), and a
      literal or a frozen string is not a GC allocation either. */
-  { unsigned char pm = ((unsigned char *)obj)[-1];
-    if (pm == 0xfd || pm == 0xf9 || pm == 0xff || pm == 0xf1 || pm == 0xf0 ||
-        pm == 0xfe || pm == 0xfb || pm == 0xfa) return; }
+  if (sp_gc_is_non_hdr_marker(((const unsigned char *)obj)[-1])) return;
   sp_gc_hdr *h = (sp_gc_hdr *)obj - 1;
   if (!h->old || h->dirty) return;
   /* The bit goes up before the entry goes in, so between here and the push an
@@ -1685,7 +1693,27 @@ void sp_gc_collect(void){
         double per_minor=(double)dead/(double)kept/(double)sp_gc_minors_since_full;
         sp_gc_last_per_minor=per_minor;
         if(per_minor>SP_GC_PROMOTED_DEAD_CUT){
-          if(sp_gc_full_interval>SP_GC_FULL_INTERVAL_MIN) sp_gc_full_interval/=2;
+          /* ...but toward every cycle full only when that garbage is large
+             in bytes, not only against the live set. A full every cycle
+             walks the whole live set on every collection to free what the
+             default cadence would hold; when that is a few MB, as for a
+             server's in-flight requests against a live set of one or two,
+             the walk costs more than the garbage (a blog served by one
+             worker: 80% of collections full and 0.79 ms of CPU a request,
+             against 12.5% and 0.60 ms at a fixed interval of 8, which this
+             rule now matches). What is carried is counted per
+             COLLECTION since the last full, not per minor: a full promotes
+             its survivors too, and at a short cadence what the previous full
+             promoted and this one frees would read as the minors' doing.
+             The floor is divided by the default cadence rather than the
+             rate multiplied by it, so that a large death on a 32-bit size_t
+             cannot wrap to a small reading. */
+          size_t per_collection=dead/(size_t)(sp_gc_minors_since_full+1);
+          if(per_collection>SP_GC_PROMOTED_DEAD_FLOOR/SP_GC_FULL_INTERVAL){
+            if(sp_gc_full_interval>SP_GC_FULL_INTERVAL_MIN) sp_gc_full_interval/=2;
+          }
+          else if(sp_gc_full_interval>SP_GC_FULL_INTERVAL) sp_gc_full_interval/=2;
+          else if(sp_gc_full_interval<SP_GC_FULL_INTERVAL) sp_gc_full_interval*=2;
         }
         sp_gc_fulls_at_min=0;
       }

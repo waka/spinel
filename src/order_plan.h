@@ -27,9 +27,13 @@ typedef struct {
      an effect happens: an operand that only reads or builds a value runs
      none -- a global's read, a constant's read with no effect
      (an_const_read_effect), a frozen literal standing alone
-     (share_frozen_literal_alone), a block or a lambda literal (its body
+     (repr_frozen_literal_alone), a block or a lambda literal (its body
      runs when called, and that call is code) */
   int code;
+  /* when set, an index read of an Array is left out too: a store to an
+     element ahead of the read could change what it reads (a key the
+     header cache's joint guard computes ahead of the stores before it) */
+  int no_elems;
 } OrderWalk;
 
 /* Does evaluating the subtree at `id` run no code and store nothing --
@@ -67,7 +71,6 @@ typedef struct {
 } OpList;
 /* The operands of `owner` into l (its buffer reused, oplist_free frees it):
    1, or 0 when the node owns no list. */
-int oplist_of(const Compiler *c, int owner, OpList *l);
 void oplist_free(OpList *l);
 
 /* ---- the record ----
@@ -86,16 +89,9 @@ typedef struct { int owner; unsigned char kind, guard, steps; int first, n; } Op
 /* The analysis phase operand_order (analyze.c): the rows of every list in
    the program's tree (the file roots and each scope's def and body), into
    c->order. After the last type change, before the String marks; nothing
-   it reads is written after it before the seal (SPINEL_ORDER_CHECK
-   checks). */
+   it reads is written after it before the seal. */
 void order_facts_build(Compiler *c);
 void order_facts_free(Compiler *c);
-/* SPINEL_ORDER_CHECK (read once, when the phase runs): the rows built
-   again at the seal must be the ones the phase built, and every list in
-   the tree at the seal that the phase's nodes hold must have been seen by
-   it; a difference names the owner and fails the compile. Nothing without
-   the variable. */
-void order_facts_check(Compiler *c);
 /* Does the subtree run code or have an effect (the walk, asking neither of
    emission's questions)? From the phase's column. */
 int order_runs_code(Compiler *c, int node);
@@ -115,7 +111,6 @@ int op_order_visited(const Compiler *c, int owner);
 /* The slot of `node` in owner's row, or NULL. */
 const OpSlot *op_slot_of(const Compiler *c, int owner, int node);
 /* Does an AHEAD operand of its list run after `node` before the consumer? */
-int op_held_across(const Compiler *c, int node);
 
 /* --dump-order (1; 2 with =all, the lists that have no row too) */
 extern int g_dump_order;

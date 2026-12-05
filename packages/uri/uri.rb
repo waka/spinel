@@ -1285,20 +1285,32 @@ module URI
 
   # Percent-encode one www-form component: everything but the unreserved set,
   # with a space as "+", which is what CRuby does here (and what differs from
-  # a path escape).
+  # a path escape). Byte by byte, as CRuby's gsub over the bytes is: a String
+  # for each character, a regexp match on it and a format for each escaped
+  # byte made 4 to 5 objects a byte.
   def self.encode_www_form_component(str)
+    s = str.to_s
     out = String.new
-    str.to_s.each_char do |ch|
-      if ch =~ /\A[A-Za-z0-9\*\-\.\_]\z/
-        out << ch
-      elsif ch == " "
-        out << "+"
+    n = s.bytesize
+    i = 0
+    while i < n
+      b = s.getbyte(i)
+      if (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) ||
+         b == 42 || b == 45 || b == 46 || b == 95
+        out << b
+      elsif b == 32
+        out << 43
       else
-        ch.bytes.each { |b| out << format("%%%02X", b) }
+        out << 37
+        out << FORM_HEX.getbyte(b >> 4)
+        out << FORM_HEX.getbyte(b & 15)
       end
+      i += 1
     end
     out
   end
+  FORM_HEX = "0123456789ABCDEF"
+  private_constant :FORM_HEX
 
   # The value of the hex digit byte +b+, or nil for any other byte (or nil).
   def self.hex_value(b)
@@ -1325,9 +1337,14 @@ module URI
   end
 
   # Each "%" and two hex digits as that byte, and with +plus+ each "+" as a
-  # space; any other "%" is CRuby's ArgumentError.
+  # space; any other "%" is CRuby's ArgumentError. +str+ is not converted
+  # with to_s: as in CRuby, a value other than a String, Symbol or nil is a
+  # TypeError, and nil or a Symbol is a NoMethodError for #b.
   def self.percent_decode(str, enc, plus)
-    percent_decode_bytes(str.to_s, plus, true).force_encoding(enc)
+    unless str.nil? || str.is_a?(String) || str.is_a?(Symbol)
+      raise TypeError, "no implicit conversion of #{str.class} into String"
+    end
+    percent_decode_bytes(str, plus, true).force_encoding(enc)
   end
 
   # The www-form decoding of one key or value: "+" is a space and a "%" with two

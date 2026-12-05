@@ -2,11 +2,10 @@
 #include "codegen_internal.h"
 #include "analyze.h"
 #include "order_plan.h"
-#include "share.h"
 #include "implicit_calls.h"
 #include "method_table_check.h"
 #include "codegen_call_arms.h"
-#include "share.h"
+#include "call_plan.h"
 #include <limits.h>
 
 /* See order_plan.h. Operands that all answer yes need no ordering and no
@@ -34,10 +33,10 @@ static int order_typed_len(Compiler *c, int id) {
   const char *nm = nt_str(nt, id, "name");
   int recv = nt_ref(nt, id, "receiver");
   if (!nm || recv < 0 || nt_ref(nt, id, "arguments") >= 0 || nt_ref(nt, id, "block") >= 0) return 0;
-  if (!sp_streq(nm, "size") && !sp_streq(nm, "length") && !sp_streq(nm, "empty?")) return 0;
+  if (!is_len_alias(nm) && !sp_streq(nm, "empty?")) return 0;
   TyKind rt = comp_ntype(c, recv);
   const char *cls = ty_is_array(rt) || ty_is_ptr_array(rt) ? "Array" : ty_is_hash(rt) ? "Hash" : NULL;
-  return cls && !share_builtin_overridden(c, cls, nm);
+  return cls && !cplan_builtin_overridden(c, cls, nm);
 }
 int order_pure_walk(Compiler *c, int id, const OrderWalk *w) {
   if (id < 0 || (w->ran && w->ran(id))) return 1;
@@ -63,7 +62,7 @@ static int walk_value_only(Compiler *c, int id, const OrderWalk *w) {
     /* (a frozen literal, `"lit"` or `"lit".freeze`; never a statement
        list, whose other statements run) */
     case NK_StringNode: case NK_InterpolatedStringNode: case NK_CallNode:
-      return share_frozen_literal_alone(c, id);
+      return repr_frozen_literal_alone(c, id);
     default:
       return 0;
   }
@@ -73,10 +72,15 @@ static int pure_walk_node(Compiler *c, int id, const OrderWalk *w) {
   if (w->code && walk_value_only(c, id, w)) return 1;
   switch (nt_kind(nt, id)) {
     case NK_LocalVariableReadNode: case NK_InstanceVariableReadNode:
-    case NK_ClassVariableReadNode: case NK_SelfNode: case NK_IntegerNode:
+    case NK_SelfNode: case NK_IntegerNode:
     case NK_FloatNode: case NK_NilNode: case NK_TrueNode: case NK_FalseNode:
     case NK_SymbolNode:
       return 1;
+    /* a class variable reads its slot, as an ivar does; one no write
+       declares raises NameError there, as an unset constant does below
+       (cvar_read_raises) */
+    case NK_ClassVariableReadNode:
+      return !cvar_read_raises(c, id);
     /* a constant the program defines reads its static (`cst_NAME`, see
        emit_constant_expr), as an ivar or class variable read does; one read
        during its own Class.new init can raise, and any other spelling (a
@@ -107,7 +111,7 @@ static int pure_walk_node(Compiler *c, int id, const OrderWalk *w) {
     case NK_CallNode: {
       int alloc = 0;
       MtabMark mt_was = mtab_push_in(c, id);   /* (the call's question, asked under its parent's frame) */
-      int pure = order_typed_index(c, id) || order_typed_len(c, id) || scalar_op_runs_no_code(c, id) ||
+      int pure = (!w->no_elems && order_typed_index(c, id)) || order_typed_len(c, id) || scalar_op_runs_no_code(c, id) ||
                  (call_is_field_read(c, id, w->alloc ? &alloc : NULL) && !alloc);
       mtab_pop(c, mt_was);
       if (!pure) return 0;
@@ -133,12 +137,7 @@ static int pure_walk_node(Compiler *c, int id, const OrderWalk *w) {
 
 static void oplist_push(OpList *l, int node) {
   if (node < 0) return;
-  if (l->n == l->cap) {
-    l->cap = l->cap ? l->cap * 2 : 8;
-    int *nn = realloc(l->node, sizeof *nn * (size_t)l->cap);
-    if (!nn) { fprintf(stderr, "spinel: out of memory\n"); exit(1); }
-    l->node = nn;
-  }
+  SP_VEC_ENSURE(l->node, l->cap, l->n + 1, 8);
   l->node[l->n++] = node;
 }
 /* the keys and values of a Hash literal's or a keyword hash's elements, in
@@ -171,7 +170,7 @@ static void oplist_block_pass(const NodeTable *nt, int owner, OpList *l) {
   if (b >= 0 && nt_kind(nt, b) == NK_BlockArgumentNode && nt_ref(nt, b, "expression") >= 0) oplist_push(l, b);
 }
 /* See order_plan.h. */
-int oplist_of(const Compiler *c, int owner, OpList *l) {
+static int oplist_of(const Compiler *c, int owner, OpList *l) {
   const NodeTable *nt = c->nt;
   l->n = 0;
   l->guard = OPG_AT_CALL;
@@ -343,7 +342,6 @@ typedef struct OrderFacts {
   int *lck, nlck, caplck; /* the locals the list reads (names index) */
   unsigned char *listed;  /* [names] in ivk or lck, while the list is decided */
   int ldef;               /* the def whose instance variables the list reads */
-  unsigned char check;    /* SPINEL_ORDER_CHECK, read when the phase runs */
 } OrderFacts;
 
 int g_dump_order = 0;
@@ -352,8 +350,7 @@ static void *order_grow(void *p, int *cap, int need, size_t sz) {
   if (need <= *cap) return p;
   int nc = *cap ? *cap : 16;
   while (nc < need) nc *= 2;
-  p = realloc(p, sz * (size_t)nc);
-  if (!p) { fprintf(stderr, "spinel: out of memory\n"); exit(1); }
+  p = sp_xrealloc(p, sz * (size_t)nc);
   *cap = nc;
   return p;
 }
@@ -385,8 +382,7 @@ static int order_place_cmp(const void *a, const void *b) {
 /* Sorts the writes once they are all in, in both orders. */
 static void order_writes_seal(OrderWrites *w) {
   if (w->n) qsort(w->bypos, (size_t)w->n, sizeof *w->bypos, order_write_by_pos);
-  w->byname = malloc(sizeof *w->byname * (size_t)(w->n + 1));
-  if (!w->byname) { fprintf(stderr, "spinel: out of memory\n"); exit(1); }
+  w->byname = sp_xmalloc(sizeof *w->byname * (size_t)(w->n + 1));
   if (w->n) {
     memcpy(w->byname, w->bypos, sizeof *w->byname * (size_t)w->n);
     qsort(w->byname, (size_t)w->n, sizeof *w->byname, order_write_by_name);
@@ -405,14 +401,12 @@ static int order_write_lb(const OrderWrite *v, int n, int k, int pos) {
   return lo;
 }
 static OrderFacts *order_facts_new(int n) {
-  OrderFacts *f = calloc(1, sizeof *f);
-  if (!f) { fprintf(stderr, "spinel: out of memory\n"); exit(1); }
+  OrderFacts *f = sp_xcalloc(1, sizeof *f);
   f->n = n;
-  f->row_of = malloc(sizeof *f->row_of * (size_t)(n + 1));
-  f->slot_at = malloc(sizeof *f->slot_at * (size_t)(n + 1));
-  f->code = calloc((size_t)n + 1, 1);
-  f->drop = calloc((size_t)n + 1, 1);
-  if (!f->row_of || !f->slot_at || !f->code || !f->drop) { fprintf(stderr, "spinel: out of memory\n"); exit(1); }
+  f->row_of = sp_xmalloc(sizeof *f->row_of * (size_t)(n + 1));
+  f->slot_at = sp_xmalloc(sizeof *f->slot_at * (size_t)(n + 1));
+  f->code = sp_xcalloc((size_t)n + 1, 1);
+  f->drop = sp_xcalloc((size_t)n + 1, 1);
   for (int i = 0; i < n; i++) { f->row_of[i] = -2; f->slot_at[i] = -1; }
   return f;
 }
@@ -467,12 +461,11 @@ int order_runs_code(Compiler *c, int node) {
 static void order_tree_mark(const Compiler *c, OrderFacts *f) {
   const NodeTable *nt = c->nt;
   int n = f->n, sp = 0;
-  int *stack = malloc(sizeof *stack * (size_t)(n + 1));
-  f->par = malloc(sizeof *f->par * (size_t)(n + 1));
-  f->inblk = calloc((size_t)n + 1, 1);
-  if (!stack || !f->par || !f->inblk) { fprintf(stderr, "spinel: out of memory\n"); exit(1); }
+  int *stack = sp_xmalloc(sizeof *stack * (size_t)(n + 1));
+  f->par = sp_xmalloc(sizeof *f->par * (size_t)(n + 1));
+  f->inblk = sp_xcalloc((size_t)n + 1, 1);
   for (int i = 0; i < n; i++) f->par[i] = -2;
-  int nroots = nt->nfile_roots ? nt->nfile_roots : 1;
+  int nroots = nt_nroots(nt);
   for (int r = 0; r < nroots + 2 * c->nscopes; r++) {
     int x = r < nroots ? nt_root(nt, r)
           : (r - nroots) % 2 ? c->scopes[(r - nroots) / 2].body : c->scopes[(r - nroots) / 2].def_node;
@@ -482,19 +475,10 @@ static void order_tree_mark(const Compiler *c, OrderFacts *f) {
     while (sp > 0) {
       int p = stack[--sp];
       NodeKind pk = nt_kind(nt, p);
-      unsigned char blk = pk == NK_BlockNode || pk == NK_LambdaNode ? 1 : pk == NK_DefNode ? 0 : f->inblk[p];
-      int nr = nt_num_refs(nt, p);
-      for (int i = 0; i < nr; i++) {
-        int ch = nt_ref_at(nt, p, i);
-        if (ch >= 0 && ch < n && f->par[ch] == -2) { f->par[ch] = p; f->inblk[ch] = blk; stack[sp++] = ch; }
-      }
-      int na = nt_num_arrs(nt, p);
-      for (int i = 0; i < na; i++) {
-        int k = 0;
-        const int *ids = nt_arr_at(nt, p, i, &k);
-        for (int j = 0; j < k; j++)
-          if (ids[j] >= 0 && ids[j] < n && f->par[ids[j]] == -2) { f->par[ids[j]] = p; f->inblk[ids[j]] = blk; stack[sp++] = ids[j]; }
-      }
+      unsigned char blk = nt_is_block_kind(pk) ? 1 : pk == NK_DefNode ? 0 : f->inblk[p];
+      int ch;
+      for (NtChildIter ci = nt_children(nt, p); nt_child_next(nt, &ci, &ch); )
+        if (ch < n && f->par[ch] == -2) { f->par[ch] = p; f->inblk[ch] = blk; stack[sp++] = ch; }
     }
   }
   free(stack);
@@ -518,11 +502,10 @@ static void order_tree_child(OrderFacts *f, int p, int ch, int *stack, int *sp) 
 static void order_tree_number(const Compiler *c, OrderFacts *f) {
   const NodeTable *nt = c->nt;
   int n = f->n, sp = 0;
-  int *stack = malloc(sizeof *stack * (size_t)(n + 1));
-  f->pre = malloc(sizeof *f->pre * (size_t)(n + 1));
-  f->size = malloc(sizeof *f->size * (size_t)(n + 1));
-  f->ord = malloc(sizeof *f->ord * (size_t)(n + 1));
-  if (!stack || !f->pre || !f->size || !f->ord) { fprintf(stderr, "spinel: out of memory\n"); exit(1); }
+  int *stack = sp_xmalloc(sizeof *stack * (size_t)(n + 1));
+  f->pre = sp_xmalloc(sizeof *f->pre * (size_t)(n + 1));
+  f->size = sp_xmalloc(sizeof *f->size * (size_t)(n + 1));
+  f->ord = sp_xmalloc(sizeof *f->ord * (size_t)(n + 1));
   for (int i = 0; i < n; i++) { f->pre[i] = -1; f->size[i] = 1; }
   f->nord = 0;
   for (int r = 0; r < n; r++) {
@@ -532,14 +515,7 @@ static void order_tree_number(const Compiler *c, OrderFacts *f) {
       int p = stack[--sp];
       f->pre[p] = f->nord;
       f->ord[f->nord++] = p;
-      int nr = nt_num_refs(nt, p);
-      for (int i = 0; i < nr; i++) order_tree_child(f, p, nt_ref_at(nt, p, i), stack, &sp);
-      int na = nt_num_arrs(nt, p);
-      for (int i = 0; i < na; i++) {
-        int k = 0;
-        const int *ids = nt_arr_at(nt, p, i, &k);
-        for (int j = 0; j < k; j++) order_tree_child(f, p, ids[j], stack, &sp);
-      }
+      { int _ch; for (NtChildIter _ci = nt_children(nt, p); nt_child_next(nt, &_ci, &_ch); ) order_tree_child(f, p, _ch, stack, &sp); }
     }
   }
   for (int i = f->nord - 1; i >= 0; i--)
@@ -563,8 +539,7 @@ static int order_name(OrderFacts *f, const char *nm) {
   int cap = f->capnext;
   f->next = order_grow(f->next, &f->capnext, k + 1, sizeof *f->next);
   if (f->capnext != cap) {
-    f->listed = realloc(f->listed, (size_t)f->capnext);
-    if (!f->listed) { fprintf(stderr, "spinel: out of memory\n"); exit(1); }
+    f->listed = sp_xrealloc(f->listed, (size_t)f->capnext);
   }
   f->next[k] = ORDER_NONE;
   f->listed[k] = 0;
@@ -605,13 +580,10 @@ static unsigned order_sum(Compiler *c, OrderFacts *f, int id) {
     if (own[b] > 0) r |= OS_REASSIGN << b;
     else if (own[b] < 0) ask |= OS_REASSIGN << b;
   }
-  int nr = ask ? nt_num_refs(nt, id) : 0;
-  for (int i = 0; i < nr; i++) r |= order_sum(c, f, nt_ref_at(nt, id, i)) & ask;
-  int na = ask ? nt_num_arrs(nt, id) : 0;
-  for (int i = 0; i < na; i++) {
-    int n = 0;
-    const int *ids = nt_arr_at(nt, id, i, &n);
-    for (int j = 0; j < n; j++) r |= order_sum(c, f, ids[j]) & ask;
+  if (ask) {
+    int ch;
+    for (NtChildIter ci = nt_children(nt, id); nt_child_next(nt, &ci, &ch); )
+      r |= order_sum(c, f, ch) & ask;
   }
   if (m) f->sum[id] = (unsigned char)r;
   return r;
@@ -633,14 +605,7 @@ static void order_local_walk(Compiler *c, OrderFacts *f, int id, int pos) {
   const NodeTable *nt = c->nt;
   if (id < 0 || !(order_sum(c, f, id) & OS_LOCAL)) return;
   order_local_write_at(c, f, id, pos);
-  int nr = nt_num_refs(nt, id);
-  for (int i = 0; i < nr; i++) order_local_walk(c, f, nt_ref_at(nt, id, i), pos);
-  int na = nt_num_arrs(nt, id);
-  for (int i = 0; i < na; i++) {
-    int n = 0;
-    const int *ids = nt_arr_at(nt, id, i, &n);
-    for (int j = 0; j < n; j++) order_local_walk(c, f, ids[j], pos);
-  }
+  { int _ch; for (NtChildIter _ci = nt_children(nt, id); nt_child_next(nt, &_ci, &_ch); ) order_local_walk(c, f, _ch, pos); }
 }
 /* The local index: every local's write in the tree at its place, and a
    reused node's at each further parent's, so a range holds the writes the
@@ -759,7 +724,7 @@ static int order_min(int a, int b) { return a < b ? a : b; }
 static int facts_rebinder(Compiler *c, OrderFacts *f, int x, int cls, const OrderNext *nx) {
   const NodeTable *nt = c->nt;
   int r = ORDER_NONE;
-  if (share_frozen_literal_alone(c, x)) return -1;
+  if (repr_frozen_literal_alone(c, x)) return -1;
   switch (nt_kind(nt, x)) {
     case NK_LocalVariableReadNode: {
       const char *nm = nt_str(nt, x, "name");
@@ -796,7 +761,7 @@ static int facts_rebinder(Compiler *c, OrderFacts *f, int x, int cls, const Orde
    too), or a variable's read of a scalar (rule 1)? An element or a field
    read is not: a later call may store into its container. */
 static int order_immutable(Compiler *c, OrderFacts *f, int x, int cls, const OrderNext *nx) {
-  if (share_frozen_literal_alone(c, x)) return 1;
+  if (repr_frozen_literal_alone(c, x)) return 1;
   switch (nt_kind(c->nt, x)) {
     case NK_IntegerNode: case NK_FloatNode: case NK_NilNode: case NK_TrueNode:
     case NK_FalseNode: case NK_SymbolNode: case NK_SelfNode: case NK_RegularExpressionNode:
@@ -816,9 +781,8 @@ static void facts_none(OrderFacts *f, int owner, int why) {
   if (g_dump_order < 2) return;
   if (f->nnone == f->capnone) {
     f->capnone = f->capnone ? f->capnone * 2 : 64;
-    f->none = realloc(f->none, sizeof *f->none * (size_t)f->capnone);
-    f->none_why = realloc(f->none_why, (size_t)f->capnone);
-    if (!f->none || !f->none_why) { fprintf(stderr, "spinel: out of memory\n"); exit(1); }
+    f->none = sp_xrealloc(f->none, sizeof *f->none * (size_t)f->capnone);
+    f->none_why = sp_xrealloc(f->none_why, (size_t)f->capnone);
   }
   f->none[f->nnone] = owner;
   f->none_why[f->nnone++] = (unsigned char)why;
@@ -904,9 +868,8 @@ static OrderFacts *order_facts_make(Compiler *c) {
   const NodeTable *nt = c->nt;
   OrderFacts *f = order_facts_new(nt->count);
   order_tree_mark(c, f);
-  f->sum = calloc((size_t)f->n + 1, 1);
-  f->iwof = calloc((size_t)f->n + 1, sizeof *f->iwof);
-  if (!f->sum || !f->iwof) { fprintf(stderr, "spinel: out of memory\n"); exit(1); }
+  f->sum = sp_xcalloc((size_t)f->n + 1, 1);
+  f->iwof = sp_xcalloc((size_t)f->n + 1, sizeof *f->iwof);
   order_tree_number(c, f);
   order_local_writes(c, f);
   OpList l; memset(&l, 0, sizeof l);
@@ -923,7 +886,6 @@ static OrderFacts *order_facts_make(Compiler *c) {
 void order_facts_build(Compiler *c) {
   order_facts_free(c);
   c->order = order_facts_make(c);
-  c->order->check = getenv("SPINEL_ORDER_CHECK") != NULL;
 }
 
 /* ---- lookups ---- */
@@ -944,11 +906,6 @@ const OpSlot *op_slot_of(const Compiler *c, int owner, int node) {
   if (!r || node < 0 || node >= f->n) return NULL;
   int s = f->slot_at[node];
   return s >= r->first && s < r->first + r->n ? &f->slot[s] : NULL;
-}
-int op_held_across(const Compiler *c, int node) {
-  const OrderFacts *f = c->order;
-  if (!f || node < 0 || node >= f->n || f->slot_at[node] < 0) return 0;
-  return (f->slot[f->slot_at[node]].flags & OPF_ACROSS) != 0;
 }
 
 /* ---- --dump-order ---- */
@@ -990,7 +947,7 @@ static void order_operand_text(const Compiler *c, int x, Buf *b) {
       if (r >= 0) {
         const char *rn = nt_str(nt, r, "name");
         NodeKind rk = nt_kind(nt, r);
-        if (rn && (rk == NK_LocalVariableReadNode || rk == NK_InstanceVariableReadNode ||
+        if (rn && (nt_is_lvar_or_ivar_read_kind(rk) ||
                    rk == NK_GlobalVariableReadNode || rk == NK_ConstantReadNode || rk == NK_CallNode))
           buf_printf(b, "%s.", rn);
         else buf_puts(b, "(..).");
@@ -1029,8 +986,7 @@ static void order_line_add(const Compiler *c, OrderLine **v, int *n, int *cap, i
   const NodeTable *nt = c->nt;
   if (*n == *cap) {
     *cap = *cap ? *cap * 2 : 64;
-    *v = realloc(*v, sizeof **v * (size_t)*cap);
-    if (!*v) { fprintf(stderr, "spinel: out of memory\n"); exit(1); }
+    *v = sp_xrealloc(*v, sizeof **v * (size_t)*cap);
   }
   (*v)[(*n)++] = (OrderLine){ nt_int(nt, owner, "node_file", 0), nt_int(nt, owner, "node_line", 0),
                               nt_int(nt, owner, "node_col", 0), owner, b->p };
@@ -1077,61 +1033,3 @@ char *order_dump(Compiler *c) {
   return out.p;
 }
 
-/* ---- SPINEL_ORDER_CHECK ---- */
-
-/* do the rows of one owner in two builds differ (NULL: no row)? */
-static int order_rows_differ(const OrderFacts *a, const OpOrder *ra, const OrderFacts *b, const OpOrder *rb) {
-  if (!ra || !rb) return ra != rb;
-  if (ra->kind != rb->kind || ra->guard != rb->guard || ra->steps != rb->steps || ra->n != rb->n) return 1;
-  for (int i = 0; i < ra->n; i++) {
-    const OpSlot *x = &a->slot[ra->first + i], *y = &b->slot[rb->first + i];
-    if (x->node != y->node || x->at != y->at || x->flags != y->flags || x->by != y->by) return 1;
-  }
-  return 0;
-}
-static void order_check_report(const OrderFacts *f, const OpOrder *r, const char *who) {
-  fprintf(stderr, "  %s:", who);
-  if (!r) { fprintf(stderr, " no row\n"); return; }
-  for (int i = 0; i < r->n; i++) {
-    const OpSlot *s = &f->slot[r->first + i];
-    fprintf(stderr, " %d %s%s%s", i, order_at_name(s->at), s->flags & OPF_CODE ? " code" : "",
-            s->flags & OPF_ACROSS ? " across" : "");
-  }
-  fputc('\n', stderr);
-}
-/* See order_plan.h. */
-void order_facts_check(Compiler *c) {
-  OrderFacts *was = c->order;
-  if (!was || !was->check) return;
-  OrderFacts *now = order_facts_make(c);
-  int bad = 0;
-  for (int id = 0; id < now->n; id++) {
-    /* a list of the phase's nodes in the tree now must have been seen */
-    if (id < was->n && was->row_of[id] == -2 && now->row_of[id] != -2) {
-      bad++;
-      fprintf(stderr, "spinel: SPINEL_ORDER_CHECK: the list of node %d (%s, line %lld) is in the tree at the seal and the phase did not see it\n",
-              id, nt_type(c->nt, id) ? nt_type(c->nt, id) : "?", (long long)nt_int(c->nt, id, "node_line", 0));
-      continue;
-    }
-    /* (a node made after the phase has no row there) */
-    const OpOrder *a = id < was->n && was->row_of[id] >= 0 ? &was->row[was->row_of[id]] : NULL;
-    const OpOrder *b = now->row_of[id] >= 0 ? &now->row[now->row_of[id]] : NULL;
-    /* (the state column of a node the phase saw is what the phase left) */
-    if (id < was->n && was->drop[id] != now->drop[id]) {
-      bad++;
-      fprintf(stderr, "spinel: SPINEL_ORDER_CHECK: the state column of node %d (%s, line %lld) moved between the phase and the seal\n",
-              id, nt_type(c->nt, id) ? nt_type(c->nt, id) : "?", (long long)nt_int(c->nt, id, "node_line", 0));
-    }
-    if (!order_rows_differ(was, a, now, b)) continue;
-    bad++;
-    fprintf(stderr, "spinel: SPINEL_ORDER_CHECK: the row of node %d (%s, line %lld) moved between the phase and the seal\n",
-            id, nt_type(c->nt, id) ? nt_type(c->nt, id) : "?", (long long)nt_int(c->nt, id, "node_line", 0));
-    order_check_report(was, a, "phase");
-    order_check_report(now, b, "seal");
-  }
-  order_facts_del(now);
-  if (bad) {
-    fprintf(stderr, "spinel: SPINEL_ORDER_CHECK: %d list%s differ%s\n", bad, bad == 1 ? "" : "s", bad == 1 ? "s" : "");
-    exit(1);
-  }
-}

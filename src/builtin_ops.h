@@ -107,7 +107,6 @@ typedef enum {
   BOPE_CLASS_VALUE,       /* #class of a builtin receiver: the class value of the builtin `arg` names (NilClass's for a nil slot) */
   BOPE_PSTATUS_EQ,        /* Process::Status#== / #eql? with no operand */
   /* the concurrency handles (codegen_call_concurrency.c) */
-  BOPE_THREAD_SET_REPORT, /* Thread#report_on_exception= */
   BOPE_THREAD_RAISE,      /* Thread#raise */
   BOPE_THREAD_TLS,        /* Thread#[] / []= / key? / thread_variable_*, any key */
   BOPE_MUTEX_SLEEP,       /* Mutex#sleep */
@@ -191,6 +190,17 @@ typedef enum {
   BOPE_ARRAY_JOIN_STR,    /* Array#* with a String (stage 4) */
   BOPE_ARRAY_PRED_CLASS,  /* Array#any? / all? / none? / one? with a Class (stage 5) */
   BOPE_KERNEL_STRING,     /* Kernel.String with its to_str / to_s protocol */
+  BOPE_KERNEL_CONV,       /* Kernel's conversions Integer, Float, Array and Hash */
+  BOPE_KERNEL_NUMERIC,    /* Kernel#Complex and #Rational (stage 3) */
+  BOPE_KERNEL_FORMAT,     /* Kernel#format and #sprintf */
+  BOPE_KERNEL_RAND,       /* Kernel#rand and #srand */
+  BOPE_KERNEL_INPUT,      /* Kernel#select, #gets and #readline */
+  BOPE_KERNEL_PROCESS,    /* Kernel#fork, #at_exit, #sleep, #exit, #exit! and #abort */
+  BOPE_KERNEL_INTROSPECT, /* Kernel#__dir__, #__method__, #__callee__, #block_given?, #freeze and #frozen? */
+  BOPE_KERNEL_OUTPUT,     /* Kernel#puts, #print, #p, #pp, #putc, #warn and #printf as a value */
+  BOPE_KERNEL_FLOW,       /* Kernel#caller, #caller_locations, #loop, #catch, #throw, `, #system and #trap (stage 1) */
+  BOPE_KERNEL_RAISE,      /* Kernel#raise and #fail (stage 2) */
+  BOPE_KERNEL_REQUIRE,    /* Kernel#require and #require_relative that reach codegen (stage 4) */
   BOPE_CONV_USER_OK,      /* a receiverless implicit conversion, arg(boxed x, user_ok): __kw_hash, __blk_conv (user_ok: a program class may answer by method_missing) */
   /* Method and Proc (codegen_call_method.c) */
   BOPE_METHOD_UNBIND,     /* Method#unbind */
@@ -217,6 +227,8 @@ typedef enum {
   BOPE_STRING_SLICE,
   BOPE_STRING_BYTESPLICE,
   BOPE_STRING_APPEND_AS_BYTES,
+  BOPE_STRING_CONCAT_LIST,
+  BOPE_STRING_PREPEND_LIST,
   BOPE_STRING_DEDUP,     /* String#dedup: -@ under the name a nil receiver is raised with */
   BOPE_STRING_SCRUB_BLOCK, /* String#scrub with a block */
   BOPE_STRING_LINES,       /* String#lines without a block */
@@ -230,6 +242,8 @@ typedef enum {
   BOPE_IO_COPY_STREAM,    /* IO.copy_stream(src, dst) */
   BOPE_IO_SYSOPEN,        /* IO.sysopen(path [, mode [, perm]]) */
   BOPE_IO_SET_WINSIZE,    /* IO#winsize= (io/console) with an Integer Array */
+  /* Class.new / Module.new the call plan answers (cplan_class_new, codegen_call_class.c) */
+  BOPE_CLASS_NEW,
   BOPE__COUNT
 } BopEmit;
 
@@ -249,7 +263,7 @@ typedef struct BuiltinOp {
   const char *arg;        /* BOPE_TEMPLATE's C text */
   BopKinds arg0, arg1;    /* the kinds the first and second argument may
                              have (BOP_K), or 0 for any */
-  unsigned short flags;   /* BOPF_* */
+  unsigned int flags;     /* BOPF_* */
   unsigned char stage;    /* the codegen lookup that emits the row: 0, the
                              default, is the one each family has always had;
                              a family whose arms sit at several distant
@@ -385,6 +399,56 @@ typedef struct BuiltinOp {
 /* The emitter accepts the full Ruby operand list, including a spread or
    a fixed count beyond BOP_ARGC_ANY. A boxed arm can reuse held operands. */
 #define BOPF_ARGV 32768
+/* The call's own answer can be nil on a miss, empty receiver, EOF, timeout,
+   fixed-offset Time without a zone name, missing capture, or out-of-range
+   slice/index, even when its receiver is not nil (distinct from
+   BOPF_SELF_OR_NIL, which answers nil when a mutator changed nothing). */
+#define BOPF_MAY_NIL    65536u
+/* An Array removal (pop(), shift(), delete(x), delete_at(i)) that answers
+   nil once the Array is empty, the index is outside it, or no element
+   matches: NFW_TAKEN on an object Array (and may-nil on any Array). */
+#define BOPF_TAKEN_NIL  131072u
+/* An Array call whose returned Array holds elements taken from its receiver
+   (select, reject, uniq, sort, reverse, take, drop, subarray slices,
+   first(n), pop(n), ...), so element-nilness (NFW_ELEM_NIL) flows from
+   receiver to result. Compacting calls (compact, filter_map) omit it. */
+#define BOPF_KEEP_ELEMS 262144u
+/* A call returning a container whose elements may be nil even when its
+   receiver holds no nil (Array#values_at(i, ...), Array#minmax/minmax_by on
+   an empty Array, StringRange#minmax on an empty range, Hash#values). */
+#define BOPF_ELEM_NIL   524288u
+/* The row answers only a call whose operand list holds a splat, a list
+   whose length is known at run time (`s.concat(*parts)`); the call's other
+   forms are left to the rows and routes of their own. */
+#define BOPF_SPREAD     1048576u
+/* A call whose answer reads every character or byte of its receiver,
+   whatever its arguments (a length that counts characters, a count, a
+   search, match or scan, a case or character conversion, a split, a
+   substitution), so its time grows with what the receiver holds: one call
+   on a long String may take milliseconds. A loop or builtin iterator step
+   whose pass makes one polls at that pass (loop_pass_grows). Not a
+   comparison or a character-indexed read, which stop at the shorter
+   operand or at the index, typically a short literal or the first
+   characters, where a poll at each pass of a tight loop would cost more
+   than it saves. */
+#define BOPF_WALKS_RECV 2097152u
+/* A Kernel function that never returns (raise, fail, throw, exit, exit!,
+   abort): the code after a call of it is not reached by falling through. */
+#define BOPF_DIVERGES   4194304u
+/* A Kernel function that writes $stdout (puts, print, p, pp, putc, printf):
+   a program that reassigns $stdout must route it. */
+#define BOPF_STDOUT     8388608u
+/* A Kernel function whose emitter also renders the counts outside the row's (CRuby's): an ArgumentError, a
+   keyword hash counted as an argument, the arm's own reading. A call of a count the row does not fit reaches
+   the emitter of the row that has this flag. */
+#define BOPF_ARM_COUNT  16777216u
+/* The row's C emitter returns a native String handle (sp_String *) while its
+   Ruby result type (`result`) is TY_STRING. */
+#define BOPF_RET_HANDLE 33554432u
+
+static inline int bop_returns_handle(const BuiltinOp *op) {
+  return op && (op->flags & BOPF_RET_HANDLE) != 0;
+}
 
 /* A row's recv may name a family of kinds rather than one; a caller looks
    the family up with the family's value. Not a TyKind any value has. */
@@ -469,8 +533,20 @@ typedef struct BuiltinOp {
 int bop_row_count(void);
 const BuiltinOp *bop_row(int i);
 const BuiltinOp *bop_find(TyKind rt, const char *name, int argc, int has_block);
+/* Kernel's hand-lowered functions (format, rand, puts, raise, loop, ...) have rows of their own, one per name
+   and arity form, apart from bop_rows until the dispatch default renders them. The first row that fits `name`
+   with argc arguments (and a block when has_block) and is rendered at `stage` (-1: at any), else the row of
+   the name that has BOPF_ARM_COUNT, which takes the other counts; NULL for none. Emission and inference ask this
+   one lookup, so they cannot disagree about a call's count. The first row of `name`
+   (its facts, flags and result, are the name's: every row of a name states the same), or NULL. */
+const BuiltinOp *bop_kernel_fn_named(const char *name);
+const BuiltinOp *bop_kernel_fn(const char *name, int argc, int has_block, int stage);
+/* ...in order, for a check that walks them (builtin_ops_arity_check): row i, NULL past the last */
+const BuiltinOp *bop_kernel_fn_row(int i);
 /* The flags (BOPF_*) of the row of kind rt for `name`, 0 for none */
-int bop_flags(TyKind rt, const char *name);
+unsigned bop_flags(TyKind rt, const char *name);
+/* Does `name` on `rt` walk its receiver (BOPF_WALKS_RECV, on any of its rows)? */
+int bop_walks_recv(TyKind rt, const char *name);
 /* Is there a row of `name` whose method takes no keywords in CRuby (a row
    without BOPF_KEYWORDS, of any kind)? Its call gets a non-empty `**` operand
    as one positional Hash, and an empty one as nothing. */
@@ -484,6 +560,10 @@ int bop_name_keywords(const char *name);
    on that kind is emitted, not that the class defines it, and does not
    count. */
 int bop_below_object_answers(const char *name);
+/* May some builtin value answer a call of `name`: one of Object's own
+   methods, a core method the callback table lists, or a row of any kind
+   (no name: it may)? */
+int bop_any_answers(const char *name);
 /* Does the builtin answer `name` on a class (or module) itself, taking argc
    arguments and a block when has_block, where no method of the program's
    of the name runs yet: Module's own, as its builtin-op rows (TY_CLASS)
@@ -492,6 +572,10 @@ int bop_below_object_answers(const char *name);
    `included`, ...) whose version entry falls back to super, the core's
    no-op (ver_named_kind). */
 int bop_class_answers(const char *name, int argc, int has_block);
+/* Is a receiverless builtin row of `name` the compiler's own (BOPF_INTERNAL),
+   at any arity: a call the compiler writes, which the program neither writes
+   nor shadows? */
+int bop_kernel_internal(const char *name);
 /* Does a receiverless builtin row (BOP_KERNEL, not one of the compiler's own)
    answer `name` for a call of argc arguments and a block when has_block: a
    Kernel method the program's own def of the name stands in front of
@@ -506,8 +590,9 @@ typedef TyKind (*BopArgKind)(const void *ud, int i);
 const BuiltinOp *bop_find_arg(TyKind rt, const char *name, int argc, int has_block,
                               BopArgKind arg_of, const void *ud);
 /* bop_find_arg over the rows of one stage only (codegen's lookups); a
-   negative stage reads every row, as bop_find_arg does */
-const BuiltinOp *bop_find_stage(TyKind rt, const char *name, int argc, int has_block,
+   negative stage reads every row, as bop_find_arg does. spread says the
+   call's operands hold a splat: only then do the BOPF_SPREAD rows fit. */
+const BuiltinOp *bop_find_stage(TyKind rt, const char *name, int argc, int has_block, int spread,
                                 BopArgKind arg_of, const void *ud, int stage);
 
 /* Is op a library's IO row (io/console's winsize, winsize=) that emits the
@@ -552,7 +637,7 @@ TyKind bop_family_of(TyKind rt);
 int bop_row_takes(TyKind rt, const char *name, int argc, int has_block);
 
 /* The native result on a receiver of kind rt, with a derived result
-   (BOPR_*) worked out from rt. TY_STRBUF declares an sp_String * result. */
+   (BOPR_*) worked out from rt. BOPF_RET_HANDLE marks an sp_String * result. */
 TyKind bop_native_result(const BuiltinOp *op, TyKind rt);
 /* bop_native_result for the rows whose answer also turns on the call's operands'
    kinds (BOPR_ARRAY_PLUS, BOPR_ARRAY_SETOP, BOPR_ARG0, BOPR_ARG1, BOPR_ARG_LAST,
@@ -615,8 +700,43 @@ int iter_hands_recv(const char *name);
    that builtin (BOPF_ARGS_BUILTIN), looked up as bop_answers_self does. */
 int bop_args_as_builtin(TyKind rt, const char *name, int argc, int has_block);
 
+/* Whether a builtin call's own answer can be nil (analyze_nil.c), read from
+   the row's flags (BOPF_SELF_OR_NIL, BOPF_TAKEN_NIL, BOPF_MAY_NIL), Object
+   pass-throughs (itself, tap, dup, clone, freeze), and container
+   element-returning rows (BOPR_ELEM). */
+typedef enum {
+  BOPN_NONE = 0,       /* never nil on a non-nil receiver */
+  BOPN_RECV,           /* nil iff the receiver is nil */
+  BOPN_SELF_OR_NIL,    /* nil when unchanged (BOPF_SELF_OR_NIL) */
+  BOPN_TAKEN,          /* Array removal (BOPF_TAKEN_NIL) */
+  BOPN_ELEM_ONLY,      /* returns an element of the receiver; raises on miss */
+  BOPN_MAY_NIL,        /* can return nil (BOPF_MAY_NIL) */
+  BOPN_UNKNOWN         /* no builtin row covers this call */
+} BopNilKind;
+BopNilKind bop_nil_kind(TyKind rt, const char *name,
+                        int argc, int has_block, BopArgKind arg_of, const void *ud);
+
+/* How an Array-returning builtin call propagates element-nilness
+   (NFW_ELEM_NIL in analyze_nil.c). */
+typedef enum {
+  BOPEL_NONE = 0,      /* result does not inherit nil elements (compact, filter_map, ...) */
+  BOPEL_RECV,          /* result inherits receiver's element-nilness */
+  BOPEL_MERGE,         /* result inherits receiver's and operand Arrays' element-nilness */
+  BOPEL_MAP,           /* result elements come from the block's value */
+  BOPEL_FLAT_MAP,      /* result elements come from the block's value or its elements */
+  BOPEL_MAY_NIL        /* call itself can introduce nil elements (values_at(i, ...)) */
+} BopElemNil;
+BopElemNil bop_elem_nil_kind(TyKind rt, const char *name, int argc, int has_block,
+                             BopArgKind arg_of, const void *ud);
+
+/* Whether the runtime or a builtin may invoke a user method named `name`
+   with arguments the analysis cannot see at a Ruby call site (equality,
+   ordering, coercion, method_missing/respond_to_missing?, copy hooks,
+   module/class definition hooks, Marshal/YAML loaders). */
+int bop_runtime_callback(const char *name);
+
 /* ---- What a builtin call does with the Strings it is handed (#6765) ----
-   The facts --share-strings reads (analyze_share.c): which of the call's
+   The String-sharing facts per builtin: which of the call's
    values the answer can be, and where the arguments can end up. One row per
    receiver family and name. Generated pure rows cover exact observed
    names; "*" denotes an operator. A name without a row receives the
@@ -717,13 +837,11 @@ int bop_share_named(TyKind fam, const char *name);
    the compiler's own (BOPF_INTERNAL) answers only such a call, as
    cplan_kernel_row gives it the row; the program's own call of the name
    reaches no builtin, 0. */
-int bop_share_kernel(const char *name, int builtin_only);
 /* The distinct share kinds of `name` across Object's row and the String,
    Array and Hash rows, whichever of those the receiver turns out to be:
    written to out[0..max), their count answered, 0 when no row names it. */
 int bop_share_kinds(const char *name, int *out, int max);
 /* Hand and iterator contracts only: generated observations cover typed receivers. */
-int bop_share_boxed(TyKind fam, const char *name);
 /* A String method whose value is its receiver, or nil: a bang method that
    answers it, or nil when it changed nothing (`strip!`, `gsub!`), and,
    given a block, an iterator that answers it (`each_char`, `scan`, `tap`). */

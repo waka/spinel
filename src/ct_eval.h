@@ -50,7 +50,13 @@ typedef enum {
 
 /* A String value's object -- frozen or not, a literal's or the
    evaluation's own -- is the value's (Mv.frozen, Mv.lit). */
-typedef struct { CtKind k; Mv mv; int node; int cls; } CtVal;
+/* stale: a local's Array or Hash a statement left as written may have
+   changed at run time: its value is not known, its object is still the one */
+/* stale: an Array or Hash a statement left as written may have changed
+   (ct_stale_obj). shared: a macro call's argument held by the caller's
+   local or self's instance variable too, which the call's statements
+   cannot write anew as a literal (ct_param_holder) */
+typedef struct { CtKind k; Mv mv; int node; int cls; int stale, shared; } CtVal;
 
 /* a class `Class.new(parent)` made: `parent` is the constant node; `name`
    is NULL until a const_set names it */
@@ -122,6 +128,19 @@ typedef struct {
   CtLocal *ivar; int nivar, civar, ivar_open;
   /* a `return` ran in the frame running (returning), with this value */
   CtVal ret; int returning;
+  /* how many loop blocks the run is inside: a local read that many scopes
+     out is the frame's (ct_exec_call's each) */
+  int blk;
+  /* macro mode: a statement left as written held the Array or Hash `obj`
+     (a frame's local's) in self's instance variable or the frame's local
+     `into` (direct: as the value itself, not inside an Array or Hash it
+     made): a later statement that may change what `into` holds makes
+     every local holding obj, or sharing an Array or Hash with it, stale */
+  struct CtEsc { Mv obj; char *into; int direct; } *esc; int nesc, cesc;
+  /* macro mode: the Arrays and Hashes statements left as written may have
+     changed (ct_stale_obj), which a caller's local restored after its
+     callee ran may hold too (ct_run_macro_as) */
+  Mv *stale; int nstale, cstale;
 } CtEnv;
 
 /* the value of expression `node`, 1 when it is known */
@@ -151,7 +170,6 @@ int ct_same_string(const CtVal *a, const CtVal *b);
 void ct_env_ran(CtEnv *e, const char *cls, const char *meth);
 /* note that a call of meth on self was taken to reach what the record says,
    with the effects that ran so far before it */
-void ct_env_relied(CtEnv *e, const char *meth);
 void ct_env_free(CtEnv *e);
 
 #endif

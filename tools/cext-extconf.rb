@@ -105,11 +105,22 @@ module CextExtconf
     name = get.call('TARGET')
     raise Refusal, 'extconf did not generate a C extension target' unless name.match?(/\A[A-Za-z_][A-Za-z_0-9]*\z/)
     srcdir = File.expand_path(get.call('srcdir'), dir)
-    sources = Shellwords.split(get.call('SRCS')).map { |file| File.expand_path(file, srcdir) }
-    raise Refusal, 'extconf did not name its C sources' if sources.empty? || sources.any? { |path| !File.file?(path) || File.extname(path) != '.c' }
+    # Not SRCS when OBJS is set: SRCS also holds every .c in the directory ($objs leaves bcrypt's crypt.c out) and names
+    # x86.c for an x86.o that make builds from x86.S, while OBJS is what make links.
+    objects = Shellwords.split(get.call('OBJS'))
+    sources = if objects.empty?
+      Shellwords.split(get.call('SRCS')).map { |file| File.expand_path(file, srcdir) }
+    else
+      objects.map do |object|
+        stem = File.expand_path(object, srcdir).delete_suffix('.o')
+        ['.c', *CextRecord::ASSEMBLY].map { |ext| stem + ext }.find { |candidate| File.file?(candidate) } || stem + '.c'
+      end
+    end.uniq
+    raise Refusal, 'extconf did not name its C sources' if sources.empty? || sources.any? { |path| !CextRecord.source?(path) }
     ruby_dirs = %w[hdrdir rubyhdrdir arch_hdrdir rubyarchhdrdir].map { |key| File.expand_path(get.call(key), dir) }.uniq
     words = Shellwords.split(%w[INCFLAGS CPPFLAGS CFLAGS].map { |key| get.call(key) }.join(' '))
     flags = []
+    cflag_libs = []
     index = 0
     while index < words.length
       word = words[index]
@@ -130,13 +141,18 @@ module CextExtconf
         raise Refusal, 'extconf preincluded headers require an explicit [cext.*] recipe' unless words[index] == 'stdbool.h'
       elsif word.start_with?('-D', '-U', '-std=', '-O', '-W', '-g', '-f') || word == '-pipe' || word == '-pthread'
         flags << word
+      elsif word.match?(/\A-l[A-Za-z0-9_.+-]+\z/)
+        # mkmf links with CFLAGS too, so CRuby links a library named there (blurhash's `$CFLAGS += ' -lm'`).
+        cflag_libs << word
       else
         raise Refusal, "unsupported extconf compiler flag #{word.inspect}; provide [cext.*] in spin.toml"
       end
       index += 1
     end
     link_words = Shellwords.split(%w[LOCAL_LIBS LIBS DLDFLAGS].map { |key| get.call(key) }.join(' '))
-    libs = []
+    # Not the host CRuby's own library, which mkmf's LIBS names for a shared-libruby Ruby: the extension links into a Spinel program.
+    libruby = ['-l' + get.call('RUBY_SO_NAME'), get.call('LIBRUBY'), get.call('LIBRUBY_A')].reject { |word| word.empty? || word == '-l' }
+    libs = cflag_libs.dup
     index = 0
     while index < link_words.length
       word = link_words[index]
@@ -148,6 +164,7 @@ module CextExtconf
       libs << word if word.start_with?('-l', '-L') || word.end_with?('.a', '.so', '.dylib')
       index += 1
     end
+    libs = libs.reject { |word| libruby.include?(word) }
     libs = libs.map { |word| word.start_with?('-L') ? '-L' + File.expand_path(word[2..], dir) : word.start_with?('-l') ? word : File.expand_path(word, dir) }
     prefix = get.call('target_prefix').sub(/\A\//, '')
     feature = prefix.empty? ? name : prefix + '/' + name

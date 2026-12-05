@@ -301,6 +301,10 @@ static inline void sp_gc_pin_remembered(void *obj) {
 extern void *sp_gc_pinned[SP_GC_PINNED_MAX];
 extern int sp_gc_npinned;
 extern int sp_gc_pin_overflow;
+static inline int sp_gc_is_non_hdr_marker(unsigned char pm) {
+  return pm == 0xfd || pm == 0xf9 || pm == 0xff || pm == 0xf1 ||
+         pm == 0xfe || pm == 0xfb || pm == 0xfa;
+}
 static inline void sp_gc_wb(void *obj) {
 #ifdef SP_GC_NONE
   (void)obj;   /* no collection reads the remembered set (#10699) */
@@ -318,9 +322,7 @@ static inline void sp_gc_wb(void *obj) {
        records something. The tag byte says whether there is a header at all
        (the same protocol sp_gc_wb_slow and sp_gc_mark read). */
     if (!obj) return;
-    unsigned char pm = ((const unsigned char *)obj)[-1];
-    if (pm == 0xfd || pm == 0xf9 || pm == 0xff || pm == 0xf1 || pm == 0xf0 ||
-        pm == 0xfe || pm == 0xfb || pm == 0xfa) return;
+    if (sp_gc_is_non_hdr_marker(((const unsigned char *)obj)[-1])) return;
     const sp_gc_hdr *h = (const sp_gc_hdr *)obj - 1;
     if (!h->old || h->dirty) return;
     sp_gc_wb_slow(obj);
@@ -699,7 +701,11 @@ extern void (*sp_json_hpair_fn)(sp_RbVal, sp_int, sp_RbVal *, sp_RbVal *);
    package ABI (sp_PolyArray). */
 extern sp_RbVal (*sp_json_mk_hash_fn)(void);
 extern sp_sym (*sp_json_sym_intern_fn)(const char *);  /* symbolize_names key interner (TU-installed) */
+extern sp_sym (*sp_sym_intern_n_fn)(const char *, size_t);  /* counted symbol interner (TU-installed) */
 extern void (*sp_json_hash_set_fn)(sp_RbVal, const char *, sp_RbVal);
+/* symbolize_names: the parsed tree with every Hash re-keyed by Symbol
+   (the generated TU owns the Symbol-keyed hash type). */
+extern sp_RbVal (*sp_json_symbolize_fn)(sp_RbVal);
 /* Recursive #inspect of a boxed value, for lib/sp_inspect.c's container walker
    (set to sp_poly_inspect; same idiom as the JSON hooks). */
 extern const char *(*sp_poly_inspect_fn)(sp_RbVal);
@@ -708,6 +714,10 @@ extern const char *(*sp_poly_inspect_fn)(sp_RbVal);
 const char *sp_poly_to_s(sp_RbVal v);
 /* The display result and its byte length for native writers. */
 const char *sp_poly_to_s_bytes(sp_RbVal v, size_t *length);
+/* puts asks an object of the program's for to_ary first, as CRuby's does
+   (rb_check_array_type): the Array it answers, the object itself for nil,
+   and the TypeError of the conversion for anything else (sp_poly_cold.c) */
+sp_RbVal sp_poly_puts_operand(sp_RbVal v);
 const char *sp_poly_to_s_bytes_owner(sp_RbVal v, size_t *length, struct sp_String_s **owner);
 extern const char *(*sp_poly_to_s_fn)(sp_RbVal);
 /* Convert a plain object (a Struct) to a boxed StrPoly hash of its members,
@@ -715,7 +725,7 @@ extern const char *(*sp_poly_to_s_fn)(sp_RbVal);
    cls_id) when it has Structs and a package consumes it; a consumer such as
    the json package reads it to serialize an object as a hash. NULL otherwise. */
 extern sp_RbVal (*sp_obj_to_hash_fn)(sp_RbVal);
-extern const char *(*sp_obj_to_json_fn)(sp_RbVal);
+extern const char *(*sp_obj_to_json_fn)(sp_RbVal, void *);   /* (the value, the walk: packages/json/sp_json.c) */
 /* Symbol-keyed Struct/Data #to_h, for a poly receiver (#2906). */
 extern sp_RbVal (*sp_obj_to_h_fn)(sp_RbVal);
 extern sp_RbVal (*sp_obj_struct_values_fn)(sp_RbVal);
@@ -734,10 +744,19 @@ extern sp_RbVal (*sp_obj_to_a_fn)(sp_RbVal);
    answers: installed when any instantiated class with an #each reaches
    Enumerable */
 extern sp_RbVal (*sp_obj_each_a_fn)(sp_RbVal);
+/* the same #each as a boxed Enumerator that runs it one element at a time,
+   for the calls that stop early (first, take, include?, lazy); nil for a
+   class without the generator */
+extern sp_RbVal (*sp_obj_each_gen_fn)(sp_RbVal);
+extern int (*sp_obj_yields_pair_fn)(sp_RbVal);   /* a program Enumerable whose each yields several values a step */
 /* #to_ary, the CONVERSION protocol -- distinct from to_a, the enumeration
    one: Kernel#Array asks to_ary first, and only a class that defines it
    answers here (#4187). */
 extern sp_RbVal (*sp_obj_to_ary_fn)(sp_RbVal);
+/* A program object's own #dig, which a dig walk that lands on it hands the
+   keys left, as CRuby's rb_obj_dig calls it: (object, key count, keys,
+   *found set where its class has one). */
+extern sp_RbVal (*sp_obj_dig_fn)(sp_RbVal, sp_int, const sp_RbVal *, int *);
 /* The array a `case/in` array pattern matches a user object against. Separate
    from #to_a: a Data answers #deconstruct but has no #to_a at all. */
 extern sp_RbVal (*sp_obj_deconstruct_fn)(sp_RbVal);
@@ -779,6 +798,10 @@ extern const char *(*sp_obj_cls_name_fn)(int cls_id);
    scan-function table names it, -1 for a plain one. NULL in a program with
    no such class. */
 extern int (*sp_bsub_cls_fn)(sp_RbVal v);
+/* is program class cls_id a blank slate (class X < BasicObject) that lacks
+   method m: Object's universal names are not its (generated
+   sp_blank_slate_rt). NULL in a program with no such class. */
+extern int (*sp_blank_slate_fn)(int cls_id, const char *m);
 /* the class id Ruby sees for a user class id: a synthesized singleton class
    answers as the class it hides behind (generated sp_cls_visible) */
 extern int (*sp_cls_visible_fn)(int cls_id);

@@ -1,4 +1,4 @@
-/* repr.h -- a value's C representation, read off the analysis (#7100 Phase E).
+/* repr.h -- a value's C representation, read off the analysis.
 
    The type of a node or a local says what Ruby value it holds; how that
    value is laid out in C is decided by a handful of flags the analysis sets
@@ -6,10 +6,7 @@
    Integer holding its nil beside the value, a value-type object held by
    value, a read narrowed past a nil guard. repr_of gathers those flags into
    one answer, so the boxers and the readers can ask one question instead of
-   each consulting the flags they know about.
-
-   R0: the answer is computed purely from the live flags and nothing reads
-   it yet. */
+   each consulting the flags they know about. */
 #ifndef SPINEL_REPR_H
 #define SPINEL_REPR_H
 
@@ -24,7 +21,6 @@ typedef enum {
                    Process::Tms, a Class */
   RK_VOBJ,      /* a user object of a value-type class, held by value */
   RK_PTR,       /* a heap pointer, NULL for nil */
-  RK_STRBUF,    /* a shared-mutable String: the sp_String * handle */
   RK_BOXED      /* an sp_RbVal */
 } ReprKind;
 
@@ -51,10 +47,8 @@ typedef struct {
                              String, Array, Hash or IO the nil fact
                              (analyze_nil.c, #7444) says may be; any other
                              pointer whose NULL is its nil */
-  unsigned handle:1;      /* a read that yields the shared String handle */
-  unsigned demand:1;      /* stored as the handle without moving the type */
+  unsigned handle:1;      /* a read or slot that yields the shared String handle */
   unsigned read_raw:1;    /* a handle read whose consumer only reads bytes */
-  unsigned poly_lift:1;   /* a poly read lifted to the shared handle */
   unsigned dyn_cls:1;     /* an object of a class with subclasses: its box
                              reads the class id from the object */
   unsigned exc:1;         /* held as an sp_Exception, or as a user exception
@@ -66,63 +60,12 @@ typedef struct {
   unsigned opt_producer:1; /* a scalar producer returns its optional form;
                               a narrowed leaf can still have RK_OPT from
                               its slot without returning that form */
-  unsigned nil_scalar:1;  /* an Integer or Float whose box reads its nil
-                             (sp_box_oint / sp_box_ofloat) */
-  unsigned nil_tested:1;  /* a call's nil arm has tested this receiver for
-                             nil (VR_NIL_TESTED, a view around the call) */
-  unsigned nil_cold:1;    /* ... in the out-of-range branch of a cached
-                             array read, which writes the test
-                             (VR_NIL_TESTED 2) */
-  unsigned head_held:1;   /* a call's nil arm head ran this operand into a
-                             temp of its own ahead of the call (VR_HEAD_HELD,
-                             a view around the call): it reads as that temp */
-  unsigned str_shadow:2;  /* a String receiver read as a copy of a handle's
-                             bytes its mutator writes back to (VR_STR_SHADOW:
-                             1 a boxed face's, 2 a held chain's shadow) */
-  unsigned discarded:1;   /* emitted where its value is thrown away
-                             (VR_DISCARDED, a view around the emission) */
   unsigned big:1;         /* an Integer held as an sp_Bigint * */
-  unsigned elems_handle:1; /* an ivar's container slot whose String elements are
-                              boxed shared handles (set only by repr_of_ivar) */
-  unsigned share:1;       /* the shared String handle the --share-strings rule
-                             assigned (#6765): a slot that is the handle
-                             (repr_of_slot, repr_of_ivar, repr_of_cvar), or a
-                             read or write of a global, a constant or a class
-                             variable that is one (repr_of). repr_of answers
-                             it for those nodes only: a local's read answers
-                             0, whatever its slot holds (ask repr_of_slot).
-                             Never set without the rule: a slot that is
-                             master's own shared-mutable handle (#3227) is
-                             `handle`, and any sp_String * slot is kind
-                             RK_STRBUF */
   unsigned untyped:1;     /* meaningful only with RK_NONE: no type was
                              inferred (TY_UNKNOWN, or no node or slot at
                              all), as against a value-less void. A flag
                              beside the kind, not a kind of its own, so no
                              switch on the kind changes */
-  unsigned elem_nil_reach:1; /* an Integer or Float Array a nil can be in at
-                             run time through any name of it, its mark's or
-                             another's (NIE_REACH): the loop read
-                             hc_index_in_range proves in range reads the
-                             element untested only where this is clear */
-  unsigned elem_nil_marked:1; /* an Array the analysis saw a nil stored
-                             into. An Integer or Float one
-                             (nullable_int_elem): its elements can be nil
-                             (their nil bits), so a loop's cached read of
-                             it takes the element with its nil; an unmarked
-                             one can still hold one, which its nil bitmap
-                             answers for. A pointer one (an
-                             object's, a String's, an Array's: the nil
-                             fact's obj_elem_may_nil): a nil stored, or a
-                             gap a write past the end leaves; an element
-                             read out of it or a block parameter bound from
-                             it may be NULL (NFW_ELEM_NIL), and a call on
-                             one tests it. An unmarked one is taken to hold
-                             none */
-  unsigned arr_or_nil:1;  /* a boxed local proven to hold only a PolyArray
-                             or nil (arr_or_nil), and a read of it: an index
-                             read takes the runtime's inline array arm,
-                             which neither allocates nor needs a root */
   unsigned char cell;     /* ReprCell: where a local's value lives, for the
                              slot and for a read of it */
   unsigned char strbuf_src; /* ReprStrSrc: where a shared String's box comes
@@ -133,14 +76,8 @@ typedef struct {
 typedef enum {
   RS_NONE,
   RS_HANDLE,     /* a variable's own handle: a local, an ivar, an ivar
-                    write; or the one a route hands on (a String
-                    conversion, a String Range's endpoint) */
-  RS_DEMANDED,   /* a call that renders the handle itself (a reader, a call
-                    answering its receiver) under a handle mark or demand */
-  RS_FRESH,      /* a String value wrapped in a fresh handle where one is
-                    demanded */
-  RS_ELEM,       /* an element a boxed container hands out, already a box */
-  RS_SLOT_POLY   /* a handle-marked read of a slot that settled poly */
+                    write; or a static slot holding the handle */
+  RS_SLOT_POLY   /* a narrowed read of a String slot that settled poly */
 } ReprStrSrc;
 
 /* Where a local's value lives. */
@@ -150,8 +87,26 @@ typedef enum {
                     scope, read and written through *_cell_<name> */
 } ReprCell;
 
-/* Does the storage of r take a fresh handle formed from its byte result? */
-int repr_handle_apart(Repr r);
+/* Whether r carries a shared String handle representation (slot handle or
+   non-boxed handle source). */
+static inline int repr_is_strbuf(Repr r) {
+  return r.kind == RK_PTR && (r.handle || r.strbuf_src != RS_NONE);
+}
+/* Whether a LocalVar slot (local, param, gvar, const) is stored in C as an
+   sp_String * handle: every String slot except unrolled define_method
+   substitutions and RBS-mismatched seeds. */
+static inline int repr_slot_is_handle(const Compiler *c, const LocalVar *lv) {
+  if (!lv) return 0;
+  if (lv->type != TY_STRING) return 0;
+  if (lv->rbs_seeded && lv->rbs_type != TY_UNKNOWN && lv->rbs_type != TY_STRING) return 0;
+  if (lv->owner >= 0 && lv->owner < c->nscopes) {
+    const Scope *sc = &c->scopes[lv->owner];
+    if (sc->dm_subst_name && lv->name && sp_streq(lv->name, sc->dm_subst_name)) return 0;
+  }
+  return 1;
+}
+static inline int repr_ivar_is_handle(TyKind t) { return t == TY_STRING; }
+static inline int repr_cvar_is_handle(TyKind t) { return t == TY_STRING; }
 /* Does a call's settled return route hand back a shared String handle? */
 int repr_native_call_handle(Compiler *c, int node);
 int repr_call_returns_handle(Compiler *c, int v);
@@ -173,6 +128,15 @@ int repr_boxed_to_s_operand(Compiler *c, int v);
 int repr_boxed_reader_handle(Compiler *c, int v);
 /* The representation of node `node`'s value. */
 Repr repr_of(const Compiler *c, int node);
+/* Pure static representation of `node`, ignoring dynamic codegen overlay
+   globals (instance_eval, class body, safe-nav/IO/poly-dispatch skips). */
+Repr repr_of_static(const Compiler *c, int node);
+/* True when no dynamic codegen overlay affects `node`, so repr_of(c, node)
+   agrees with repr_of_static(c, node). */
+int repr_cg_ctx_is_plain(int node);
+/* Whether an Integer or Float Array expression can hold a nil element at run
+   time through any alias of it (NIE_MARKED or NIE_REACH). */
+int repr_elem_nil_reach(const Compiler *c, int node);
 /* Is the node an Integer Range held by value (an sp_Range)? */
 int repr_range_value(const Compiler *c, int v);
 int repr_self_handle(const Compiler *c, int scope);
@@ -195,22 +159,19 @@ Repr repr_array_operand(Compiler *c, int node);
    slot idx, and of method scope sc's value. */
 Repr repr_of_ivar(const Compiler *c, int cid, int iv);
 Repr repr_of_cvar(const Compiler *c, int cid, int idx);
-TyKind repr_call_result_storage(TyKind result);
 TyKind repr_poly_result_slot(TyKind result);
-TyKind repr_method_ret_storage(const Scope *sc);
+TyKind repr_method_ret_ty(const Scope *sc);
+int repr_method_ret_is_handle(const Scope *sc);
 Repr repr_of_ret(const Compiler *c, const Scope *sc);
-/* repr_of_slot(c, lv).kind and repr_of_cvar(c, cid, idx).kind alone,
-   without the rest (dyn_cls scans the classes): what inference asks of a
-   global's, a constant's or a class variable's slot on every read. */
+/* repr_of_slot(c, lv).kind alone, without the rest (dyn_cls scans the
+   classes): what inference asks of a global's or constant's slot on every
+   read. */
 ReprKind repr_slot_kind(const Compiler *c, const LocalVar *lv);
-ReprKind repr_cvar_kind(const Compiler *c, int cid, int idx);
 /* Is r a Hash that holds its keys as `key` and its values as `val`? */
 int repr_hash_is(Repr r, TyKind key, TyKind val);
 /* Called once the analysis is final (the end of analyze_program): from here
    on the flags repr_of reads no longer change. */
 void repr_seal(Compiler *c);
-/* Whether the leaf slot holds an optional scalar. */
-int repr_leaf_slot_is_opt(Compiler *c, int node);
 /* The scalar kind of an sp_oint / sp_ofloat value, or TY_UNKNOWN when
    its representation has no nil beside a scalar. */
 TyKind repr_opt_kind(const Compiler *c, int node);
@@ -246,7 +207,6 @@ typedef enum {
   RF_VOBJ,          /* a value-type object, boxed by copy */
   RF_STRBUF_HANDLE, /* the shared String's existing handle */
   RF_STRBUF_FRESH,  /* a fresh handle around a String value */
-  RF_STRBUF_ELEM,   /* an element read that is already a boxed handle */
   RF_PTR_ARRAY,     /* a nested table or object array, stamped */
   RF_YIELD,         /* a yield lowered to a proc call answering boxed */
   RF_SPECIAL,       /* a shape-specific box: a splat, an empty literal,
@@ -286,8 +246,6 @@ int repr_store_class(const Compiler *c, TyKind t);
 /* Does a value of kind `from`, written as it is, keep its value in a slot
    of kind `to` (store_fits)? */
 int repr_store_fits(Compiler *c, TyKind from, TyKind to);
-/* A nil literal written as it is into a slot of kind `slot` (store_nil_fits) */
-int repr_store_nil_fits(Compiler *c, int node, TyKind slot, int how);
 
 /* The form emit_coerce stores a value into a typed slot in. */
 typedef enum {
@@ -298,12 +256,15 @@ typedef enum {
                        literal, or a value with no C type evaluated for its
                        effect */
   CF_INT2BIG,       /* an Integer widened into a Bignum slot */
+  CF_EXC_UP,        /* a program exception subclass pointer upcast to sp_Exception * */
   CF_POLY_RHS,      /* a boxed value through its scalar conversion
                        (emit_poly_rhs_coerced) */
   CF_CHECKED_UNBOX, /* a boxed value through the checked unbox */
-  CF_STRBUF_HANDLE, /* --share-strings: a String into a shared String handle
+  CF_STRBUF_HANDLE, /* a String into a shared String handle
                        slot, as the handle it is or a fresh one
                        (emit_strbuf_ivar_store) */
+  CF_HASH_WIDEN,    /* a fresh narrower Hash widened into a poly-valued or general Hash slot */
+  CF_ARRAY_WIDEN,   /* a fresh typed Array widened into a general Array slot */
   CF_CONVERT,       /* a conversion Ruby makes itself: truthiness, a Bignum
                        or Rational to a Float */
   CF_REFUSE,        /* no conversion keeps the value: refused */
@@ -312,13 +273,17 @@ typedef enum {
 /* How emit_coerce may convert: hold as-is, or run a Ruby conversion. */
 enum { CO_HOLD, CO_CONVERT };
 /* the form emit_coerce stores `node` into a `slot` slot in (how: CO_HOLD
-   or CO_CONVERT) */
+   or CO_CONVERT); `_h` variants carry an explicit handle flag for TY_STRING */
+int repr_store_fits_h(Compiler *c, TyKind from, int from_h, TyKind to, int to_h);
 int repr_coerce_form(Compiler *c, int node, TyKind slot, int how);
+int repr_coerce_form_h(Compiler *c, int node, TyKind slot, int slot_h, int how);
 /* the same, with the kind of the value as stored (store_value_kind) through
    from_out: emit_coerce's plan */
 int repr_coerce_plan(Compiler *c, int node, TyKind slot, int how, TyKind *from_out);
+int repr_coerce_plan_h(Compiler *c, int node, TyKind slot, int slot_h, int how, TyKind *from_out, int *from_h_out);
 /* the form emit_coerce_text stores an already-rendered `from` value in */
 int repr_coerce_text_form(Compiler *c, int node, TyKind from, TyKind slot, int how);
+int repr_coerce_text_form_h(Compiler *c, int node, TyKind from, int from_h, TyKind slot, int slot_h, int how);
 const char *repr_coerce_form_name(int form);
 
 /* Does local lv of scope s hold a String the rule shares (a slot whose type
@@ -339,5 +304,17 @@ int repr_write_share(const Compiler *c, int node);
 /* a read such a slot can be: a global's, a constant's (bare or `A::B`), a
    class variable's */
 int repr_static_read_kind(NodeKind k);
+/* a read of a variable's slot: an instance variable's, or a static one above */
+int repr_slot_read_kind(NodeKind k);
+/* a read of any variable: a local's, or a slot's */
+int repr_var_read_kind(NodeKind k);
+
+/* Is node n the frozen String literal itself (a literal of a file whose
+   literals are frozen, or a freeze, -@ or dedup of one)? Its handle is the
+   literal's own static object, never a new one. */
+int repr_frozen_literal(Compiler *c, int n);
+int repr_frozen_literal_ascii(Compiler *c, int n);
+/* ...with nothing run besides it: no statements before it in parentheses */
+int repr_frozen_literal_alone(Compiler *c, int n);
 
 #endif

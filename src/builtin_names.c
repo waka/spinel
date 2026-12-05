@@ -1,11 +1,14 @@
 /* builtin_names.c -- the families of builtin method names (builtin_names.h).
    Each family is spelled once here; the order is the order its compares run
    in, the one most of the replaced chains used. */
+#include <ctype.h>
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 #include "types.h"
+#include "sp_strtab.h"
 #include "builtin_names.h"
+#include "builtin_ops.h"
 #include "analyze_internal.h"
 #include "../lib/sp_kernel_private.h"
 
@@ -84,6 +87,8 @@ int is_method_invoke(const char *n) {
 }
 
 int is_bind_call(const char *n) { return n && sp_streq(n, "bind_call"); }
+/* bind: an UnboundMethod's Method bound to its argument */
+int is_bind_name(const char *n) { return n && sp_streq(n, "bind"); }
 
 int is_kind_query(const char *n) {
   return sp_streq(n, "is_a?") || sp_streq(n, "kind_of?") || sp_streq(n, "instance_of?");
@@ -108,7 +113,7 @@ int fresh_array_builtin_name(const char *nm) {
     "map", "collect", "flat_map", "collect_concat", "filter_map", "select", "filter",
     "reject", "sort", "sort_by", "reverse", "uniq", "compact", "flatten", "zip",
     "split", "chars", "bytes", "unpack", "lines", "scan", "keys", "values", "dup",
-    "take", "drop", "take_while", "drop_while", "rotate", "shuffle", "divmod",
+    "take", "drop", "take_while", "drop_while", "rotate", "shuffle", "divmod", "entries",
     "+", "-", "*", "&", "|", NULL };
   return nm && str_in(nm, fresh);
 }
@@ -136,6 +141,7 @@ int is_object_root(const char *n) {
 int is_send_family(const char *n) {
   return sp_streq(n, "send") || sp_streq(n, "__send__") || is_public_send(n);
 }
+const char *const send_family_names[] = { "send", "__send__", "public_send", NULL };
 int is_public_send(const char *n) {
   return sp_streq(n, "public_send");
 }
@@ -175,6 +181,9 @@ int is_builtin_helper_name(const char *n) {
   size_t l = n ? strlen(n) : 0;
   return l > 2 && n[0] == '_' && n[1] == '_' && !(n[l - 1] == '_' && n[l - 2] == '_');
 }
+/* A call the compiler made, not the program: one a desugar makes for its own
+   lowering (`__enum_chain_of`, a helper's name), or leaves out of the tree */
+int is_compiler_call_name(const char *n) { return is_builtin_helper_name(n) || (n && sp_streq(n, ORPHANED_CALL_NAME)); }
 
 /* A call that can run code the analysis does not see, or capture a String:
    send and its siblings, call, new, lambda/proc, freeze, eval, and the
@@ -243,6 +252,11 @@ int is_itself_name(const char *n) {
 
 int is_each_char_name(const char *n) {
   return sp_streq(n, "each_char");
+}
+int adjacent_run_mode(const char *n) {
+  if (!n) return 0;
+  if (sp_streq(n, "chunk_while")) return 1;
+  return sp_streq(n, "slice_when") ? 2 : 0;
 }
 
 int is_tap_alias(const char *n) {
@@ -379,6 +393,11 @@ int is_class_eval_family(const char *n) {
          sp_streq(n, "module_exec");
 }
 
+/* class_exec and module_exec: the block takes the call's arguments */
+int is_class_exec_name(const char *n) {
+  return sp_streq(n, "class_exec") || sp_streq(n, "module_exec");
+}
+
 int is_eval_exec_family(const char *n) {
   return is_class_eval_family(n) || sp_streq(n, "instance_eval") || sp_streq(n, "instance_exec");
 }
@@ -402,25 +421,10 @@ int is_key_query(const char *n) {
          sp_streq(n, "include?") || sp_streq(n, "member?");
 }
 
-int is_hash_key_lookup(const char *n) {
-  return sp_streq(n, "[]") || is_key_query(n) || sp_streq(n, "fetch") || sp_streq(n, "delete");
-}
-
 int is_receiver_conversion(const char *n) {
   return sp_streq(n, "to_s") || sp_streq(n, "to_str") || sp_streq(n, "itself");
 }
 int is_to_s_name(const char *n) { return n && sp_streq(n, "to_s"); }
-
-/* The conversions that turn a nil receiver into a String ("" for to_s) and
-   answer a String receiver itself: to_s to_str +@. */
-int is_string_conversion(const char *n) {
-  return sp_streq(n, "to_s") || sp_streq(n, "to_str") || sp_streq(n, "+@");
-}
-
-/* The names a String answers itself to: to_s to_str itself +@. */
-int is_string_self_answer(const char *n) {
-  return is_receiver_conversion(n) || sp_streq(n, "+@");
-}
 
 /* A call that can run code of the program's own the walk does not see, and
    so rebind a variable through it: a proc's call, a send, a reflective
@@ -476,7 +480,7 @@ int is_load_path_write(const char *n) {
    rather than as a dispatch over the classes that define the name
    (emit_call_identity_arms, emit_poly_ivar_list). */
 int is_poly_object_surface_name(const char *n) {
-  return sp_streq(n, "hash") || sp_streq(n, "object_id") || sp_streq(n, "__id__") || sp_streq(n, "instance_variables");
+  return is_identity_value_name(n) || sp_streq(n, "instance_variables");
 }
 /* A call whose answer tells an object from a copy of it: its identity, or
    whether it is frozen (a copy of a String later frozen is not). */
@@ -539,10 +543,24 @@ int is_unpack_name(const char *n) {
 
 int is_catch_name(const char *n) { return sp_streq(n, "catch"); }
 int is_throw_name(const char *n) { return sp_streq(n, "throw"); }
+int is_exit_name(const char *n) { return sp_streq(n, "exit") || sp_streq(n, "exit!"); }
+int is_abort_name(const char *n) { return sp_streq(n, "abort"); }
+int is_fork_name(const char *n) { return sp_streq(n, "fork"); }
+int is_sleep_name(const char *n) { return sp_streq(n, "sleep"); }
+int is_select_name(const char *n) { return sp_streq(n, "select"); }
+int is_warn_name(const char *n) { return sp_streq(n, "warn"); }
+int is_caller_name(const char *n) { return sp_streq(n, "caller"); }
+int is_caller_locations_name(const char *n) { return sp_streq(n, "caller_locations"); }
+int is_system_name(const char *n) { return sp_streq(n, "system"); }
+int is_trap_name(const char *n) { return sp_streq(n, "trap"); }
+int is_kernel_conversion_name(const char *n) {
+  return sp_streq(n, "Integer") || sp_streq(n, "Float") || sp_streq(n, "String") || sp_streq(n, "Array") ||
+         sp_streq(n, "Hash") || sp_streq(n, "Rational") || sp_streq(n, "Complex");
+}
 
 int is_diverging_call(const char *n) {
-  return sp_streq(n, "raise") || sp_streq(n, "fail") || sp_streq(n, "throw") ||
-         sp_streq(n, "exit") || sp_streq(n, "exit!") || sp_streq(n, "abort");
+  const BuiltinOp *r = bop_kernel_fn_named(n);
+  return r && (r->flags & BOPF_DIVERGES);
 }
 
 int is_block_loop_method(const char *n) {
@@ -562,6 +580,18 @@ int is_reduce_alias(const char *n) {
   return sp_streq(n, "inject") || sp_streq(n, "reduce");
 }
 
+const char *boxed_thread_method_fn(const char *n, int argc) {
+  static const char *const names[][3] = {
+    { "priority", "sp_poly_thread_priority", "0" }, { "stop?", "sp_poly_thread_stop_p", "0" },
+    { "wakeup", "sp_poly_thread_wakeup", "0" }, { "run", "sp_poly_thread_run", "0" },
+    { "name=", "sp_poly_thread_set_name", "1" }, { "report_on_exception=", "sp_poly_thread_set_report", "1" },
+    { "abort_on_exception=", "sp_poly_thread_set_abort", "1" },
+    { "priority=", "sp_poly_thread_set_priority", "1" } };
+  for (size_t k = 0; n && k < sizeof names / sizeof names[0]; k++)
+    if (sp_streq(n, names[k][0]) && argc == names[k][2][0] - '0') return names[k][1];
+  return NULL;
+}
+
 int is_minmax_query(const char *n) {
   return sp_streq(n, "min") || sp_streq(n, "max");
 }
@@ -570,6 +600,9 @@ int is_minmax_pair(const char *n) { return n && sp_streq(n, "minmax"); }
 
 int is_endpoint_query(const char *n) {
   return sp_streq(n, "first") || sp_streq(n, "last");
+}
+int is_endpoint_first(const char *n) {
+  return n && sp_streq(n, "first");
 }
 
 int is_map_alias(const char *n) {
@@ -674,6 +707,13 @@ int is_find_or_take_while(const char *n) {
   return sp_streq(n, "find") || sp_streq(n, "detect") || sp_streq(n, "take_while");
 }
 
+/* each_slice each_cons each_with_index find_index: the Enumerable names
+   whose blockless Enumerator, or value search, a program Enumerable answers
+   by running its #each only as far as it is read (__to_enum_each) */
+int is_each_gen_reader(const char *n) {
+  return n && (is_each_window(n) || sp_streq(n, "each_with_index") || sp_streq(n, "find_index"));
+}
+
 int is_membership_alias(const char *n) {
   return sp_streq(n, "include?") || sp_streq(n, "member?");
 }
@@ -732,6 +772,7 @@ int is_element_pick(const char *n) {
 int is_equal_name(const char *n) {
   return sp_streq(n, "equal?");
 }
+int is_eqeq_name(const char *n) { return n && sp_streq(n, "=="); }
 int is_eql_or_equal(const char *n) {
   return sp_streq(n, "equal?") || sp_streq(n, "eql?");
 }
@@ -749,12 +790,17 @@ int is_stmt_output_name(const char *n) {
   return n && (sp_streq(n, "puts") || sp_streq(n, "print") || sp_streq(n, "p"));
 }
 
-/* the Kernel calls that act (output, an exception, exit) and so run where
-   they stand in a class body, as CRuby runs it top to bottom */
+/* the Kernel calls that act (output, an exception, exit, the random
+   state, input, a process) and so run where they stand in a class body,
+   as CRuby runs it top to bottom: a conversion function (`Integer("zz")`)
+   or a format raises there, and rand moves the generator */
 int is_class_body_acting_name(const char *n) {
   static const char *const names[] = { "puts", "print", "p", "pp", "printf",
     "putc", "warn", "raise", "fail", "exit", "exit!", "abort", "sleep", "at_exit",
-    "srand", "loop", "catch", NULL };
+    "srand", "loop", "catch",
+    "Integer", "Float", "String", "Array", "Hash", "Rational", "Complex", "format", "sprintf",
+    "rand", "gets", "readline", "readlines", "system", "spawn", "exec", "fork", "`", "trap", "select", "open",
+    "test", "syscall", NULL };
   for (int i = 0; n && names[i]; i++) if (sp_streq(n, names[i])) return 1;
   return 0;
 }
@@ -766,6 +812,70 @@ int is_printf_name(const char *n) {
 int is_match_operator(const char *n) {
   return sp_streq(n, "=~") || sp_streq(n, "!~");
 }
+
+/* A method name written as an identifier: a letter or `_` (or a non-ASCII byte) then letters, digits and `_`,
+   with a `?` or `!` last: no setter (`x=`), no operator, no `[]`. */
+int is_identifier_method_name(const char *n) {
+  if (!n || !(isalpha((unsigned char)n[0]) || n[0] == '_' || (unsigned char)n[0] >= 0x80)) return 0;
+  size_t ln = strlen(n);
+  for (size_t i = 1; i < ln; i++) {
+    unsigned char ch = (unsigned char)n[i];
+    if (!(isalnum(ch) || ch == '_' || ch >= 0x80 || (i == ln - 1 && (ch == '?' || ch == '!')))) return 0;
+  }
+  return 1;
+}
+
+/* The operators taking one operand: the comparisons, equalities, matches,
+   arithmetic and bitwise ones. Their count is one whatever the receiver,
+   and no block moves it: a splat into one (`a.==(*rest)`, an operator arm
+   of `public_send(*args, &block)`) that passed the Array itself as the
+   operand answered false for == and raised TypeError for +. */
+int is_binary_operator(const char *n) {
+  static const char *const ops[] = { "==", "!=", "eql?", "equal?", "===", "=~", "<=>",
+    "<", "<=", ">", ">=", "+", "-", "*", "/", "%", "**", "<<", ">>", "&", "|", "^", NULL };
+  for (int i = 0; ops[i]; i++) if (sp_streq(n, ops[i])) return 1;
+  return 0;
+}
+
+/* See builtin_names.h. */
+int object_method_reads_block(const char *n) {
+  return n && (is_tap_alias(n) || is_instance_eval_family(n) || is_define_singleton_method_name(n) || is_send_family(n) ||
+               is_enumerator_maker(n));
+}
+
+/* See builtin_names.h. */
+int object_self_call_unanswered(const char *n) {
+  return n && (is_extend_name(n) || is_define_singleton_method_name(n) || is_method_object_maker(n) || is_match_operator(n));
+}
+
+/* See builtin_names.h. */
+ObjectSuperArm object_super_arm(const char *n) {
+  if (!n) return OSA_NONE;
+  if (is_to_s_name(n) || is_inspect_name(n)) return OSA_TEXT;
+  if (is_respond_to_name(n)) return OSA_RESPOND_TO;
+  if (is_freeze_name(n)) return OSA_FREEZE;
+  if (is_instance_of_query(n)) return OSA_INSTANCE_OF;
+  if (is_kind_query(n)) return OSA_IS_A;
+  if (is_eqeq_name(n) || is_equal_name(n)) return OSA_SAME;
+  if (is_eql_or_equal(n)) return OSA_KERNEL_SAME;
+  if (sp_streq(n, "!")) return OSA_FALSE;
+  if (sp_streq(n, "nil?")) return OSA_KERNEL_FALSE;
+  if (sp_streq(n, "frozen?")) return OSA_FROZEN;
+  if (is_itself_name(n)) return OSA_SELF;
+  return OSA_NONE;
+}
+
+/* See builtin_names.h. */
+ClassSuperArm class_super_arm(const char *n) {
+  if (!n) return CSA_NONE;
+  if (sp_streq(n, "subclasses")) return CSA_SUBCLASSES;
+  if (sp_streq(n, "superclass")) return CSA_SUPERCLASS;
+  if (sp_streq(n, "ancestors")) return CSA_ANCESTORS;
+  if (sp_streq(n, "include?")) return CSA_INCLUDE_P;
+  return CSA_NONE;
+}
+int is_backtick_name(const char *n) { return n && sp_streq(n, "`"); }
+int is_with_name(const char *n) { return n && sp_streq(n, "with"); }
 
 /* Object's methods that hand their receiver on to code over its members or
    bind it into a wrapper: to_enum / enum_for walk each, instance_eval /
@@ -814,6 +924,33 @@ int is_class_compare(const char *n) {
   return sp_streq(n, "==") || sp_streq(n, "!=") || sp_streq(n, "equal?") || sp_streq(n, "eql?");
 }
 
+int is_eq_or_eqq_name(const char *n) {
+  return is_class_compare(n) || sp_streq(n, "===");
+}
+
+int is_print_display_name(const char *n) {
+  return sp_streq(n, "p") || sp_streq(n, "pp") || sp_streq(n, "print") || sp_streq(n, "puts");
+}
+
+int is_socket_class_name(const char *n) {
+  return sp_streq(n, "Socket") || sp_streq(n, "TCPServer") || sp_streq(n, "TCPSocket") ||
+         sp_streq(n, "UDPSocket") || sp_streq(n, "UNIXServer") || sp_streq(n, "UNIXSocket");
+}
+
+int is_time_ctor_name(const char *n) {
+  return sp_streq(n, "at") || sp_streq(n, "gm") || sp_streq(n, "local") ||
+         sp_streq(n, "mktime") || sp_streq(n, "now") || sp_streq(n, "utc");
+}
+
+int is_exc_receiver_kw_class(const char *n) {
+  return sp_streq(n, "FrozenError") || sp_streq(n, "KeyError") ||
+         sp_streq(n, "NameError") || sp_streq(n, "NoMethodError");
+}
+
+int is_send_or_method(const char *n) {
+  return is_send_family(n) || sp_streq(n, "method");
+}
+
 int is_class_self_answer(const char *n) {
   return n && (is_mixin_call(n) || sp_streq(n, "private_class_method") || sp_streq(n, "public_class_method") ||
                sp_streq(n, "private_constant") || sp_streq(n, "public_constant") ||
@@ -830,6 +967,10 @@ int is_block_self_call(const char *recv, const char *n) {
   return n && (is_self_rebinding_call(n) || is_define_method_name(n) || is_class_builder(recv, n));
 }
 
+int is_ancestry_list_name(const char *n) {
+  return n && (sp_streq(n, "ancestors") || sp_streq(n, "included_modules"));
+}
+
 int is_class_relatives_query(const char *n) {
   return sp_streq(n, "ancestors") || sp_streq(n, "superclass") || sp_streq(n, "subclasses") ||
          sp_streq(n, "descendants") || sp_streq(n, "included_modules");
@@ -844,6 +985,9 @@ int is_method_owner_query(const char *n) {
 }
 
 int is_instance_method_name(const char *n) { return n && (sp_streq(n, "instance_method") || sp_streq(n, "public_instance_method")); }
+/* alias_method remove_method instance_method public_instance_method: a call whose arguments name methods
+   that can run, or stop running, off the class whose body they are written in */
+int is_method_relocating_call(const char *n) { return is_alias_method_name(n) || is_remove_method_name(n) || is_instance_method_name(n); }
 /* public_instance_method, public_method: the lookups that take public methods only */
 const char PUBLIC_METHOD_NAME[] = "public_method";
 int is_public_method_lookup(const char *n) { return n && (sp_streq(n, "public_instance_method") || sp_streq(n, PUBLIC_METHOD_NAME)); }
@@ -852,6 +996,8 @@ const char METHOD_NAME[] = "method";
 int is_bound_method_maker(const char *n) { return n && (sp_streq(n, METHOD_NAME) || sp_streq(n, PUBLIC_METHOD_NAME)); }
 /* super_method: the Method of the same method one step up its owner's chain */
 int is_super_method_name(const char *n) { return n && sp_streq(n, "super_method"); }
+/* unbind: the UnboundMethod of a Method */
+int is_unbind_name(const char *n) { return n && sp_streq(n, "unbind"); }
 int is_method_object_maker(const char *n) {
   return n && (sp_streq(n, "method") || sp_streq(n, "public_method") || sp_streq(n, "singleton_method") ||
                sp_streq(n, "instance_method") || sp_streq(n, "public_instance_method"));
@@ -933,6 +1079,7 @@ int definition_form_hooks(const char *form, int sg, const char **out) {
 const char METHOD_MISSING_NAME[] = "method_missing";
 int is_method_missing_method(const char *n) { return n && sp_streq(n, METHOD_MISSING_NAME); }
 const char RESPOND_TO_MISSING_NAME[] = "respond_to_missing?";
+int is_respond_to_missing_method(const char *n) { return n && sp_streq(n, RESPOND_TO_MISSING_NAME); }
 int is_method_missing_name(const char *n) {
   return n && (sp_streq(n, METHOD_MISSING_NAME) || sp_streq(n, RESPOND_TO_MISSING_NAME));
 }
@@ -987,7 +1134,10 @@ int is_object_loader(const char *recv, const char *meth, int argc) {
 
 /* UnboundMethod#bind and bind_call */
 int is_method_bind_name(const char *n) {
-  return n && (sp_streq(n, "bind") || is_bind_call(n));
+  return is_bind_name(n) || is_bind_call(n);
+}
+int is_source_location_name(const char *n) {
+  return n && sp_streq(n, "source_location");
 }
 
 /* Timeout.timeout(sec, klass): raises klass.new when the time runs out */
@@ -1092,6 +1242,20 @@ int is_array_push_family(const char *n) {
   return sp_streq(n, "push") || sp_streq(n, "<<") || sp_streq(n, "append") || sp_streq(n, "unshift") || sp_streq(n, "prepend");
 }
 
+int is_array_row_read(const char *n) {
+  static const char *const reads[] = { "[]", "first", "last", "fetch", "each", "each_with_index",
+                                       "size", "length", "empty?", "inspect", "to_s", NULL };
+  return n && str_in(n, reads);
+}
+
+int array_answers_receiver_name(const char *n) {
+  static const char *const self_ret[] = {
+    "<<", "push", "append", "unshift", "prepend", "insert", "concat", "fill", "replace",
+    "sort!", "sort_by!", "reverse!", "rotate!", "shuffle!", "map!", "collect!", "tap",
+    "freeze", "itself", "to_a", "to_ary", NULL };
+  return n && str_in(n, self_ret);
+}
+
 int is_take_drop(const char *n) {
   return sp_streq(n, "take") || sp_streq(n, "drop");
 }
@@ -1137,6 +1301,13 @@ int encoding_mutator_max_argc(const char *n) {
 
 int is_socket_address(const char *n) {
   return sp_streq(n, "addr") || sp_streq(n, "peeraddr");
+}
+
+/* BasicSocket#send's arities: to the connected peer (mesg, flags), to a
+   packed sockaddr (mesg, flags, dest_sockaddr), and UDPSocket's to a host
+   and port (mesg, flags, host, port) */
+int is_socket_send_argc(int argc) {
+  return argc >= 2 && argc <= 4;
 }
 
 int is_nonblock_io(const char *n) {
@@ -1257,10 +1428,6 @@ int is_eq_or_eql(const char *n) {
   return sp_streq(n, "==") || sp_streq(n, "eql?");
 }
 
-int is_copy_alias(const char *n) {
-  return sp_streq(n, "dup") || sp_streq(n, "clone");
-}
-
 int is_pop_shift(const char *n) {
   return sp_streq(n, "pop") || sp_streq(n, "shift");
 }
@@ -1305,14 +1472,21 @@ int is_select_reject_bang(const char *n) {
 int is_raise_alias(const char *n) {
   return sp_streq(n, "raise") || sp_streq(n, "fail");
 }
-/* +s alone: a route that answers its String operand unless frozen
-   (--share-strings, emit_strbuf_route) */
+/* +s alone: a route that answers its String operand unless frozen */
 int is_unary_plus(const char *n) {
   return sp_streq(n, "+@");
 }
 /* Kernel#loop, whose value is what a break gives it */
 int is_loop_name(const char *n) {
   return sp_streq(n, "loop");
+}
+/* Kernel#open, File.open's spelling without a receiver */
+int is_kernel_open_name(const char *n) {
+  return sp_streq(n, "open");
+}
+/* Kernel#eval, which runs a String as code */
+int is_kernel_eval_name(const char *n) {
+  return sp_streq(n, "eval");
 }
 
 int is_size_or_count(const char *n) {
@@ -1496,31 +1670,32 @@ int is_basic_object_name(const char *n) {
    lookup compared the name with every row, and is asked of class names per
    call (is_builtin_reopen, of each class a poly block dispatch weighs). */
 #define BUILTIN_ROW_CAP 512   /* a power of two above 4 * the rows */
-static short builtin_row_slot[BUILTIN_ROW_CAP];
+static struct { const char *name; short slot; } builtin_row_ht[BUILTIN_ROW_CAP];
 static int builtin_row_built;
+static void builtin_row_put(const char *name, short slot) {
+  unsigned h = sp_strhash(name) & (BUILTIN_ROW_CAP - 1);
+  while (builtin_row_ht[h].name && !sp_streq(builtin_row_ht[h].name, name))
+    h = (h + 1) & (BUILTIN_ROW_CAP - 1);
+  if (!builtin_row_ht[h].name) { builtin_row_ht[h].name = name; builtin_row_ht[h].slot = slot; }
+}
 int builtin_core_class_slot(const char *n) {
   if (!n) return -1;
+  unsigned char c0 = (unsigned char)n[0];
+  if ((c0 < 'A' || c0 > 'Z') && c0 != '_') return -1;
   const BuiltinClass *r;
   if (!builtin_row_built) {
-    for (int i = 0; i < BUILTIN_ROW_CAP; i++) builtin_row_slot[i] = -1;
-    for (int i = 0; (r = builtin_class_at(i)) != NULL; i++) {
-      unsigned h = sp_strhash(r->name) & (BUILTIN_ROW_CAP - 1);
-      while (builtin_row_slot[h] >= 0 && !sp_streq(builtin_class_at(builtin_row_slot[h])->name, r->name))
-        h = (h + 1) & (BUILTIN_ROW_CAP - 1);
-      if (builtin_row_slot[h] < 0) builtin_row_slot[h] = (short)i;   /* a later row of the name: the first answers */
-    }
+    for (int i = 0; (r = builtin_class_at(i)) != NULL; i++)
+      builtin_row_put(r->name, (short)i);   /* a later row of the name: the first answers */
+    builtin_row_put("StringIO", CORE_STRINGIO);
+    builtin_row_put("Set", CORE_SET);
+    builtin_row_put(CLASS_REOPEN_NAME, CORE_CLASS_REOPEN);
     builtin_row_built = 1;
   }
   unsigned h = sp_strhash(n) & (BUILTIN_ROW_CAP - 1);
-  while (builtin_row_slot[h] >= 0 && !sp_streq(builtin_class_at(builtin_row_slot[h])->name, n))
+  while (builtin_row_ht[h].name) {
+    if (sp_streq(builtin_row_ht[h].name, n)) return builtin_row_ht[h].slot;
     h = (h + 1) & (BUILTIN_ROW_CAP - 1);
-  if (builtin_row_slot[h] >= 0) return builtin_row_slot[h];
-  if (sp_streq(n, "StringIO")) return CORE_STRINGIO;
-  if (sp_streq(n, "Set")) return CORE_SET;
-  if (sp_streq(n, CLASS_REOPEN_NAME)) return CORE_CLASS_REOPEN;
-  if (sp_streq(n, "FileTest")) return CORE_FILETEST;
-  if (sp_streq(n, "Errno")) return CORE_ERRNO;
-  if (sp_streq(n, "Warning")) return CORE_WARNING;
+  }
   return -1;
 }
 
@@ -1580,20 +1755,12 @@ int is_boolean_class_name(const char *n) {
   return sp_streq(n, "TrueClass") || sp_streq(n, "FalseClass");
 }
 
-int is_array_or_object_class(const char *n) {
-  return sp_streq(n, "Object") || sp_streq(n, "Array");
-}
-
 int is_array_hash_or_object_class(const char *n) {
   return sp_streq(n, "Array") || sp_streq(n, "Hash") || sp_streq(n, "Object");
 }
 
 int is_ivar_access(const char *n) {
-  return sp_streq(n, "instance_variable_get") || is_ivar_set(n);
-}
-
-int is_ivar_set(const char *n) {
-  return sp_streq(n, "instance_variable_set");
+  return sp_streq(n, "instance_variable_get") || is_ivar_set_name(n);
 }
 
 int is_plus_op(const char *n) {
@@ -1602,10 +1769,6 @@ int is_plus_op(const char *n) {
 
 int is_string_append_or_prepend(const char *n) {
   return is_append_concat(n) || sp_streq(n, "prepend");
-}
-
-int is_string_append(const char *n) {
-  return sp_streq(n, "<<") || sp_streq(n, "concat");
 }
 
 int is_string_byte_mutator(const char *n) {
@@ -1624,7 +1787,7 @@ int is_replace_name(const char *n) {
    value; the index is an Integer, a Range, a String or a Regexp). */
 int str_mutator_str_args(const char *n, int argc, int *int_ok) {
   *int_ok = 0;
-  if (is_string_append(n) || sp_streq(n, "append_as_bytes")) { *int_ok = 1; return 0; }
+  if (is_append_concat(n) || sp_streq(n, "append_as_bytes")) { *int_ok = 1; return 0; }
   if (sp_streq(n, "prepend") || (is_replace_name(n) && argc == 1)) return 0;
   if (sp_streq(n, "insert") && argc == 2) return 1;
   if (sp_streq(n, "[]=") && (argc == 2 || argc == 3)) return argc - 1;
@@ -1668,6 +1831,10 @@ static int builtin_name_in(const char *name, const char *const *names) {
    are told by their spelling): their values are the runtime's objects, not
    a write of the program's. tools/runtime_gvar_check.rb holds the list
    against CRuby's global_variables. */
+int is_numbered_param_name(const char *n) {
+  return n && n[0] == '_' && n[1] >= '1' && n[1] <= '9' && !n[2];
+}
+
 int is_runtime_gvar_name(const char *n) {
   static const char *const names[] = { "stdout", "stderr", "stdin", "PROGRAM_NAME", "LOAD_PATH", "LOADED_FEATURES",
                                        "VERBOSE", "DEBUG", "FILENAME", "_", NULL };
@@ -2020,12 +2187,15 @@ int is_lazy_chain_name(const char *n) {
    nor are next and peek (they run it a step at a time). The calls code
    generation lowers a chain into as its terminal (is_lazy_force: to_a,
    force; `first`) are a subset of these. */
-int is_lazy_forcing_name(const char *n, int block) {
+int is_lazy_forcing_name(const char *n, int block, int argc) {
   static const char *const ALWAYS[] = { "all?", "any?", "count", "entries", "first", "force", "include?", "inject", "max",
     "member?", "min", "minmax", "none?", "one?", "reduce", "sort", "sum", "tally", "to_a", "to_h", "to_set", NULL };
   static const char *const BLOCK[] = { "cycle", "detect", "each", "each_with_index", "each_with_object", "find",
     "find_index", "group_by", "max_by", "min_by", "minmax_by", "partition", "sort_by", "with_object", "zip", NULL };
-  return n && (builtin_name_in(n, ALWAYS) || (block && builtin_name_in(n, BLOCK)));
+  if (!n) return 0;
+  if (builtin_name_in(n, ALWAYS)) return 1;
+  if (argc > 0 && sp_streq(n, "find_index")) return 1;
+  return block && builtin_name_in(n, BLOCK);
 }
 int is_concat_name(const char *n) { return sp_streq(n, "concat"); }
 
@@ -2039,7 +2209,7 @@ int is_new_name(const char *n) { return n && sp_streq(n, "new"); }
 /* `capacity:`: Hash.new's and String.new's keyword, converted as an Integer is (#to_int) */
 int is_capacity_keyword(const char *n) { return n && sp_streq(n, "capacity"); }
 /* `native_share`: a package's declaration of what a native binding does
-   with the String its object keeps (--share-strings) */
+   with the String its object keeps */
 int is_native_share_decl(const char *n) { return n && sp_streq(n, "native_share"); }
 /* `Proc.new`, by its receiver's constant name and the method */
 int is_proc_new(const char *recv, const char *meth) {
@@ -2051,6 +2221,14 @@ int is_method_ref_name(const char *n) { return n && sp_streq(n, "method"); }
    runs that method, a writer included */
 int is_method_object_name(const char *n) {
   return n && (sp_streq(n, "method") || sp_streq(n, "public_method") || sp_streq(n, "instance_method"));
+}
+/* A call on a Method (or an UnboundMethod) that only reads it: answers of
+   the method, never running it nor handing it on. Any other call (`call`,
+   a bind, its proc, a copy, `then`, `tap`) may run it. */
+int is_method_reader_name(const char *n) {
+  return n && (sp_streq(n, "name") || sp_streq(n, "arity") || sp_streq(n, "owner") || sp_streq(n, "parameters") ||
+               sp_streq(n, "source_location") || sp_streq(n, "inspect") || sp_streq(n, "to_s") ||
+               sp_streq(n, "==") || sp_streq(n, "hash") || sp_streq(n, "receiver") || sp_streq(n, "class"));
 }
 /* Marshal, whose load makes objects with any ivars set */
 int is_marshal_const(const char *n) { return n && sp_streq(n, "Marshal"); }
@@ -2065,17 +2243,16 @@ int is_engine_string_const(const char *n) {
                sp_streq(n, "RUBY_ENGINE") || sp_streq(n, "RUBY_ENGINE_VERSION") ||
                sp_streq(n, "RUBY_RELEASE_DATE") || sp_streq(n, "RUBY_REVISION") || sp_streq(n, "RUBY_COPYRIGHT"));
 }
-/* File's String constants, which codegen emits as static literals (the
-   File arm of the constant path emitter): frozen, one String each */
-int is_file_string_const(const char *n) {
-  return n && (sp_streq(n, "SEPARATOR") || sp_streq(n, "PATH_SEPARATOR") || sp_streq(n, "NULL"));
-}
 /* ARGV, whose Strings CRuby freezes */
 int is_argv_const(const char *n) { return n && sp_streq(n, "ARGV"); }
+/* to_proc alone */
+int is_to_proc_name(const char *n) { return n && sp_streq(n, "to_proc"); }
 /* to_proc curry: a proc made of a Symbol, a Method or a proc */
-int is_proc_conversion_name(const char *n) { return n && (sp_streq(n, "to_proc") || sp_streq(n, "curry")); }
+int is_proc_conversion_name(const char *n) { return is_to_proc_name(n) || (n && sp_streq(n, "curry")); }
 /* `[]` alone: an element read, not its write */
 int is_aref_name(const char *n) { return n && sp_streq(n, "[]"); }
+/* `fetch`: an element read whose miss takes a fallback */
+int is_fetch_name(const char *n) { return n && sp_streq(n, "fetch"); }
 /* `<<` alone: String#<<'s append, a chain's link */
 int is_shovel_name(const char *n) { return n && sp_streq(n, "<<"); }
 
@@ -2117,11 +2294,11 @@ int is_frame_reading_function(const char *n) {
    answer belong here. */
 int is_kernel_module_function(const char *m) {
   static const char *const K[] = {
-    "puts", "print", "p", "pp", "printf", "sprintf", "format",
+    "puts", "print", "p", "pp", "printf", "sprintf", "format", "putc",
     "raise", "fail", "exit", "exit!", "abort", "at_exit",
     "rand", "srand", "sleep", "gets", "loop", "lambda", "proc",
     "block_given?", "catch", "throw", "caller", "binding", "__method__",
-    "require", "require_relative", "load", "warn", "system", "exec", "spawn",
+    "require", "require_relative", "load", "warn", "system", "exec", "spawn", "fork",
     "select",
     "Integer", "Float", "String", "Array", "Hash", "Rational", "Complex",
     NULL
@@ -2220,11 +2397,12 @@ const char *builtin_bool_method_owner(const char *cls, const char *m) {
 /* The module that defines function m, which a receiverless method(:m)
    binds: Kernel, where the arity facts list m under it; NULL otherwise */
 const char *builtin_function_owner(const char *m) {
-  return m && builtin_method_known("Kernel", m) ? "Kernel" : NULL;
+  return m && (builtin_method_known("Kernel", m) || is_kernel_module_function(m)) ? "Kernel" : NULL;
 }
 
 /* respond_to?: whether the receiver itself answers a name, publicly or
    with include_all any */
+const char INITIALIZE_NAME[] = "initialize";
 const char RESPOND_TO_NAME[] = "respond_to?";
 int is_respond_to_name(const char *n) { return n && sp_streq(n, RESPOND_TO_NAME); }
 /* The names a Struct's instance answers from Struct itself. Data answers none of them: its own are the members and
@@ -2238,6 +2416,10 @@ int is_struct_core_name(const char *n, int kind) {
   if (sp_streq(n, "with")) return kind == 2;
   return builtin_name_in(n, struct_core_names) || (kind == 1 && builtin_name_in(n, struct_names));
 }
+/* The calls that may set an ivar by a name they are handed: the send
+   family, which can call a writer, and instance_variable_set */
+const char *const dyn_ivar_set_names[] = { "send", "__send__", "public_send", "instance_variable_set", NULL };
+int is_dyn_ivar_set_name(const char *n) { return n && builtin_name_in(n, dyn_ivar_set_names); }
 /* A question whether a receiver has a method: of one by name (1), or a
    list of its methods: one that answers the whole program (2), or one a
    receiver's own chain decides (3) */
@@ -2287,6 +2469,9 @@ int method_list_vis_mask(const char *n) {
        : builtin_name_in(n, prot) ? 1 << SP_VIS_PROTECTED
        : builtin_name_in(n, priv) ? 1 << SP_VIS_PRIVATE : 0;
 }
+/* A list of the methods a chain answers (methods, public_methods and the instance-method lists, which a class
+   or module asks for its instances), not the singleton list, which names an object's own */
+int is_chain_method_list(const char *n) { return method_list_vis_mask(n) && !is_singleton_method_list(n); }
 /* The Module methods that read a class's method table: the instance-method
    lists and instance_method */
 int is_instance_method_table_read(const char *n) { return n && (is_instance_method_list(n) || sp_streq(n, "instance_method")); }
@@ -2337,6 +2522,12 @@ int core_class_value_answers(const char *cls, const char *m) {
   CoreSingletonRow key = { cls, m };
   return bsearch(&key, rows, N, sizeof rows[0], csm_cmp) != NULL;
 }
+/* See builtin_names.h. */
+int core_class_value_name_any(const char *m) {
+  for (int i = 0; m && core_singleton_methods[i].cls; i++)
+    if (sp_streq(core_singleton_methods[i].m, m)) return 1;
+  return 0;
+}
 /* Does the builtin class of cls_id id (class_builtin_parent's answer), or
    a builtin class above it, answer m with a method of its own (with
    cmeth, a class method)? Every name the facts carry counts, the
@@ -2354,27 +2545,138 @@ int builtin_class_id_answers(int id, const char *m, int cmeth) {
 }
 
 #include "builtin_method_tables.inc"
-static int bmt_cmp(const void *k, const void *e) { return strcmp((const char *)k, ((const BuiltinMethodTable *)e)->name); }
+typedef struct {
+  const char *name;
+  unsigned hash;
+  unsigned short tidx;
+  unsigned short flags;
+  unsigned char sing;
+  unsigned char has;
+  unsigned char undef;
+} BmtMemSlot;
+
+static const BuiltinMethodTable **bmt_ht;
+static unsigned bmt_ht_mask;
+static const BuiltinMethodTable ***bmt_anc_ptrs;
+static BmtMemSlot *bmt_mem_ht;
+static unsigned bmt_mem_mask;
+static const BmtAlias **bmt_alias_ht;
+static unsigned bmt_alias_mask;
+static int bmt_ht_built;
+
+static void bmt_mem_put(unsigned short tidx, unsigned char sing, const char *name,
+                        unsigned short flags, int is_undef) {
+  unsigned nh = sp_strhash(name);
+  unsigned h = (nh ^ ((unsigned)tidx * 2654435761u) ^ ((unsigned)sing * 2246822519u)) & bmt_mem_mask;
+  while (bmt_mem_ht[h].name) {
+    if (bmt_mem_ht[h].tidx == tidx && bmt_mem_ht[h].sing == sing &&
+        bmt_mem_ht[h].hash == nh && sp_streq(bmt_mem_ht[h].name, name)) {
+      if (is_undef) bmt_mem_ht[h].undef = 1;
+      else { bmt_mem_ht[h].has = 1; bmt_mem_ht[h].flags = flags; }
+      return;
+    }
+    h = (h + 1) & bmt_mem_mask;
+  }
+  bmt_mem_ht[h].name = name;
+  bmt_mem_ht[h].hash = nh;
+  bmt_mem_ht[h].tidx = tidx;
+  bmt_mem_ht[h].sing = sing;
+  if (is_undef) { bmt_mem_ht[h].undef = 1; }
+  else { bmt_mem_ht[h].has = 1; bmt_mem_ht[h].flags = flags; }
+}
+
+static void bmt_tables_init(void) {
+  if (bmt_ht_built) return;
+  size_t n = sizeof BUILTIN_METHOD_TABLES / sizeof *BUILTIN_METHOD_TABLES;
+  size_t cap = 16;
+  while (cap < n * 4) cap <<= 1;
+  bmt_ht = sp_xcalloc(cap, sizeof(*bmt_ht));
+  bmt_ht_mask = (unsigned)(cap - 1);
+  for (size_t i = 0; i < n; i++) {
+    unsigned h = sp_strhash(BUILTIN_METHOD_TABLES[i].name) & bmt_ht_mask;
+    while (bmt_ht[h]) h = (h + 1) & bmt_ht_mask;
+    bmt_ht[h] = &BUILTIN_METHOD_TABLES[i];
+  }
+  /* Pre-resolve every ancestor name pointer so ancestor walks skip bmt_find. */
+  bmt_anc_ptrs = sp_xcalloc(n, sizeof(*bmt_anc_ptrs));
+  size_t total_mem = 0;
+  for (size_t i = 0; i < n; i++) {
+    const BuiltinMethodTable *t = &BUILTIN_METHOD_TABLES[i];
+    total_mem += (size_t)t->ninst + (size_t)t->nsing + (size_t)t->nundef + (size_t)t->nsundef;
+    if (t->nanc > 0) {
+      bmt_anc_ptrs[i] = sp_xmalloc((size_t)t->nanc * sizeof(*bmt_anc_ptrs[i]));
+      for (int j = 0; j < t->nanc; j++) {
+        const char *an = t->ancestors[j];
+        unsigned h = sp_strhash(an) & bmt_ht_mask;
+        const BuiltinMethodTable *hit = NULL;
+        while (bmt_ht[h]) {
+          if (sp_streq(bmt_ht[h]->name, an)) { hit = bmt_ht[h]; break; }
+          h = (h + 1) & bmt_ht_mask;
+        }
+        bmt_anc_ptrs[i][j] = hit;
+      }
+    }
+  }
+  size_t mcap = 16;
+  while (mcap < total_mem * 4) mcap <<= 1;
+  bmt_mem_ht = sp_xcalloc(mcap, sizeof(*bmt_mem_ht));
+  bmt_mem_mask = (unsigned)(mcap - 1);
+  for (size_t i = 0; i < n; i++) {
+    const BuiltinMethodTable *t = &BUILTIN_METHOD_TABLES[i];
+    for (int j = 0; j < t->ninst; j++) bmt_mem_put((unsigned short)i, 0, t->inst[j], t->iflags[j], 0);
+    for (int j = 0; j < t->nsing; j++) bmt_mem_put((unsigned short)i, 1, t->sing[j], t->sflags[j], 0);
+    for (int j = 0; j < t->nundef; j++) bmt_mem_put((unsigned short)i, 0, t->undef[j], 0, 1);
+    for (int j = 0; j < t->nsundef; j++) bmt_mem_put((unsigned short)i, 1, t->sundef[j], 0, 1);
+  }
+  size_t na = sizeof BMT_ALIASES / sizeof *BMT_ALIASES;
+  size_t acap = 16;
+  while (acap < na * 4) acap <<= 1;
+  bmt_alias_ht = sp_xcalloc(acap, sizeof(*bmt_alias_ht));
+  bmt_alias_mask = (unsigned)(acap - 1);
+  for (size_t i = 0; i < na; i++) {
+    unsigned h = (sp_strhash(BMT_ALIASES[i].owner) ^ (sp_strhash(BMT_ALIASES[i].name) * 2654435761u)) & bmt_alias_mask;
+    while (bmt_alias_ht[h]) h = (h + 1) & bmt_alias_mask;
+    bmt_alias_ht[h] = &BMT_ALIASES[i];
+  }
+  bmt_ht_built = 1;
+}
+
 static const BuiltinMethodTable *bmt_find(const char *name) {
-  return name ? bsearch(name, BUILTIN_METHOD_TABLES, sizeof BUILTIN_METHOD_TABLES / sizeof *BUILTIN_METHOD_TABLES,
-                        sizeof *BUILTIN_METHOD_TABLES, bmt_cmp) : NULL;
+  if (!name) return NULL;
+  if (!bmt_ht_built) bmt_tables_init();
+  unsigned h = sp_strhash(name) & bmt_ht_mask;
+  while (bmt_ht[h]) {
+    if (sp_streq(bmt_ht[h]->name, name)) return bmt_ht[h];
+    h = (h + 1) & bmt_ht_mask;
+  }
+  return NULL;
+}
+static inline const BmtMemSlot *bmt_mem_find(const BuiltinMethodTable *t, int sing_side, const char *m, unsigned nh) {
+  unsigned tidx = (unsigned)(t - BUILTIN_METHOD_TABLES);
+  unsigned h = (nh ^ (tidx * 2654435761u) ^ ((unsigned)sing_side * 2246822519u)) & bmt_mem_mask;
+  while (bmt_mem_ht[h].name) {
+    if (bmt_mem_ht[h].tidx == tidx && bmt_mem_ht[h].sing == (unsigned char)sing_side &&
+        bmt_mem_ht[h].hash == nh && sp_streq(bmt_mem_ht[h].name, m))
+      return &bmt_mem_ht[h];
+    h = (h + 1) & bmt_mem_mask;
+  }
+  return NULL;
 }
 /* The name CRuby's Method#== knows builtin cls's instance method `name` by:
    the first of the names that are one method (Array#size and #length;
    TrueClass#to_s and #inspect), or `name` itself for a method with no
    alias. Two Methods of one builtin method are equal whichever name made
    them, so the Method's identity key is built from this. */
-static int bmt_alias_cmp(const void *k, const void *e) {
-  const char *const *key = k;
-  const BmtAlias *a = e;
-  int c = strcmp(key[0], a->owner);
-  return c ? c : strcmp(key[1], a->name);
-}
 const char *builtin_method_canonical(const char *cls, const char *name) {
   if (!cls || !name) return name;
-  const char *key[2] = { cls, name };
-  const BmtAlias *a = bsearch(key, BMT_ALIASES, sizeof BMT_ALIASES / sizeof *BMT_ALIASES, sizeof *BMT_ALIASES, bmt_alias_cmp);
-  return a ? a->canonical : name;
+  if (!bmt_ht_built) bmt_tables_init();
+  unsigned h = (sp_strhash(cls) ^ (sp_strhash(name) * 2654435761u)) & bmt_alias_mask;
+  while (bmt_alias_ht[h]) {
+    if (sp_streq(bmt_alias_ht[h]->owner, cls) && sp_streq(bmt_alias_ht[h]->name, name))
+      return bmt_alias_ht[h]->canonical;
+    h = (h + 1) & bmt_alias_mask;
+  }
+  return name;
 }
 /* Every name builtin cls's own alias group holds that CRuby's Method#== calls one
    method with `canonical` (itself included), as " a b c " with a space each
@@ -2387,7 +2689,7 @@ const char *builtin_method_alias_group(const char *cls, const char *canonical) {
   for (size_t i = 0; i < sizeof BMT_ALIASES / sizeof *BMT_ALIASES; i++)
     if (!strcmp(BMT_ALIASES[i].owner, cls) && !strcmp(BMT_ALIASES[i].canonical, canonical)) { n++; cap += strlen(BMT_ALIASES[i].name) + 1; }
   if (!n) return NULL;
-  char *out = malloc(cap);
+  char *out = sp_xmalloc(cap);
   if (!out) return NULL;
   size_t o = (size_t)snprintf(out, cap, " %s ", canonical);
   for (size_t i = 0; i < sizeof BMT_ALIASES / sizeof *BMT_ALIASES; i++)
@@ -2425,7 +2727,7 @@ char *builtin_method_class_canon_map(const char *name, int (*skip)(void *, const
     size_t need = strlen(cls) + strlen(own) + strlen(canon) + 4;
     if (o + need + 2 > cap) {
       cap = (o + need + 2) * 2;
-      char *nb = realloc(out, cap);
+      char *nb = sp_xrealloc(out, cap);
       if (!nb) { free(out); return NULL; }
       out = nb;
     }
@@ -2483,34 +2785,25 @@ static unsigned bmt_loaded(void) {
   seen = n;
   return m;
 }
-static int bmt_has(const char *const *names, const unsigned short *flags, int n, const char *m, unsigned must, int pub) {
-  int lo = 0, hi = n;
-  while (lo < hi) {
-    int mid = lo + (hi - lo) / 2, c = strcmp(m, names[mid]);
-    if (!c) return !must || ((flags[mid] & must) && (!pub || (flags[mid] & BMT_PUBLIC)));
-    if (c < 0) hi = mid; else lo = mid + 1;
-  }
-  return 0;
-}
-/* Does t undefine m itself (sing_side: on its singleton class)? */
-static int bmt_undefines(const BuiltinMethodTable *t, const char *m, int sing_side) {
-  return sing_side ? bmt_has(t->sundef, NULL, t->nsundef, m, 0, 0) : bmt_has(t->undef, NULL, t->nundef, m, 0, 0);
-}
 /* Does an ancestor of t ahead of root (NULL: any) have m among its own instance methods (sing_side: singleton
    methods of a class); pub: only a public one counts. 1 it does (*who, when given, names it), -1 the lookup
    reaches an ancestor that undefines m first (it stops there), 0 neither */
 static int bmt_ancestors_have(const BuiltinMethodTable *t, const char *m, int sing_side, unsigned must, int pub, const char *root,
                               const char **who) {
+  const BuiltinMethodTable *const *ancs = bmt_anc_ptrs[t - BUILTIN_METHOD_TABLES];
+  unsigned nh = sp_strhash(m);
   for (int i = 0; i < t->nanc; i++) {
-    if (root && !strcmp(t->ancestors[i], root)) break;
-    const BuiltinMethodTable *a = bmt_find(t->ancestors[i]);
+    if (root && sp_streq(t->ancestors[i], root)) break;
+    const BuiltinMethodTable *a = ancs[i];
     if (!a || (must && !((t->aflags[i] & must) && (a->flags & must)))) continue;
     if (sing_side && a->module) continue;
-    if (sing_side ? bmt_has(a->sing, a->sflags, a->nsing, m, must, pub) : bmt_has(a->inst, a->iflags, a->ninst, m, must, pub)) {
+    const BmtMemSlot *s = bmt_mem_find(a, sing_side, m, nh);
+    if (!s) continue;
+    if (s->has && (!must || ((s->flags & must) && (!pub || (s->flags & BMT_PUBLIC))))) {
       if (who) *who = t->ancestors[i];
       return 1;
     }
-    if (bmt_undefines(a, m, sing_side)) return -1;
+    if (s->undef) return -1;
   }
   return 0;
 }
@@ -2519,11 +2812,13 @@ static int bmt_ancestors_have(const BuiltinMethodTable *t, const char *m, int si
    undefine on the way -1, neither 0 */
 static int bmt_singleton_chain(const BuiltinMethodTable *t, const char *m, unsigned must, const char **who) {
   if (!t->module) return bmt_ancestors_have(t, m, 1, must, 1, NULL, who);
-  if (bmt_has(t->sing, t->sflags, t->nsing, m, must, 1)) {
+  const BmtMemSlot *s = bmt_mem_find(t, 1, m, sp_strhash(m));
+  if (!s) return 0;
+  if (s->has && (!must || ((s->flags & must) && (s->flags & BMT_PUBLIC)))) {
     if (who) *who = t->name;
     return 1;
   }
-  return bmt_undefines(t, m, 1) ? -1 : 0;
+  return s->undef ? -1 : 0;
 }
 int builtin_method_answers(const char *cls, const char *name, int sg, int certain) {
   const BuiltinMethodTable *t = bmt_find(cls);
@@ -2550,6 +2845,13 @@ const char *builtin_singleton_owner(const char *cls, const char *name) {
   if (!t || !(t->flags & must)) return NULL;
   return bmt_singleton_chain(t, name, must, &who) > 0 ? who : NULL;
 }
+/* See builtin_names.h. */
+int builtin_singleton_undefines(const char *cls, const char *name) {
+  const BuiltinMethodTable *t = cls && name ? bmt_find(cls) : NULL;
+  unsigned must = bmt_loaded();
+  if (!t || t->module || !(t->flags & must)) return 0;
+  return bmt_singleton_chain(t, name, must, NULL) < 0;
+}
 
 /* Does an ancestor of builtin class cls ahead of root (NULL: any ancestor) own instance method m, of any
    visibility (a lookup finds a private builtin method first too), in a library the program has (none, or one
@@ -2563,6 +2865,42 @@ int builtin_answers_ahead_of(const char *cls, const char *m, const char *root) {
   for (int i = 0; !below && i < t->nanc; i++) below = !strcmp(t->ancestors[i], root);
   return below && bmt_ancestors_have(t, m, 0, must, 0, root, NULL) != 0;
 }
+/* See builtin_names.h. */
+int builtin_some_class_answers_ahead_of(const char *m, const char *root) {
+  if (!bmt_ht_built) bmt_tables_init();
+  size_t n = sizeof BUILTIN_METHOD_TABLES / sizeof *BUILTIN_METHOD_TABLES;
+  for (size_t i = 0; i < n; i++)
+    if (!BUILTIN_METHOD_TABLES[i].module && builtin_answers_ahead_of(BUILTIN_METHOD_TABLES[i].name, m, root)) return 1;
+  return 0;
+}
+/* See builtin_names.h. */
+int builtin_answering_classes_under(const char *m, const char *root, const char *base) {
+  if (!bmt_ht_built) bmt_tables_init();
+  size_t n = sizeof BUILTIN_METHOD_TABLES / sizeof *BUILTIN_METHOD_TABLES;
+  int any = 0;
+  for (size_t i = 0; i < n; i++) {
+    const BuiltinMethodTable *t = &BUILTIN_METHOD_TABLES[i];
+    if (t->module || !builtin_answers_ahead_of(t->name, m, root)) continue;
+    int under = 0;
+    for (int j = 0; j < t->nanc && !under; j++) under = !strcmp(t->ancestors[j], base);
+    if (!under) return 0;
+    any = 1;
+  }
+  return any;
+}
+/* See builtin_names.h. */
+int builtin_answers_first_ahead_of(const char *cls, const char *m, const char *root) {
+  if (!builtin_answers_ahead_of(cls, m, root)) return 0;
+  /* (a superclass with a class row of its own that answers too lists the subtree; one with none, Random's
+     Random::Base, leaves it to cls) */
+  const BuiltinMethodTable *t = bmt_find(cls);
+  for (int i = 1; t && i < t->nanc; i++) {
+    const BuiltinMethodTable *a = bmt_find(t->ancestors[i]);
+    int slot = a && !a->module ? builtin_core_class_slot(a->name) : -1;
+    if (slot >= 0 && (builtin_class_at(slot)->flags & BC_CLASS) && builtin_answers_ahead_of(a->name, m, root)) return 0;
+  }
+  return 1;
+}
 /* The class or module of CRuby's tables whose instance method m a `super` reaches from a program class under
    builtin class root: the first ancestor of root's table with m (any visibility, in a library the program has),
    by its table name; NULL for none, and where an ancestor with no table of its own lies ahead (StringIO's
@@ -2574,13 +2912,17 @@ const char *builtin_super_owner(const char *root, const char *m, int after_root)
   const BuiltinMethodTable *t = bmt_find(root);
   unsigned must = bmt_loaded();
   if (!t || !m || !(t->flags & must)) return NULL;
+  const BuiltinMethodTable *const *ancs = bmt_anc_ptrs[t - BUILTIN_METHOD_TABLES];
+  unsigned nh = sp_strhash(m);
   for (int i = after_root ? 1 : 0; i < t->nanc; i++) {
     if (!(t->aflags[i] & must)) continue;   /* (a library the program has not required) */
-    const BuiltinMethodTable *a = bmt_find(t->ancestors[i]);
+    const BuiltinMethodTable *a = ancs[i];
     if (!a) return NULL;
     if (!(a->flags & must)) continue;
-    if (bmt_has(a->inst, a->iflags, a->ninst, m, must, 0)) return a->name;
-    if (bmt_undefines(a, m, 0)) return NULL;
+    const BmtMemSlot *s = bmt_mem_find(a, 0, m, nh);
+    if (!s) continue;
+    if (s->has && (!must || (s->flags & must))) return a->name;
+    if (s->undef) return NULL;
   }
   return NULL;
 }
@@ -2610,8 +2952,9 @@ const char *builtin_ancestor_at(const char *cls, int i) {
   if (!t || !(t->flags & must)) return NULL;
   int k = 0, j = i;
   if (bmt_walk.t == t && bmt_walk.must == must && i > bmt_walk.i) k = bmt_walk.k + 1, j = i - bmt_walk.i - 1;
+  const BuiltinMethodTable *const *ancs = bmt_anc_ptrs[t - BUILTIN_METHOD_TABLES];
   for (; k < t->nanc; k++) {
-    const BuiltinMethodTable *a = bmt_find(t->ancestors[k]);
+    const BuiltinMethodTable *a = ancs[k];
     if (!a || !((t->aflags[k] & must) && (a->flags & must))) continue;
     if (j-- == 0) {
       bmt_walk.t = t, bmt_walk.must = must, bmt_walk.i = i, bmt_walk.k = k;
@@ -2624,7 +2967,9 @@ const char *builtin_ancestor_at(const char *cls, int i) {
 int builtin_owns_instance_method(const char *cls, const char *m) {
   const BuiltinMethodTable *t = bmt_find(cls);
   unsigned must = bmt_loaded();
-  return t && m && (t->flags & must) && bmt_has(t->inst, t->iflags, t->ninst, m, must, 0);
+  if (!t || !m || !(t->flags & must)) return 0;
+  const BmtMemSlot *s = bmt_mem_find(t, 0, m, sp_strhash(m));
+  return s && s->has && (!must || (s->flags & must));
 }
 /* does the builtin class with run-time id `id` (-105 for Hash), or a builtin class above it and below Object,
    answer m? A program's class under it (`class MyH < Hash`) answers m by that method before a top-level def */
@@ -2651,9 +2996,92 @@ int builtin_core_is_a(int k, int anc) {
   const char *kn = core_class_name(k), *an = core_class_name(anc);
   const BuiltinMethodTable *t = kn ? bmt_find(kn) : NULL;
   if (!t || !an) return 1;
+  const BuiltinMethodTable *at = bmt_find(an);
+  const char *ac = (at && at->nanc > 0 && at->ancestors[0]) ? at->ancestors[0] : an;
   for (int i = 0; i < t->nanc; i++)
-    if (!strcmp(t->ancestors[i], an)) return 1;
+    if (!strcmp(t->ancestors[i], an) || !strcmp(t->ancestors[i], ac)) return 1;
   return 0;
+}
+
+int builtin_core_is_module(int core) {
+  if (core == CORE_CLASS_REOPEN) return 1;
+  const BuiltinClass *r = builtin_class_at(core);
+  return r ? (r->flags & BC_MODULE) != 0 : 0;
+}
+
+static short core_parent_cache[CORE_N];
+static short core_enclosing_cache[CORE_N];
+static int core_hier_ready;
+
+static void builtin_core_hier_init(void) {
+  if (core_hier_ready) return;
+  for (int k = 0; k < CORE_N; k++) {
+    core_parent_cache[k] = -1;
+    core_enclosing_cache[k] = -1;
+    const char *kn = core_class_name(k);
+    if (!kn) continue;
+    /* Enclosing namespace from qualified builtin name (e.g. Enumerator::Lazy -> Enumerator). */
+    const char *sep = NULL;
+    for (const char *p = strstr(kn, "::"); p; p = strstr(p + 2, "::")) sep = p;
+    if (sep && (size_t)(sep - kn) < 128) {
+      char pref[128];
+      size_t pl = (size_t)(sep - kn);
+      memcpy(pref, kn, pl);
+      pref[pl] = 0;
+      int enc = builtin_core_class_slot(pref);
+      if (enc >= 0) core_enclosing_cache[k] = (short)enc;
+    }
+    if (k == CORE_BASIC_OBJECT || builtin_core_is_module(k)) continue;
+    const BuiltinMethodTable *t = bmt_find(kn);
+    int saw_direct_class = 0;
+    if (t) {
+      for (int i = 1; i < t->nanc; i++) {
+        const char *anm = t->ancestors[i];
+        int anc = builtin_core_class_slot(anm);
+        if (anc == k) continue;
+        if (anc >= 0 && builtin_core_is_module(anc)) continue;
+        if (anc < 0 && is_builtin_module_name(anm)) continue;
+        /* First non-module ancestor is the direct superclass; do not skip past
+           an unslotted direct class (e.g. Errno::EAGAIN) to a grandparent. */
+        saw_direct_class = 1;
+        if (anc >= 0) core_parent_cache[k] = (short)anc;
+        break;
+      }
+    }
+    if (core_parent_cache[k] < 0 && !saw_direct_class) {
+      const BuiltinClass *r = builtin_class_at(k);
+      if (r && (r->flags & BC_EXCEPTION)) core_parent_cache[k] = (short)(k == CORE_EXCEPTION ? CORE_OBJECT : CORE_STANDARDERROR);
+      else core_parent_cache[k] = (short)(k == CORE_OBJECT ? CORE_BASIC_OBJECT : CORE_OBJECT);
+    }
+  }
+  core_hier_ready = 1;
+}
+
+int builtin_core_parent(int core) {
+  if (core < 0 || core >= CORE_N) return -1;
+  builtin_core_hier_init();
+  return core_parent_cache[core];
+}
+
+int builtin_core_enclosing(int core) {
+  if (core < 0 || core >= CORE_N) return -1;
+  builtin_core_hier_init();
+  return core_enclosing_cache[core];
+}
+
+const char *builtin_enumerator_flag_field(const char *cls) {
+  if (!cls) return NULL;
+  if (strcmp(cls, "Enumerator::Chain") == 0) return "is_chain";
+  if (strcmp(cls, "Enumerator::Product") == 0) return "is_product";
+  return NULL;
+}
+
+int is_forwardable_mod_name(const char *n) {
+  return n && (strcmp(n, "Forwardable") == 0 || strcmp(n, "SingleForwardable") == 0);
+}
+
+int is_forwardable_reserved_name(const char *n) {
+  return n && (strcmp(n, "__id__") == 0 || strcmp(n, "__send__") == 0);
 }
 
 /* The builtins whose keyword hash is one more positional, from CRuby's own
@@ -2796,6 +3224,122 @@ static const struct { const char *cls, *m; } self_fact_rows[] = {
 #undef BALC
 #undef BALK
 #undef BAP
+
+/* O(1) hash tables over self_fact_rows (every (class, name) pair in
+   builtin_arity.inc: BAI, BAM, BAS), built once on first lookup. */
+static int *bi_names_ht = NULL;
+static unsigned bi_names_mask = 0;
+static SpStrSet bi_mname_set, bi_below_set;
+static int bi_names_ready = 0;
+
+static void bi_names_init(void) {
+  if (bi_names_ready) return;
+  size_t n = sizeof self_fact_rows / sizeof self_fact_rows[0];
+  size_t cap = 16; while (cap < n * 4) cap <<= 1;
+  bi_names_ht = sp_xmalloc(cap * sizeof(int));
+  memset(bi_names_ht, -1, cap * sizeof(int));
+  bi_names_mask = (unsigned)(cap - 1);
+  for (size_t i = 0; i < n; i++) {
+    const char *k = self_fact_rows[i].cls, *m = self_fact_rows[i].m;
+    unsigned h = (sp_strhash(k) ^ (sp_strhash(m) * 2654435761u)) & bi_names_mask;
+    while (bi_names_ht[h] >= 0) {
+      int j = bi_names_ht[h];
+      if (sp_streq(self_fact_rows[j].cls, k) && sp_streq(self_fact_rows[j].m, m)) break;
+      h = (h + 1) & bi_names_mask;
+    }
+    if (bi_names_ht[h] < 0) bi_names_ht[h] = (int)i;
+    sp_strset_add_ref(&bi_mname_set, m, (int)cap);
+    if (!sp_streq(k, "Object") && !sp_streq(k, "Kernel") && !sp_streq(k, "BasicObject"))
+      sp_strset_add_ref(&bi_below_set, m, (int)cap);
+  }
+  bi_names_ready = 1;
+}
+
+int builtin_instance_method_known(const char *cls, const char *m) {
+  if (!cls || !m) return 0;
+  if (!bi_names_ready) bi_names_init();
+  unsigned h = (sp_strhash(cls) ^ (sp_strhash(m) * 2654435761u)) & bi_names_mask;
+  for (int i; (i = bi_names_ht[h]) >= 0; h = (h + 1) & bi_names_mask)
+    if (sp_streq(self_fact_rows[i].cls, cls) && sp_streq(self_fact_rows[i].m, m)) return 1;
+  return 0;
+}
+/* Does any builtin class have an instance method of this name? */
+int builtin_instance_name_known(const char *m) {
+  if (!m) return 0;
+  if (!bi_names_ready) bi_names_init();
+  return sp_strset_has(&bi_mname_set, m);
+}
+/* does a builtin class below Object (Integer, String, Array, ...) answer m?
+   A lookup reaches its method before a top-level def, which is Object's */
+int builtin_name_below_object(const char *m) {
+  if (!m) return 0;
+  if (!bi_names_ready) bi_names_init();
+  return sp_strset_has(&bi_below_set, m);
+}
+
+/* Method#parameters of the builtins, by the class or module that defines
+   each (BAP: CRuby's instance_method(m).parameters) */
+#define BAI(...)
+#define BAM(...)
+#define BAS(...)
+#define BAC(...)
+#define BAK(...)
+#define BACK(...)
+#define BAKT(...)
+#define BAL(...)
+#define BALC(...)
+#define BALK(...)
+#define BAP(c,m,p,cside) {c,m,p,cside},
+static const struct { const char *owner, *m, *params; int cside; } sp_builtin_params_tbl[] = {
+#include "builtin_arity.inc"
+  {NULL, NULL, NULL, 0}
+};
+#undef BAI
+#undef BAM
+#undef BAS
+#undef BAC
+#undef BAK
+#undef BACK
+#undef BAKT
+#undef BAL
+#undef BALC
+#undef BALK
+#undef BAP
+/* The parameters CRuby lists for owner's instance method m, as
+   sp_BoundMethod.params carries them ("kind[:name]" entries separated by
+   spaces); NULL where the facts have none. *in_c (when given) is set to
+   whether CRuby writes the method in C. */
+const char *builtin_method_params(const char *owner, const char *m, int *in_c) {
+  for (int i = 0; owner && m && sp_builtin_params_tbl[i].owner; i++)
+    if (sp_streq(sp_builtin_params_tbl[i].owner, owner) && sp_streq(sp_builtin_params_tbl[i].m, m)) {
+      if (in_c) *in_c = sp_builtin_params_tbl[i].cside;
+      return sp_builtin_params_tbl[i].params;
+    }
+  return NULL;
+}
+/* See builtin_names.h: a "key" or "keyrest" entry among the parameters; a method the facts do not list takes none known. */
+int builtin_method_takes_keywords(const char *owner, const char *m) {
+  const char *ps = builtin_method_params(owner, m, NULL);
+  for (const char *e = ps; e && *e; e = strchr(e, ' ') ? strchr(e, ' ') + 1 : NULL)
+    if (!strncmp(e, "key", 3)) return 1;   /* (key:name, keyrest:name) */
+  return 0;
+}
+/* See builtin_names.h. */
+int builtin_method_hands_keywords(const char *owner, const char *m) {
+  return builtin_method_takes_keywords(owner, m) || is_send_family(m);
+}
+/* See builtin_names.h. */
+int builtin_method_plain_params(const char *owner, const char *m, int *req, int *rest) {
+  const char *ps = builtin_method_params(owner, m, NULL);
+  if (!ps) return 0;
+  *req = *rest = 0;
+  for (const char *e = ps; *e; e = strchr(e, ' ') ? strchr(e, ' ') + 1 : "") {
+    if (!strncmp(e, "req", 3) && (e[3] == ' ' || e[3] == ':' || !e[3])) ++*req;
+    else if (!strncmp(e, "rest", 4) && (e[4] == ' ' || e[4] == ':' || !e[4]) && !*rest) *rest = 1;
+    else return 0;
+  }
+  return 1;
+}
 /* Does Spinel have values of table class k: a builtin class row, a synthetic slot, or a class the arity facts
    list (StringScanner, Set, StringIO)? */
 static int bmt_held(const char *k) {
@@ -2863,7 +3407,10 @@ int is_class_name_name(const char *n) { return n && sp_streq(n, "name"); }
 
 int is_alias_method_name(const char *n) { return n && sp_streq(n, "alias_method"); }
 
+const char EXTEND_NAME[] = "extend";
 const char DEFINE_METHOD_NAME[] = "define_method";
+const char RT_BODY_METHOD_NAME[] = "__spinel_rt_body";
+const char ORPHANED_CALL_NAME[] = "__orphaned__";
 int is_define_method_name(const char *n) {
   return n && sp_streq(n, DEFINE_METHOD_NAME);
 }
@@ -2920,12 +3467,6 @@ int is_method_presence_name_query(const char *n) {
 int is_undef_method_name(const char *n) { return n && sp_streq(n, "undef_method"); }
 int is_remove_method_name(const char *n) { return n && sp_streq(n, "remove_method"); }
 
-/* node types with no NodeKind of their own, as nt_type spells them */
-int is_arguments_node_type(const char *t) { return t && sp_streq(t, "ArgumentsNode"); }
-
-int is_when_node_type(const char *t) { return t && sp_streq(t, "WhenNode"); }
-
-
 /* The encoding `Encoding::<nm>` names, or NULL. CRuby defines a constant
    for every encoding name and alias with `-` and `.` as `_`, as written and
    upcased (Encoding::Shift_JIS, Encoding::ISO_8859_1,
@@ -2964,8 +3505,6 @@ int strh_op(const char *n, int argc, int block) {
 
 
 
-int is_pop_name(const char *n) { return n && sp_streq(n, "pop"); }
-
 int is_mul_op(const char *n) { return n && sp_streq(n, "*"); }
 
 int is_pow_op(const char *n) { return n && sp_streq(n, "**"); }
@@ -2987,6 +3526,11 @@ int is_cover_name(const char *n) { return n && sp_streq(n, "cover?"); }
 int is_flatten_name(const char *n) { return n && sp_streq(n, "flatten"); }
 
 int is_hash_name(const char *n) { return n && sp_streq(n, "hash"); }
+int is_object_id_name(const char *n) { return n && (sp_streq(n, "object_id") || sp_streq(n, "__id__")); }
+int is_identity_value_name(const char *n) { return is_hash_name(n) || is_object_id_name(n); }
+int builtin_call_reads_identity(const char *n) {
+  return n && (is_class_compare(n) || is_case_eq(n) || is_identity_value_name(n));
+}
 
 int is_puts_name(const char *n) { return n && sp_streq(n, "puts"); }
 
@@ -2999,6 +3543,7 @@ int is_intersect_name(const char *n) { return n && sp_streq(n, "intersect?"); }
 int is_compare_by_identity_name(const char *n) { return n && sp_streq(n, "compare_by_identity"); }
 
 int is_spaceship_name(const char *n) { return n && sp_streq(n, "<=>"); }
+int is_object_hook_name(const char *n) { return is_hash_name(n) || (n && sp_streq(n, "eql?")) || is_spaceship_name(n); }
 
 
 /* File::Stat's predicates, which the TY_IO arms answer for the handle a stat
@@ -3048,6 +3593,8 @@ static const char *const lr_walk_sources[] = { "each", "cycle", "new", NULL };
 static const LowerRow lower_rows[] = {
   /* system(cmd, ..., out: File::NULL): CRuby's spawn-and-wait, with options */
   { LR_SYSTEM_OPTIONS, "system", LR_RECV_NONE, NULL, NULL, NULL, 2, -1, LR_NO_BLOCK | LR_KWHASH, 0, 0, 0,
+    "__sp_system_spawn", "builtins/system_spawn" },
+  { LR_SYSTEM_OPTIONS, "system", LR_RECV_CONST, "Kernel", NULL, NULL, 2, -1, LR_NO_BLOCK | LR_KWHASH, 0, 0, 0,
     "__sp_system_spawn", "builtins/system_spawn" },
   /* IO.popen(cmd) { |io| ... }: read through a pipe, the child reaped */
   { LR_POPEN_BLOCK, "popen", LR_RECV_CONST, "IO", NULL, NULL, 0, -1, LR_BLOCK, 0, 0, 0,
@@ -3107,8 +3654,9 @@ static const LowerRow lower_rows[] = {
   /* Array#index with a block and no argument is find_index */
   { LR_INDEX_BLOCK, "index", LR_RECV_SOME, NULL, NULL, NULL, 0, 0, LR_BLOCK | LR_NO_ARGS, 0, 0, 0,
     "find_index", "builtins/enumerable" },
-  /* a stored Enumerator's with_object(memo) { } is each_with_object */
-  { LR_WITH_OBJECT, "with_object", LR_RECV_SOME, NULL, NULL, NULL, 1, 1, LR_BLOCK, 0, 0, 0,
+  /* a stored Enumerator's with_object(memo), with a block or without one,
+     is each_with_object */
+  { LR_WITH_OBJECT, "with_object", LR_RECV_SOME, NULL, NULL, NULL, 1, 1, 0, 0, 0, 0,
     "each_with_object", "builtins/enumerable" },
   /* to_set is Set.new(recv.to_a) */
   { LR_TO_SET, "to_set", LR_RECV_SOME, NULL, NULL, NULL, 0, 0, 0, 0, 0, 0, "Set", "set" },
@@ -3136,32 +3684,6 @@ static const PackageFact package_facts[] = { SP_PACKAGE_FACTS(SP_PACKAGE_FACT_RO
 #undef SP_PACKAGE_FACT_ROW
 const PackageFact *package_fact_at(int i) {
   return i >= 0 && i < (int)(sizeof package_facts / sizeof package_facts[0]) ? &package_facts[i] : NULL;
-}
-/* The place of boot package `feature` ("set") among the packages CRuby has
-   loaded at boot, in the order the facts list them (the order they load in),
-   or -1 when a require of it is not one. */
-int boot_package_rank(const char *feature) {
-  const PackageFact *pf;
-  int rank = 0;
-  for (int i = 0; feature && (pf = package_fact_at(i)) != NULL; i++) {
-    if (!pf->boot) continue;
-    if (sp_streq(pf->feature, feature)) return rank;
-    rank++;
-  }
-  return -1;
-}
-/* The same for a package's file, the `len` bytes of `path` (".../set/set.rb") */
-int boot_package_rank_of_path(const char *path, size_t len) {
-  const PackageFact *pf;
-  int rank = 0;
-  for (int i = 0; path && (pf = package_fact_at(i)) != NULL; i++) {
-    if (!pf->boot) continue;
-    char tail[256];
-    int tl = snprintf(tail, sizeof tail, "/%s/%s.rb", pf->package, pf->feature);
-    if (tl > 0 && (size_t)tl <= len && !strncmp(path + len - (size_t)tl, tail, (size_t)tl)) return rank;
-    rank++;
-  }
-  return -1;
 }
 
 /* One table for the builtin class/module/exception names. These four
@@ -3231,7 +3753,7 @@ int core_reopen_calls_proc_form(int core) {
 int core_of_type(TyKind t) {
   if (t == TY_INT || t == TY_BIGINT) return CORE_INTEGER;
   if (t == TY_FLOAT) return CORE_FLOAT;
-  if (t == TY_STRING || t == TY_STRBUF) return CORE_STRING;
+  if (ty_is_string(t)) return CORE_STRING;
   if (t == TY_SYMBOL) return CORE_SYMBOL;
   if (t == TY_RANGE || t == TY_FLOAT_RANGE || t == TY_STR_RANGE || t == TY_TIME_RANGE || t == TY_OBJ_RANGE) return CORE_RANGE;
   if (t == TY_TIME) return CORE_TIME;
@@ -3262,9 +3784,6 @@ const char *core_class_name(int k) {
   case CORE_STRINGIO: return "StringIO";
   case CORE_SET: return "Set";
   case CORE_CLASS_REOPEN: return CLASS_REOPEN_NAME;
-  case CORE_FILETEST: return "FileTest";
-  case CORE_ERRNO: return "Errno";
-  case CORE_WARNING: return "Warning";
   default: return NULL;
   }
 }
@@ -3349,11 +3868,19 @@ int is_method_naming_call(const char *n) {
 int is_attr_name(const char *n) {
   return n && (sp_streq(n, "attr") || is_attr_reader_family(n) || is_attr_writer_family(n));
 }
+/* Whether Spinel's class-body `attribute` and `attributes` declare
+   accessors: not in a program that defines a method of either name, whose
+   own method a class-body call runs, as in CRuby (Module has neither). */
+static int g_attr_synonyms_on = 1;
+void attr_synonyms_set(int on) { g_attr_synonyms_on = on; }
+static int is_attr_synonym(const char *n) {
+  return g_attr_synonyms_on && (sp_streq(n, "attribute") || sp_streq(n, "attributes"));
+}
 int is_attr_decl_reader(const char *n) {
-  return n && (sp_streq(n, "attr") || is_attr_reader_family(n) || sp_streq(n, "attribute") || sp_streq(n, "attributes"));
+  return n && (sp_streq(n, "attr") || is_attr_reader_family(n) || is_attr_synonym(n));
 }
 int is_attr_decl_writer(const char *n) {
-  return n && (is_attr_writer_family(n) || sp_streq(n, "attribute") || sp_streq(n, "attributes"));
+  return n && (is_attr_writer_family(n) || is_attr_synonym(n));
 }
 /* A call that may declare a writer: the writer declarations, and `attr`
    (whose `attr :x, true` form is one) */
@@ -3375,7 +3902,13 @@ int is_refine_name(const char *n) { return n && sp_streq(n, "refine"); }
 /* The compiler's own enumerable helpers, which a receiverless call names the way
    a Kernel function is named */
 int is_enum_helper_name(const char *n) {
-  return n && (sp_streq(n, "__enum_pairs") || sp_streq(n, "__enum_count_int"));
+  return n && (sp_streq(n, "__enum_pairs") || sp_streq(n, "__enum_count_int") || sp_streq(n, "__enum_named"));
+}
+int is_enum_item_helper(const char *n) { return n && sp_streq(n, "__enum_item"); }
+/* The receiverless calls the compiler writes for itself and codegen emits by name (no Kernel row holds them) */
+int is_codegen_intrinsic_name(const char *n) {
+  return is_enum_helper_name(n) || (n && (sp_streq(n, "__exc_class") || sp_streq(n, "__rself_bound") ||
+                                       sp_streq(n, "__enum_chain") || sp_streq(n, "__enum_chain_of")));
 }
 /* The calls by which a method body changes what the load record holds:
    ones that define, undefine or set methods, constants or variables, mix
@@ -3399,10 +3932,12 @@ int is_cvar_write_name(const char *n) { return n && (sp_streq(n, "class_variable
 int is_cvar_set_name(const char *n) { return n && sp_streq(n, "class_variable_set"); }
 int is_cvar_get_name(const char *n) { return n && sp_streq(n, "class_variable_get"); }
 int is_cvar_defined_name(const char *n) { return n && sp_streq(n, "class_variable_defined?"); }
+int is_cvar_remove_name(const char *n) { return n && sp_streq(n, "remove_class_variable"); }
 /* class_variable_get class_variable_set class_variable_defined?: the
    reflection on one class variable of self's class, by its name */
 int is_cvar_reflection_name(const char *n) {
-  static const char *const names[] = { "class_variable_get", "class_variable_set", "class_variable_defined?", NULL };
+  static const char *const names[] = { "class_variable_get", "class_variable_set", "class_variable_defined?",
+                                       "remove_class_variable", NULL };
   return n && builtin_name_in(n, names);
 }
 int is_hook_protocol_name(const char *n) {
@@ -3432,6 +3967,12 @@ int synth_stands_for(const char *name, int i, const char **proto) {
   if (sp_streq(name, "__noarg to_s")) stands = i == 0 ? "to_s" : NULL;
   else if (sp_streq(name, "__noarg inspect")) stands = i == 0 ? "inspect" : NULL;
   else if (sp_streq(name, "__enum_to_a")) stands = i == 0 ? "each" : i == 1 ? "to_a" : i == 2 ? "deconstruct" : NULL;
+  /* the generator over #each (synth_to_enum_generators): the boxed
+     receiver's first, take, include?, lazy, blockless windows and
+     each_with_index, and find_index run it (sp_obj_each_gen) */
+  else if (sp_streq(name, "__to_enum_each"))
+    stands = i == 0 ? "first" : i == 1 ? "take" : i == 2 ? "include?" : i == 3 ? "member?" : i == 4 ? "lazy" :
+             i == 5 ? "each_slice" : i == 6 ? "each_cons" : i == 7 ? "each_with_index" : i == 8 ? "find_index" : NULL;
   if (stands && proto) *proto = stands;
   return stands != NULL;
 }
@@ -3524,6 +4065,16 @@ int kernel_private_method(const char *name) {
 #undef X
   return 0;
 }
+/* ...the i-th of them, NULL past the last */
+const char *kernel_private_method_at(int i) {
+  static const char *const names[] = {
+#define X(n) n,
+    SP_KERNEL_PRIVATE(X)
+#undef X
+    NULL
+  };
+  return i >= 0 && i < (int)(sizeof names / sizeof *names) ? names[i] : NULL;
+}
 
 int is_block_value_dropped_iter(const char *n) {
   return is_block_loop_method(n) || is_each_walk(n) || is_each_window(n) || is_str_each_iter(n) ||
@@ -3602,4 +4153,192 @@ int class_object_builtin_responds(const char *qm, int is_module, int exc, int re
      the way its instances answer theirs (#3482), before a program's def of
      one as after it, an anonymous `Struct.new(...)` too */
   return record && is_record_class_cmethod(qm, record == 2);
+}
+
+/* CRuby's own instance methods of each core class and module with their
+   visibility, the ones it undefines (CORE_VIS_UNDEF: Complex#floor, which
+   CRuby's lookup stops at with no method), and its ancestors
+   (core_class_methods.inc, written by tools/gen_method_names.rb) */
+enum { CORE_VIS_UNDEF = 8 };
+#define CCM(k, m, v) { k, m, v },
+#define CCU(k, m) { k, m, CORE_VIS_UNDEF },
+#define CCA(k, a)
+static const struct { const char *cls, *m; int vis; } core_cls_methods[] = {
+#include "core_class_methods.inc"
+  { NULL, NULL, 0 }
+};
+#undef CCM
+#undef CCU
+#undef CCA
+#define CCM(k, m, v)
+#define CCU(k, m)
+#define CCA(k, a) { k, a },
+static const struct { const char *cls, *anc; } core_cls_ancestors[] = {
+#include "core_class_methods.inc"
+  { NULL, NULL }
+};
+#undef CCM
+#undef CCU
+#undef CCA
+
+/* Open-addressing hash tables built once over the static core_cls_methods and
+   core_cls_ancestors tables so core_own_vis, core_class_ancestors, and
+   core_method_name_any run in O(1) instead of scanning thousands of rows. */
+static int *core_vis_ht = NULL;
+static unsigned core_vis_mask = 0;
+static int *core_anc_ht = NULL;
+static unsigned core_anc_mask = 0;
+static const char **core_mname_ht = NULL;
+static unsigned core_mname_mask = 0;
+static int core_tables_ready = 0;
+
+static inline unsigned core_hash_n(const char *s, size_t n) {
+  return sp_strnhash(s, (unsigned)n);
+}
+
+static void core_tables_init(void) {
+  if (core_tables_ready) return;
+  size_t nm = 0, na = 0;
+  while (core_cls_methods[nm].cls) nm++;
+  while (core_cls_ancestors[na].cls) na++;
+  size_t vcap = 16; while (vcap < nm * 4) vcap <<= 1;
+  size_t acap = 16; while (acap < na * 4) acap <<= 1;
+  size_t mcap = 16; while (mcap < nm * 4) mcap <<= 1;
+  core_vis_ht = sp_xmalloc(vcap * sizeof(int));
+  core_anc_ht = sp_xmalloc(acap * sizeof(int));
+  core_mname_ht = sp_xcalloc(mcap, sizeof(const char *));
+  memset(core_vis_ht, -1, vcap * sizeof(int));
+  memset(core_anc_ht, -1, acap * sizeof(int));
+  core_vis_mask = (unsigned)(vcap - 1);
+  core_anc_mask = (unsigned)(acap - 1);
+  core_mname_mask = (unsigned)(mcap - 1);
+  for (size_t i = 0; i < nm; i++) {
+    const char *c = core_cls_methods[i].cls, *m = core_cls_methods[i].m;
+    unsigned h = (core_hash_n(c, strlen(c)) ^ (sp_strhash(m) * 2654435761u)) & core_vis_mask;
+    while (core_vis_ht[h] >= 0) {
+      int k = core_vis_ht[h];
+      if (sp_streq(core_cls_methods[k].m, m) && sp_streq(core_cls_methods[k].cls, c)) break;
+      h = (h + 1) & core_vis_mask;
+    }
+    if (core_vis_ht[h] < 0) core_vis_ht[h] = (int)i;
+    if (core_cls_methods[i].vis != CORE_VIS_UNDEF) {
+      unsigned mh = sp_strhash(m) & core_mname_mask;
+      while (core_mname_ht[mh] && !sp_streq(core_mname_ht[mh], m)) mh = (mh + 1) & core_mname_mask;
+      if (!core_mname_ht[mh]) core_mname_ht[mh] = m;
+    }
+  }
+  for (size_t i = 0; i < na; i++) {
+    const char *c = core_cls_ancestors[i].cls;
+    unsigned h = sp_strhash(c) & core_anc_mask;
+    while (core_anc_ht[h] >= 0) {
+      if (sp_streq(core_cls_ancestors[core_anc_ht[h]].cls, c)) break;
+      h = (h + 1) & core_anc_mask;
+    }
+    if (core_anc_ht[h] < 0) core_anc_ht[h] = (int)i;
+  }
+  core_tables_ready = 1;
+}
+
+static int core_own_vis(const char *cls, size_t cl, const char *m, const char **owner) {
+  if (!cls || !m) return 0;
+  if (!core_tables_ready) core_tables_init();
+  unsigned h = (core_hash_n(cls, cl) ^ (sp_strhash(m) * 2654435761u)) & core_vis_mask;
+  for (int i; (i = core_vis_ht[h]) >= 0; h = (h + 1) & core_vis_mask) {
+    if (core_cls_methods[i].m[0] == m[0] && sp_streq(core_cls_methods[i].m, m) &&
+        !strncmp(core_cls_methods[i].cls, cls, cl) && !core_cls_methods[i].cls[cl]) {
+      if (owner && core_cls_methods[i].vis != CORE_VIS_UNDEF) *owner = core_cls_methods[i].cls;
+      return core_cls_methods[i].vis;
+    }
+  }
+  return 0;
+}
+
+/* CRuby's ancestors of core class or module `cls`, nearest first and
+   separated by spaces, or NULL where the table does not hold it */
+const char *core_class_ancestors(const char *cls) {
+  if (!cls) return NULL;
+  if (!core_tables_ready) core_tables_init();
+  unsigned h = sp_strhash(cls) & core_anc_mask;
+  for (int i; (i = core_anc_ht[h]) >= 0; h = (h + 1) & core_anc_mask)
+    if (sp_streq(core_cls_ancestors[i].cls, cls)) return core_cls_ancestors[i].anc;
+  return NULL;
+}
+
+/* The ancestor at p in a core_class_ancestors list: its length in *len, and
+   the next one, NULL after the last (core_method_vis, cu_name_absent) */
+const char *core_ancestor_step(const char *p, size_t *len) {
+  const char *e = strchr(p, ' ');
+  *len = e ? (size_t)(e - p) : strlen(p);
+  return e ? e + 1 : NULL;
+}
+
+/* Is name a member of this space-separated list of core ancestors? */
+int core_ancestry_contains(const char *ancestors, const char *name) {
+  if (!name) return 0;
+  size_t len = strlen(name);
+  for (const char *p = ancestors; p && *p;) {
+    size_t n;
+    const char *next = core_ancestor_step(p, &n);
+    if (n == len && strncmp(p, name, n) == 0) return 1;
+    p = next;
+  }
+  return 0;
+}
+
+/* Calls f(ud, m, vis) for each instance method core class or module `cls`
+   (its first `cl` bytes) defines itself, in the table's order */
+void core_own_methods_each(const char *cls, size_t cl, void (*f)(void *, const char *, int), void *ud) {
+  for (int i = 0; core_cls_methods[i].cls; i++)
+    if (strlen(core_cls_methods[i].cls) == cl && !strncmp(core_cls_methods[i].cls, cls, cl) &&
+        core_cls_methods[i].vis != CORE_VIS_UNDEF)
+      f(ud, core_cls_methods[i].m, core_cls_methods[i].vis);
+}
+
+/* Is `m` an instance method, of any visibility, of some core class or
+   module in CRuby? */
+int core_method_name_any(const char *m) {
+  if (!m) return 0;
+  if (!core_tables_ready) core_tables_init();
+  unsigned mh = sp_strhash(m) & core_mname_mask;
+  while (core_mname_ht[mh]) {
+    if (sp_streq(core_mname_ht[mh], m)) return 1;
+    mh = (mh + 1) & core_mname_mask;
+  }
+  return 0;
+}
+
+/* The visibility (1 public, 2 protected, 4 private) of instance method `m`
+   of core class or module `cls` in CRuby, through its ancestors with
+   `inherit` (only those above `cls` with 2, where its `super` looks); 0
+   where it has none (an ancestor that undefines it ends the lookup there),
+   -1 where the table does not hold `cls`. `owner`, when given, is set to
+   the class or module that defines it. */
+int core_method_vis(const char *cls, const char *m, int inherit, const char **owner) {
+  const char *anc = core_class_ancestors(cls);
+  if (!anc) return -1;
+  if (!inherit) {
+    int v = core_own_vis(cls, strlen(cls), m, owner);
+    return v == CORE_VIS_UNDEF ? 0 : v;
+  }
+  size_t l;
+  for (const char *p = *anc ? anc : NULL, *nx; p; p = nx) {
+    nx = core_ancestor_step(p, &l);
+    int v = inherit == 2 && p == anc ? 0 : core_own_vis(p, l, m, owner);
+    if (v) return v == CORE_VIS_UNDEF ? 0 : v;
+  }
+  return 0;
+}
+
+/* The SP_VIS_* of a core_method_vis bit (1 public, 2 protected, 4
+   private); -1 for none (0 or -1) */
+int core_vis_of_bit(int bit) {
+  return bit == 4 ? SP_VIS_PRIVATE : bit == 2 ? SP_VIS_PROTECTED : bit == 1 ? SP_VIS_PUBLIC : -1;
+}
+/* ...and core_method_vis's bit of SP_VIS_* vis; -1 for none */
+int core_bit_of_vis(int vis) {
+  return vis == SP_VIS_PRIVATE ? 4 : vis == SP_VIS_PROTECTED ? 2 : vis == SP_VIS_PUBLIC ? 1 : -1;
+}
+
+int core_method_undefined(const char *cls, const char *m) {
+  return cls && m && core_own_vis(cls, strlen(cls), m, NULL) == CORE_VIS_UNDEF;
 }

@@ -9,11 +9,21 @@
 #ifndef SP_IO_H
 #define SP_IO_H
 
+#include <errno.h>
 #include <stdio.h>
-#if !defined(__APPLE__) && !defined(__GLIBC__)
+#if !defined(__APPLE__) && !defined(__GLIBC__) && !defined(__FreeBSD__) && !defined(__NetBSD__)
 #include <stdio_ext.h>  /* musl __freadahead: pending stdio read-buffer bytes */
 #endif
 #include "sp_types.h"   /* sp_int, sp_bool */
+
+/* A toolchain with no OS (a bare-metal newlib one) has no O_NONBLOCK stdout
+   and no poll: bare puts / print / p stay on stdio, as -DSP_NO_NONBLOCK_STDOUT
+   asks (docs/baremetal-exceptions.md). Here, so the program's C
+   (lib/spinel_rt.h) and the runtime's sp_io.c read the same answer. */
+#if !defined(SP_NO_NONBLOCK_STDOUT) && !defined(__unix__) && !defined(__APPLE__) && \
+    !defined(_WIN32) && !defined(__wasi__)
+#define SP_NO_NONBLOCK_STDOUT 1
+#endif
 #include "sp_array.h"   /* sp_IntArray (for #winsize) */
 
 /* File.fnmatch's flags: CRuby's File::FNM_* values, which codegen emits by
@@ -28,7 +38,8 @@ typedef struct {
   FILE *fp; const char *path; const char *mode; sp_int lineno;
   unsigned char bin_flag;      /* #binmode was called (#3131) */
   unsigned char ext_enc;       /* #set_encoding chose the encoding a read with
-                                  no length answers: 1 UTF-8, 2 ASCII-8BIT;
+                                  no length answers: 1 UTF-8, 2 ASCII-8BIT, 3
+                                  US-ASCII (read as UTF-8 is, named as set);
                                   0, the handle's binmode decides */
   unsigned char no_autoclose;  /* #autoclose = false (#3131) */
   unsigned char is_sock;       /* a socket handle: writes bypass stdio (#2922) */
@@ -51,6 +62,11 @@ typedef struct {
                                   end, as the runtime set it; with own_buf, as
                                   last found (sp_io_own_nb). 0 not asked,
                                   1 yes, 2 no or could not (#4307) */
+  unsigned char wown;          /* the program made this write end (IO.pipe), so
+                                  its open file is the program's own: only then
+                                  does sp_sock_write set O_NONBLOCK on it, as an
+                                  inherited descriptor shares its flags with
+                                  other processes and descriptors (2>&1) */
   unsigned char wstream;       /* SOCK_STREAM, asked once: 0 not yet, 1 yes,
                                   2 no. Only a byte stream may have a write
                                   split at the send buffer's free space; on a
@@ -104,6 +120,12 @@ typedef struct {
                                   of them reads a freed FILE or a descriptor
                                   number already reused (sp_io_use, sp_io.c) */
   struct sp_io_timeout *timeout;
+  unsigned char stat_snap;     /* a File::Stat that IO#stat made: the struct
+                                  stat fstat(2) of the descriptor gave follows
+                                  the handle in its own allocation, so it
+                                  describes the open file after the path
+                                  names another and after the stream closes
+                                  (sp_io_stat_handle, sp_cold.c) */
 } sp_File;
 
 sp_RbVal sp_File_timeout(sp_File *f);
@@ -128,6 +150,7 @@ const char *sp_io_to_s(sp_File *f);
 sp_File *sp_File_open(const char *path, const char *mode);
 /* pipe(2) wrapper. 0 ok, -1 error. */
 int sp_io_make_pipe(int fds[2]);
+void sp_io_pipe_or_raise(int fds[2]);   /* the pipe, or CRuby's Errno for one the system refuses */
 /* IO.pipe end: wrap a raw pipe fd in a GC-managed sp_File. */
 sp_File *sp_io_fdopen(int fd, const char *mode);
 sp_File *sp_io_fdopen_ex(int fd, const char *mode, int owns_fd);
@@ -149,12 +172,26 @@ void sp_io_take_own_buf(sp_File *f);
 /* IO.pipe's read end over fd: a non-blocking descriptor read through
    own_buf. */
 sp_File *sp_io_pipe_reader(int fd);
+sp_File *sp_io_pipe_writer(int fd);
 /* IO#putc's byte: through stdio, or straight to the descriptor (own_buf). */
 void sp_File_put_byte(sp_File *f, int c);
 /* Access-mode checks retain closed-stream error precedence. */
 void sp_io_check_readable(sp_File *f);
 void sp_io_check_writable(sp_File *f);
-void sp_io_wait_readable(sp_File *f);
+int sp_io_fd_use(sp_File *f);         /* the descriptor, with a use of the handle held */
+void sp_io_fd_unuse(sp_File *f);      /* drop it; errno is kept */
+void sp_io_flush_for_size(sp_File *f); /* File#size's flush, raising as a write does */
+void sp_io_stdout_check_frozen(void);
+extern int sp_io_stdout_raw;   /* bare output leaves stdio out (sp_io_stdout_put_raw) */
+extern int sp_io_stdout_closed;   /* the STDOUT handle is closed: bare output raises IOError */
+void sp_io_stdout_put_raw(const char *s, size_t n, int nl);
+void sp_io_stdout_rest(const char *s, size_t n, int nl, size_t put, int err);
+/* Parks until a read on f would not block. 0 when the wait was a terminal's
+   VTIME (VMIN 0) and no byte came in it: the read's answer is then nothing, as
+   the terminal's own read would have answered after the same wait, and the
+   caller answers its end-of-stream form without reading (a read would start
+   the terminal's VTIME over). 1 otherwise. */
+int sp_io_wait_readable(sp_File *f);
 void sp_io_wait_fd_readable(int fd);
 /* Held around a fork that execs, and around a pipe whose close-on-exec flag
    is set after it is made (no pipe2): no child inherits a half-made pipe */
@@ -171,6 +208,23 @@ ssize_t sp_io_rbuf_getline(sp_File *f, char **buf, size_t *cap);
 char *sp_io_rbuf_fgets(sp_File *f, char *buf, int size);
 size_t sp_io_rbuf_read_into(sp_File *f, char *buf, size_t n);
 size_t sp_io_rbuf_take(sp_File *f, void *buf, size_t n);
+/* A stdio read that came back short raises the stream's read error, as
+   CRuby's io_fillbuf does (fillbuf 1) or its io_fread (fillbuf 0); EAGAIN
+   and EINTR stay the end of the stream. sp_io_read_errno clears the error
+   and returns its errno, 0 for none or a transient one. */
+int sp_io_read_errno(sp_File *f);
+SP_NORETURN void sp_io_raise_read_error(sp_File *f, int e, int fillbuf);
+void sp_io_check_ferror(sp_File *f, int fillbuf);
+/* An error flag a write or an earlier read left on the stream is cleared
+   before a stdio read, so the flag after the read is that read's own. So is
+   its end-of-file flag: a read that found no byte (a file read to its end
+   that grows, a terminal in a polling mode with no key yet) does not end
+   the handle, and the next read asks the descriptor again, as CRuby's
+   reads do; stdio answered every read after it from the flag, so a
+   `getbyte` that once found nothing found nothing ever after. */
+static inline void sp_io_clear_stale(FILE *fp) {
+  if (ferror(fp) || feof(fp)) clearerr(fp);
+}
 /* Readers of an IO handle's stream call these instead of stdio: each is the
    stdio call of the same name on the handle's FILE, or, for a handle with
    own_buf, the same answer from rbuf. A read of more bytes than
@@ -178,19 +232,42 @@ size_t sp_io_rbuf_take(sp_File *f, void *buf, size_t n);
    into a String holds it rooted (SP_GC_ROOT_STR) across the read. */
 static inline int sp_io_getc(sp_File *f) {
   if (f->own_buf) return sp_io_rbuf_getc(f);
-  return SP_SIG_BLOCKING(fgetc(f->fp));
+  sp_io_clear_stale(f->fp);
+  int c = SP_SIG_BLOCKING(fgetc(f->fp));
+  if (c == EOF) sp_io_check_ferror(f, 1);
+  return c;
 }
 static inline void sp_io_ungetc(sp_File *f, int c) {
   if (f->own_buf) sp_io_rbuf_ungetc(f, c);
   else ungetc(c, f->fp);
 }
-static inline size_t sp_io_fread(sp_File *f, void *buf, size_t n) {
+/* sp_io_fread's read with its error in *err, for a caller that holds a use
+   of the handle (sp_io_use) and releases it before the raise */
+static inline size_t sp_io_fread_err(sp_File *f, void *buf, size_t n, int *err) {
+  *err = 0;
   if (f->own_buf) return sp_io_rbuf_read(f, buf, n);
-  return SP_SIG_BLOCKING(fread(buf, 1, n, f->fp));
+  sp_io_clear_stale(f->fp);
+  size_t got = SP_SIG_BLOCKING(fread(buf, 1, n, f->fp));
+  if (got < n) *err = sp_io_read_errno(f);
+  return got;
+}
+static inline size_t sp_io_fread(sp_File *f, void *buf, size_t n) {
+  int e;
+  size_t got = sp_io_fread_err(f, buf, n, &e);
+  if (e) sp_io_raise_read_error(f, e, 0);
+  return got;
 }
 static inline ssize_t sp_io_getline(sp_File *f, char **buf, size_t *cap) {
   if (f->own_buf) return sp_io_rbuf_getline(f, buf, cap);
-  return SP_SIG_BLOCKING(getline(buf, cap, f->fp));
+  sp_io_clear_stale(f->fp);
+  ssize_t got = SP_SIG_BLOCKING(getline(buf, cap, f->fp));
+  /* glibc returns a partial line with the error set */
+  int e = sp_io_read_errno(f);
+  if (e) {   /* the raise does not come back to free the caller's buffer */
+    free(*buf); *buf = NULL; *cap = 0;
+    sp_io_raise_read_error(f, e, 1);
+  }
+  return got;
 }
 /* Up to n of the bytes the handle already holds (sp_io_pending), never a
    read: another thread may have taken some of them since they were
@@ -201,7 +278,10 @@ static inline size_t sp_io_take(sp_File *f, void *buf, size_t n) {
 }
 static inline char *sp_io_fgets(sp_File *f, char *buf, int size) {
   if (f->own_buf) return sp_io_rbuf_fgets(f, buf, size);
-  return SP_SIG_BLOCKING(fgets(buf, size, f->fp));
+  sp_io_clear_stale(f->fp);
+  char *r = SP_SIG_BLOCKING(fgets(buf, size, f->fp));
+  if (!r) sp_io_check_ferror(f, 1);
+  return r;
 }
 /* Bytes stdio has already buffered for this stream. They are readable without
    a read(2), so a drain of exactly this many cannot block -- which is what
@@ -217,8 +297,18 @@ static inline size_t sp_io_pending(sp_File *f) {
   if (!fp) return 0;
 #if defined(__GLIBC__)
   return fp->_IO_read_end > fp->_IO_read_ptr ? (size_t)(fp->_IO_read_end - fp->_IO_read_ptr) : 0;
-#elif defined(__APPLE__)
-  return fp->_r > 0 ? (size_t)fp->_r : 0;
+#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__NetBSD__)
+  /* while the ungetc buffer _ub is in use, _r counts its bytes and _ur the
+     buffered bytes after them; NetBSD keeps _ub first in the extension _ext
+     points to */
+  size_t n = fp->_r > 0 ? (size_t)fp->_r : 0;
+#if defined(__NetBSD__)
+  const struct __sbuf *ub = (const struct __sbuf *)fp->_ext._base;
+  if (ub && ub->_base && fp->_ur > 0) n += (size_t)fp->_ur;
+#else
+  if (fp->_ub._base && fp->_ur > 0) n += (size_t)fp->_ur;
+#endif
+  return n;
 #else
   return __freadahead(fp);   /* musl */
 #endif
@@ -228,6 +318,7 @@ static inline size_t sp_io_pending(sp_File *f) {
 const char *sp_slurp_stream_parked(sp_File *f);
 sp_int sp_File_write(sp_File *f, const char *s);
 sp_int sp_File_write_bin(sp_File *f, const char *s);
+void sp_File_write_bytes(sp_File *f, const char *s, size_t n);   /* one write, parking as IO#write does */
 sp_int sp_File_syswrite(sp_File *f, const char *s, size_t n);
 sp_int sp_File_write_poly(sp_File *f, sp_RbVal v);
 sp_int sp_File_syswrite_poly(sp_File *f, sp_RbVal v);
@@ -265,6 +356,7 @@ const char *sp_File_inspect(sp_File *f);
 const char *sp_io_kind_name(sp_File *f);
 sp_File *sp_sock_accept(sp_File *f);
 sp_File *sp_sock_accept_nb(sp_File *f, sp_bool exc);
+sp_RbVal sp_sock_accept_answer(sp_File *srv, sp_File *conn);
 const char *sp_sock_read_nb(sp_File *f, sp_int len, sp_bool exc, sp_bool is_recv, sp_bool *eof);
 /* the byte count, or nil when the call would block (exception: false) */
 sp_oint sp_sock_write_nb(sp_File *f, const char *data, sp_bool exc);
@@ -305,9 +397,13 @@ sp_File *sp_sock_new(sp_int domain, sp_int type, sp_int proto);
 sp_PolyArray *sp_sock_tcp_server_sockets(const char *host, sp_int port);
 sp_File *sp_sock_for_fd(sp_int fd, sp_int kind);
 void sp_sock_socketpair(sp_int domain, sp_int type, sp_int proto, int fds[2]);
-sp_File *sp_sock_pair_handle(int fd, sp_int is_unix);
+sp_File *sp_sock_pair_handle(int fds[2], int i, sp_int is_unix);
 sp_File *sp_sock_unix_server(const char *path);
 sp_File *sp_sock_unix_connect(const char *path);
+/* TCPServer.new(host, port) (a NULL host for TCPServer.new(port)) and
+   TCPSocket.new(host, port) */
+sp_File *sp_sock_tcp_server(const char *host, sp_int port);
+sp_File *sp_sock_tcp_client(const char *host, sp_int port);
 /* Socket.unix(path) / Socket.tcp(host, port): the connection as a Socket */
 sp_File *sp_sock_unix_socket(const char *path);
 sp_File *sp_sock_tcp_socket(const char *host, sp_int port);
@@ -319,12 +415,17 @@ sp_int sp_sock_connect(sp_File *f, const char *host, sp_int port);
 sp_int sp_sock_bind_sa(sp_File *f, const char *sa, sp_int salen);
 sp_int sp_sock_connect_sa(sp_File *f, const char *sa, sp_int salen);
 sp_int sp_sock_send(sp_File *f, const char *data, sp_int len, sp_int flags, const char *host, sp_int port);
+sp_int sp_sock_send_sa(sp_File *f, const char *data, sp_int len, sp_int flags, const char *sa);
 sp_int sp_sock_shutdown(sp_File *f, sp_int how);
 sp_int sp_sock_const(const char *n);
+sp_bool sp_sock_const_defined(const char *n);
 const char *sp_sock_recv(sp_File *f, sp_int len);
 sp_PolyArray *sp_sock_recvfrom(sp_File *f, sp_int len);
+const char *sp_sock_recv_flags(sp_File *f, sp_int len, sp_int flags);
+sp_PolyArray *sp_sock_recvfrom_flags(sp_File *f, sp_int len, sp_int flags);
 sp_int sp_sock_optval(sp_RbVal v);
 sp_int sp_sock_level_arg(sp_RbVal v);
+sp_int sp_sock_shutdown_arg(sp_RbVal v);
 sp_int sp_sock_optname_arg(sp_int level, sp_RbVal v);
 sp_int sp_sock_setsockopt(sp_File *f, sp_int level, sp_int opt, sp_int value);
 sp_SockOpt *sp_sock_getsockopt(sp_File *f, sp_int level, sp_int opt);
@@ -339,10 +440,15 @@ sp_int sp_File_readbyte(sp_File *f);
 void sp_File_ungetbyte(sp_File *f, sp_int byte);
 sp_bool sp_File_binmode_p(sp_File *f);
 void sp_File_set_binmode(sp_File *f);
+/* Encoding.default_external is ASCII-8BIT (lib/sp_cold.c) */
+extern unsigned char sp_enc_default_ext_bin;
 /* Does a read with no length (and getc) answer ASCII-8BIT? */
 static inline sp_bool sp_File_reads_binary(sp_File *f) {
-  return f->ext_enc ? f->ext_enc == 2 : sp_File_binmode_p(f);
+  return f->ext_enc ? f->ext_enc == 2 : sp_File_binmode_p(f) || sp_enc_default_ext_bin;
 }
+/* File.open(path, encoding: e): 1 UTF-8, 2 ASCII-8BIT */
+sp_File *sp_File_with_enc(sp_File *f, int e);
+sp_File *sp_File_with_enc_val(sp_File *f, sp_RbVal v);
 sp_File *sp_File_reopen_io(sp_File *f, sp_File *other);
 sp_File *sp_File_dup(sp_File *f, int keep_frozen);
 const char *sp_io_fd_mode(int fd);
@@ -362,6 +468,8 @@ sp_bool sp_File_tty_p(sp_File *f);     /* #tty? / #isatty -- isatty(fileno) */
 sp_int sp_File_fileno(sp_File *f);     /* #fileno */
 sp_IntArray *sp_File_winsize(sp_File *f); /* #winsize -> [rows, cols] (ioctl, or [0,0]) */
 sp_int sp_File_tty_mode(sp_File *f, sp_int kind);   /* IO#raw (1) / IO#noecho (2): set, answer the saved slot */
+sp_int sp_File_tty_mode_opts(sp_File *f, sp_int kind, sp_int intr, sp_int vmin, sp_int vtime);   /* ... raw(intr:, min:, time:) */
+sp_int sp_File_tty_set(sp_File *f, sp_int kind, sp_int intr, sp_int vmin, sp_int vtime);   /* raw!: the mode set, no slot kept */
 sp_int sp_File_tty_restore(sp_File *f, sp_int slot); /* ... and back */
 sp_IntArray *sp_File_set_winsize(sp_File *f, sp_IntArray *size); /* #winsize= [rows, cols(, xpx, ypx)] (ioctl; Errno on a non-tty) */
 
@@ -424,6 +532,7 @@ SP_NORETURN void sp_io_raise_path_errno(sp_File *f, const char *func);
 void sp_pread_check(sp_File *f, sp_int len, sp_bool outbuf);
 /* Reject nil and embedded NUL before passing a path to a syscall.
    The multi-path File.delete checks every path first. */
+void sp_file_path_nil(const char *path);
 void sp_file_path_check(const char *path);
 
 #include <dirent.h>
@@ -453,5 +562,14 @@ sp_int sp_io_sysopen(const char *path, sp_int flags, sp_int perm);
    sp_json_*_fn hooks. NULL when the program defines no #to_io, which is when
    an element that is not an IO is the TypeError it always was. */
 extern sp_File *(*sp_user_to_io_hook)(sp_RbVal);
+/* The write of an object of the program's stored into $stdout or $stderr,
+   which Kernel#puts and Kernel#print reach through it (sp_poly_puts_to):
+   the generated sp_user_write_dispatch calls the class's write with argv
+   (a line and its newline, or print's one argument), one call per
+   argument to a write of one parameter, as CRuby's rb_io_writev hands
+   them to a write whose arity is 1, and one call of them all to any other.
+   FALSE when the object's class has no write the table can call. NULL
+   when the program stores no such object. */
+extern sp_bool (*sp_user_write_hook)(sp_RbVal recv, int argc, sp_RbVal *argv);
 
 #endif

@@ -1,4 +1,5 @@
 #include "node_table.h"
+#include "types.h"
 
 #include <limits.h>
 #include <stdio.h>
@@ -24,15 +25,16 @@ static void *nt_alloc(size_t n) {
   return p;
 }
 
-static void ensure_cap(void **buf, int *cap, int need, size_t elem) {
-  if (need <= *cap) return;
-  if (*cap > INT_MAX / 2) nt_oom();
-  int nc = *cap ? *cap * 2 : 4;
+static void ensure_cap_u16(void **buf, unsigned short *cap, int need, size_t elem) {
+  if (need <= (int)*cap) return;
+  if (need > 65535) nt_oom();
+  int nc = *cap ? (int)*cap * 2 : 4;
   if (nc < need) nc = need;
+  if (nc > 65535) nc = 65535;
   void *grown = realloc(*buf, (size_t)nc * elem);
   if (!grown) nt_oom();
   *buf = grown;
-  *cap = nc;
+  *cap = (unsigned short)nc;
 }
 
 /* A copy of the n bytes at s, NUL-terminated. */
@@ -57,46 +59,307 @@ static void nt_retire(NodeTable *nt, char *s) {
   nt->str_retired[nt->nstr_retired++] = s;
 }
 
-static void node_set_type(NodeTable *nt, SpNode *nd, const char *type, size_t len) {
-  nt_retire(nt, nd->type);
-  nd->type = dup_n(type, len);
+const char *const NT_CFLAG_KEYS[NT_CF_COUNT] = {
+  "ignore_visibility", "safe_nav", "attr_write", "vcall", "dyn_arm", "self_call",
+  "fzl", "self_made", "made_to_a", "kernel_recv", "root_anchored", "stands_written",
+  "alias_forwarder", "implicit_it"
+};
+
+/* Sorted node-type names; index i corresponds to enum value (i + 1) because
+   NK_NONE = 0 precedes the X-macro entries. The X-macro list is alphabetically
+   sorted, so this array is sorted and bsearch-able. */
+const char *const sp_kind_names[] = {
+#define X(n) #n,
+  SP_NODE_KINDS(X)
+#undef X
+};
+
+static int sp_kind_cmp(const void *a, const void *b) {
+  return strcmp((const char *)a, *(const char *const *)b);
 }
 
-static void node_add_str(SpNode *nd, const char *key, size_t klen, char *val /*owned*/, size_t vlen) {
-  ensure_cap((void **)&nd->s, &nd->cs, nd->ns + 1, sizeof(SpStrField));
-  nd->s[nd->ns].key = dup_n(key, klen);
+static NodeKind sp_kind_from_name(const char *type) {
+  if (!type || !*type) return NK_NONE;
+  const char *const *hit = (const char *const *)bsearch(
+      type, sp_kind_names, sizeof sp_kind_names / sizeof sp_kind_names[0],
+      sizeof sp_kind_names[0], sp_kind_cmp);
+  return hit ? (NodeKind)((hit - sp_kind_names) + 1) : NK_NONE;
+}
+
+static inline const char *sp_kind_str(unsigned char k) {
+  return k ? sp_kind_names[k - 1] : NULL;
+}
+
+/* Arena-backed interned symbol table owned by a NodeTable.
+   Assigns dense SpSymId values (1..n, 0 = SP_SYM_NONE) to AST identifiers,
+   field keys, and short string values. Strings live in 64 KiB arena chunks so
+   pointers stay immortal until nt_free with zero per-string malloc/free. */
+#define NT_SYM_CHUNK_SIZE (65536u - 32u)
+struct NtArenaChunk {
+  struct NtArenaChunk *next;
+  size_t used, cap;
+  char data[];
+};
+struct NtSymTable {
+  char **cstr;
+  size_t *len;
+  unsigned *hash;
+  SpSymId *slots;
+  int n, cap, hcap;
+  struct NtArenaChunk *chunks;
+};
+
+static char *nt_sym_arena_dup(struct NtSymTable *t, const char *s, size_t len) {
+  size_t need = len + 1;
+  if (!t->chunks || t->chunks->used + need > t->chunks->cap) {
+    if (need > 8192) {
+      struct NtArenaChunk *big = malloc(sizeof(struct NtArenaChunk) + need);
+      if (!big) nt_oom();
+      big->used = need; big->cap = need;
+      if (t->chunks) { big->next = t->chunks->next; t->chunks->next = big; }
+      else { big->next = NULL; t->chunks = big; }
+      if (len) memcpy(big->data, s, len);
+      big->data[len] = '\0';
+      return big->data;
+    }
+    struct NtArenaChunk *ch = malloc(sizeof(struct NtArenaChunk) + NT_SYM_CHUNK_SIZE);
+    if (!ch) nt_oom();
+    ch->used = 0; ch->cap = NT_SYM_CHUNK_SIZE;
+    ch->next = t->chunks;
+    t->chunks = ch;
+  }
+  char *dst = t->chunks->data + t->chunks->used;
+  t->chunks->used += need;
+  if (len) memcpy(dst, s, len);
+  dst[len] = '\0';
+  return dst;
+}
+
+static void nt_sym_sync(NodeTable *nt, struct NtSymTable *t) {
+  nt->sym_cstr = (const char *const *)t->cstr;
+  nt->sym_len = t->len;
+  nt->sym_count = t->n;
+}
+
+static struct NtSymTable *nt_sym_init(NodeTable *nt) {
+  struct NtSymTable *t = calloc(1, sizeof *t);
+  if (!t) nt_oom();
+  t->cap = 512;
+  t->hcap = 1024;
+  t->cstr = sp_xcalloc((size_t)t->cap, sizeof *t->cstr);
+  t->len = sp_xcalloc((size_t)t->cap, sizeof *t->len);
+  t->hash = sp_xcalloc((size_t)t->cap, sizeof *t->hash);
+  t->slots = sp_xcalloc((size_t)t->hcap, sizeof *t->slots);
+  if (!t->cstr || !t->len || !t->hash || !t->slots) nt_oom();
+  t->n = 0; /* ids are 1..t->n; index 0 is reserved for SP_SYM_NONE */
+  nt->syms = t;
+  nt_sym_sync(nt, t);
+  return t;
+}
+
+SpSymId nt_sym_intern(NodeTable *nt, const char *s, size_t len) {
+  if (!s) { s = ""; len = 0; }
+  struct NtSymTable *t = nt->syms ? nt->syms : nt_sym_init(nt);
+  if ((t->n + 2) * 2 > t->hcap) {
+    int nh = t->hcap * 2;
+    SpSymId *ns = sp_xcalloc((size_t)nh, sizeof *ns);
+    if (!ns) nt_oom();
+    unsigned nmask = (unsigned)(nh - 1);
+    for (int id = 1; id <= t->n; id++) {
+      unsigned idx = t->hash[id] & nmask;
+      while (ns[idx]) idx = (idx + 1) & nmask;
+      ns[idx] = (SpSymId)id;
+    }
+    free(t->slots);
+    t->slots = ns;
+    t->hcap = nh;
+  }
+  unsigned h = sp_strnhash(s, (unsigned)len);
+  unsigned mask = (unsigned)(t->hcap - 1);
+  unsigned idx = h & mask;
+  while (t->slots[idx]) {
+    SpSymId id = t->slots[idx];
+    if (t->hash[id] == h && t->len[id] == len && (len == 0 || memcmp(t->cstr[id], s, len) == 0))
+      return id;
+    idx = (idx + 1) & mask;
+  }
+  int nid = t->n + 1;
+  if (nid >= t->cap) {
+    if (t->cap > INT_MAX / 2) nt_oom();
+    int nc = t->cap * 2;
+    char **ncstr = realloc(t->cstr, (size_t)nc * sizeof *ncstr);
+    size_t *nlen = realloc(t->len, (size_t)nc * sizeof *nlen);
+    unsigned *nhash = realloc(t->hash, (size_t)nc * sizeof *nhash);
+    if (!ncstr || !nlen || !nhash) nt_oom();
+    t->cstr = ncstr; t->len = nlen; t->hash = nhash; t->cap = nc;
+  }
+  t->cstr[nid] = nt_sym_arena_dup(t, s, len);
+  t->len[nid] = len;
+  t->hash[nid] = h;
+  t->n = nid;
+  t->slots[idx] = (SpSymId)nid;
+  nt_sym_sync(nt, t);
+  return (SpSymId)nid;
+}
+
+SpSymId nt_sym_lookup(const NodeTable *nt, const char *s, size_t len) {
+  if (!nt || !nt->syms || !s) return SP_SYM_NONE;
+  const struct NtSymTable *t = nt->syms;
+  unsigned h = sp_strnhash(s, (unsigned)len);
+  unsigned mask = (unsigned)(t->hcap - 1);
+  unsigned idx = h & mask;
+  while (t->slots[idx]) {
+    SpSymId id = t->slots[idx];
+    if (t->hash[id] == h && t->len[id] == len && (len == 0 || memcmp(t->cstr[id], s, len) == 0))
+      return id;
+    idx = (idx + 1) & mask;
+  }
+  return SP_SYM_NONE;
+}
+
+static int nt_sym_has_ptr(const NodeTable *nt, const char *s, size_t len) {
+  if (!nt || !nt->syms || !s) return 0;
+  SpSymId id = nt_sym_lookup(nt, s, len);
+  return id != SP_SYM_NONE && nt->sym_cstr[id] == s;
+}
+
+static void nt_sym_free(struct NtSymTable *t) {
+  if (!t) return;
+  for (struct NtArenaChunk *ch = t->chunks; ch; ) {
+    struct NtArenaChunk *next = ch->next;
+    free(ch);
+    ch = next;
+  }
+  free(t->cstr); free(t->len); free(t->hash); free(t->slots); free(t);
+}
+
+static const char *nt_intern_key(NodeTable *nt, const char *key, size_t klen) {
+  SpSymId sid = nt_sym_intern(nt, key, klen);
+  return nt->sym_cstr[sid];
+}
+
+static char *nt_val_alloc(NodeTable *nt, const char *val, size_t vlen, unsigned char *pooled) {
+  if (vlen <= 64 && memchr(val, '\0', vlen) == NULL) {
+    *pooled = 1;
+    SpSymId sid = nt_sym_intern(nt, val, vlen);
+    return (char *)nt->sym_cstr[sid];
+  }
+  *pooled = 0;
+  return dup_n(val, vlen);
+}
+
+static void node_add_str(NodeTable *nt, SpNode *nd, const char *key, size_t klen, char *val /*owned*/, size_t vlen, unsigned char pooled) {
+  if (klen == 4 && memcmp(key, "name", 4) == 0) {
+    if (!nd->name_sym) {
+      nd->name_sym = nt_sym_intern(nt, val, vlen);
+    }
+    if (!pooled) free(val);
+    return;
+  }
+  ensure_cap_u16((void **)&nd->s, &nd->cs, (int)nd->ns + 1, sizeof(SpStrField));
+  nd->s[nd->ns].key = nt_intern_key(nt, key, klen);
   nd->s[nd->ns].disc = SP_FIELD_DISC(key, klen);
+  nd->s[nd->ns].pooled = pooled;
   nd->s[nd->ns].val = val;
   nd->s[nd->ns].val_len = vlen;
   nd->ns++;
+  if (klen == 11 && memcmp(key, "vis_enforce", 11) == 0) nd->cflags |= NT_CF_VIS_ENFORCE;
+  else if (klen == 10 && memcmp(key, "send_blind", 10) == 0) nd->cflags |= NT_CF_SEND_BLIND;
 }
 
-static void node_add_int(SpNode *nd, const char *key, size_t klen, long long v) {
-  /* (a position key's slot; a second put of it, as of any key, is not the
-     one a read finds) */
+static void node_add_int(NodeTable *nt, SpNode *nd, const char *key, size_t klen, long long v) {
+  /* (a position, packed flag, or inline hot-int key's slot; a second put of
+     it, as of any key, is not the one a read finds) */
   int ps = nt_pos_slot(key);
   if (ps >= 0) {
     if (!((nd->posmask >> ps) & 1)) { nd->pos[ps] = (int)v; nd->posmask |= (unsigned char)(1u << ps); }
     return;
   }
-  ensure_cap((void **)&nd->i, &nd->ci, nd->ni + 1, sizeof(SpIntField));
-  nd->i[nd->ni].key = dup_n(key, klen);
+  int cs = nt_cflag_slot(key);
+  if (cs >= 0) {
+    unsigned short bit = (unsigned short)(1u << cs);
+    if (!(nd->cmask & bit)) {
+      nd->cmask |= bit;
+      if (v) nd->cflags |= bit;
+    }
+    return;
+  }
+  if (klen == 4 && memcmp(key, "decl", 4) == 0 && v >= INT_MIN && v <= INT_MAX) {
+    if (!(nd->himask & NT_HI_DECL)) {
+      for (int j = 0; j < nd->ni; j++)
+        if (sp_streq(nd->i[j].key, "decl")) return;
+      nd->decl = (int)v; nd->himask |= NT_HI_DECL;
+    }
+    return;
+  }
+  if (klen == 5 && memcmp(key, "depth", 5) == 0 && v >= 0 && v <= 255) {
+    if (!(nd->himask & NT_HI_DEPTH)) {
+      for (int j = 0; j < nd->ni; j++)
+        if (sp_streq(nd->i[j].key, "depth")) return;
+      nd->depth = (unsigned char)v; nd->himask |= NT_HI_DEPTH;
+    }
+    return;
+  }
+  if (klen == 5 && memcmp(key, "value", 5) == 0) {
+    if (nd->himask & NT_HI_VALUE) return;
+    if (!(nd->himask & NT_HI_FLAGS)) { nd->hval = v; nd->himask |= NT_HI_VALUE; return; }
+  }
+  if (klen == 5 && memcmp(key, "flags", 5) == 0) {
+    if (nd->himask & NT_HI_FLAGS) return;
+    if (!(nd->himask & NT_HI_VALUE)) { nd->hval = v; nd->himask |= NT_HI_FLAGS; return; }
+  }
+  ensure_cap_u16((void **)&nd->i, &nd->ci, (int)nd->ni + 1, sizeof(SpIntField));
+  nd->i[nd->ni].key = nt_intern_key(nt, key, klen);
   nd->i[nd->ni].disc = SP_FIELD_DISC(key, klen);
   nd->i[nd->ni].val = v;
   nd->ni++;
 }
 
-static void node_add_ref(SpNode *nd, const char *key, size_t klen, int ref) {
-  ensure_cap((void **)&nd->r, &nd->cr, nd->nr + 1, sizeof(SpRefField));
-  nd->r[nd->nr].key = dup_n(key, klen);
+const char *const NT_HREF_KEYS[NT_HREF_COUNT] = {
+  "receiver", "arguments", "block", "body", "statements", "value"
+};
+
+static inline int node_ref_count(const SpNode *nd) {
+  int nh = 0;
+  for (unsigned m = nd->rmask; m; m &= m - 1) nh++;
+  return nh + nd->nr;
+}
+
+/* Locate the i-th ref in exact insertion order: returns hot slot 0..NT_HREF_COUNT-1
+   or -(cold_idx + 1) for nd->r[cold_idx]. */
+static inline int node_ref_locate(const SpNode *nd, int i) {
+  int hbefore = 0;
+  for (unsigned m = nd->rmask; m; m &= m - 1) {
+    int k = __builtin_ctz(m);
+    int p = nd->hpos[k];
+    if (p == i) return k;
+    if (p < i) hbefore++;
+  }
+  return -(i - hbefore + 1);
+}
+
+static void node_add_ref(NodeTable *nt, SpNode *nd, const char *key, size_t klen, int ref) {
+  int hs = nt_hot_ref_slot(key);
+  if (hs >= 0) {
+    if ((nd->rmask >> hs) & 1) return;
+    int pos = node_ref_count(nd);
+    if (pos < 255) {
+      nd->hpos[hs] = (unsigned char)pos;
+      nd->href[hs] = ref;
+      nd->rmask |= (unsigned char)(1u << hs);
+      return;
+    }
+  }
+  ensure_cap_u16((void **)&nd->r, &nd->cr, (int)nd->nr + 1, sizeof(SpRefField));
+  nd->r[nd->nr].key = nt_intern_key(nt, key, klen);
   nd->r[nd->nr].disc = SP_FIELD_DISC(key, klen);
   nd->r[nd->nr].ref = ref;
   nd->nr++;
 }
 
-static void node_add_arr(SpNode *nd, const char *key, size_t klen, int *ids, int n /*owned*/) {
-  ensure_cap((void **)&nd->a, &nd->ca, nd->na + 1, sizeof(SpArrField));
-  nd->a[nd->na].key = dup_n(key, klen);
+static void node_add_arr(NodeTable *nt, SpNode *nd, const char *key, size_t klen, int *ids, int n /*owned*/) {
+  ensure_cap_u16((void **)&nd->a, &nd->ca, (int)nd->na + 1, sizeof(SpArrField));
+  nd->a[nd->na].key = nt_intern_key(nt, key, klen);
   nd->a[nd->na].disc = SP_FIELD_DISC(key, klen);
   nd->a[nd->na].ids = ids;
   nd->a[nd->na].n = n;
@@ -127,8 +390,7 @@ static void nt_aux_reset(NodeTable *nt, int lo, int hi) {
    0 for none */
 static unsigned nt_pass_hash(const NodeTable *nt) {
   if (!nt->pass) return 0;
-  unsigned h = 2166136261u;
-  for (const char *q = nt->pass; *q; q++) h = (h ^ (unsigned char)*q) * 16777619u;
+  unsigned h = sp_strhash(nt->pass);
   return h ? h : 1;
 }
 /* One origin's count, in nt->counts: how many nodes the pass has given
@@ -169,6 +431,9 @@ static void nt_set_origin(NodeTable *nt, int node, int from, char how, int a) {
   x->pass = nt_pass_hash(nt);
   x->k = nt_count_next(nt, x->pass, from, how, a);
 }
+void nt_origin_set(NodeTable *nt, int node, int from, char how, int a) {
+  if (nt->orig_lo && node >= nt->orig_lo) nt_set_origin(nt, node, from, how, a);
+}
 /* `child` linked under `parent`: the first link of a node appended since
    nt_track_origins is where it came from */
 static void nt_place(NodeTable *nt, int parent, int child, char how, int a) {
@@ -182,7 +447,7 @@ static void nt_place(NodeTable *nt, int parent, int child, char how, int a) {
 static void par_retire(NodeTable *nt, int *p) {
   if (nt->npar_old == nt->cpar_old) {
     nt->cpar_old = nt->cpar_old ? 2 * nt->cpar_old : 4;
-    nt->par_old = realloc(nt->par_old, sizeof(int *) * (size_t)nt->cpar_old);
+    nt->par_old = sp_xrealloc(nt->par_old, sizeof(int *) * (size_t)nt->cpar_old);
     if (!nt->par_old) nt_oom();
   }
   nt->par_old[nt->npar_old++] = p;
@@ -199,7 +464,7 @@ static void par_cover(NodeTable *nt) {
   if (nt->par_ahead && nt->count > nt->par_ahead) { par_drop(nt); return; }
   if (nt->count <= nt->par_cap) return;
   int cap = nt->par_cap * 2 > nt->count ? nt->par_cap * 2 : nt->count;
-  int *p = malloc(sizeof(int) * ((size_t)cap + 1)), *r = malloc(sizeof(int) * ((size_t)cap + 1));
+  int *p = malloc(sizeof(int) * ((size_t)cap + 1)), *r = sp_xmalloc(sizeof(int) * ((size_t)cap + 1));
   if (!p || !r) nt_oom();
   memcpy(p, nt->par, sizeof(int) * (size_t)nt->par_cap);
   memcpy(r, nt->par_nref, sizeof(int) * (size_t)nt->par_cap);
@@ -209,13 +474,17 @@ static void par_cover(NodeTable *nt) {
   free(nt->par_nref);
   nt->par = p; nt->par_nref = r; nt->par_cap = cap;
 }
+static void nt_elab_touch(NodeTable *nt, int id);
 static void par_link(NodeTable *nt, int parent, int child) {
+  if (child >= 0 && child < nt->elab_mark && parent >= nt->elab_mark) nt->elab_adopted = 1;
   if (!nt->par || child < 0) return;
   if (child >= nt->count) { if (!nt->par_ahead || child < nt->par_ahead) nt->par_ahead = child; return; }
   nt->par_nref[child]++;
   if (nt->par[child] < parent) nt->par[child] = parent;
 }
 static int par_holds(const SpNode *nd, int child) {
+  if (nd->rmask)
+    for (int k = 0; k < NT_HREF_COUNT; k++) if (((nd->rmask >> k) & 1) && nd->href[k] == child) return 1;
   for (int j = 0; j < nd->nr; j++) if (nd->r[j].ref == child) return 1;
   for (int j = 0; j < nd->na; j++) for (int e = 0; e < nd->a[j].n; e++) if (nd->a[j].ids[e] == child) return 1;
   return 0;
@@ -229,6 +498,8 @@ static void par_unlink(NodeTable *nt, int parent, int child) {
 }
 static void par_node(NodeTable *nt, int id) {
   const SpNode *nd = &nt->nodes[id];
+  if (nd->rmask)
+    for (int k = 0; k < NT_HREF_COUNT; k++) if ((nd->rmask >> k) & 1) par_link(nt, id, nd->href[k]);
   for (int j = 0; j < nd->nr; j++) par_link(nt, id, nd->r[j].ref);
   for (int j = 0; j < nd->na; j++) for (int e = 0; e < nd->a[j].n; e++) par_link(nt, id, nd->a[j].ids[e]);
 }
@@ -238,8 +509,8 @@ const int *nt_parents(NodeTable *nt) {
   nt->npar_old = 0;
   if (nt->par) return nt->par;
   int cap = nt->count;
-  nt->par = malloc(sizeof(int) * ((size_t)cap + 1));
-  nt->par_nref = malloc(sizeof(int) * ((size_t)cap + 1));
+  nt->par = sp_xmalloc(sizeof(int) * ((size_t)cap + 1));
+  nt->par_nref = sp_xmalloc(sizeof(int) * ((size_t)cap + 1));
   if (!nt->par || !nt->par_nref) nt_oom();
   nt->par_cap = cap;
   for (int i = 0; i <= cap; i++) { nt->par[i] = -1; nt->par_nref[i] = 0; }
@@ -254,6 +525,9 @@ static int par_int_cmp(const void *a, const void *b) { int x = *(const int *)a, 
 /* id's list `was` is `now` (already written): a list rewritten mostly keeps
    its entries, so only the ones it gained or lost move */
 static void par_relist(NodeTable *nt, int id, const int *was, int wn, const int *now, int n) {
+  /* (an appended node taking a placed one, whether or not a parent map is kept) */
+  if (id >= nt->elab_mark)
+    for (int e = 0; e < n; e++) if (now[e] >= 0 && now[e] < nt->elab_mark) nt->elab_adopted = 1;
   if (!nt->par || (!wn && !n)) return;
   int *o = nt_alloc(sizeof(int) * ((size_t)wn + (size_t)n + 1)), *w = o + wn;
   if (wn) memcpy(o, was, sizeof(int) * (size_t)wn);
@@ -276,15 +550,117 @@ static void par_relist(NodeTable *nt, int id, const int *was, int wn, const int 
   free(o);
 }
 
+static inline int nt_is_lvw_kind(NodeKind k) {
+  return k == NK_LocalVariableWriteNode || k == NK_LocalVariableTargetNode ||
+         k == NK_LocalVariableOrWriteNode || k == NK_LocalVariableAndWriteNode ||
+         k == NK_LocalVariableOperatorWriteNode;
+}
+
+static inline int nt_is_const_write_or_hdr_kind(NodeKind k) {
+  return k == NK_ConstantWriteNode || k == NK_ConstantOrWriteNode ||
+         k == NK_ConstantAndWriteNode || k == NK_ConstantOperatorWriteNode ||
+         k == NK_ConstantPathWriteNode || k == NK_ClassNode || k == NK_ModuleNode;
+}
+
+static inline int nt_is_const_ref_or_hdr_kind(NodeKind k) {
+  return nt_is_const_write_or_hdr_kind(k) ||
+         k == NK_ConstantReadNode || k == NK_ConstantPathNode;
+}
+
+static void nki_drop(NodeTable *nt);
+
+static void nt_pass_flags_ensure(NodeTable *nt, int need) {
+  if (need <= nt->pass_flags_cap) return;
+  int nc = nt->pass_flags_cap ? nt->pass_flags_cap : (nt->node_cap > 256 ? nt->node_cap : 256);
+  while (nc < need) {
+    if (nc > INT_MAX / 2) nt_oom();
+    nc *= 2;
+  }
+  unsigned *grown = realloc(nt->pass_flags, sizeof(unsigned) * (size_t)nc);
+  if (!grown) nt_oom();
+  memset(grown + nt->pass_flags_cap, 0, sizeof(unsigned) * (size_t)(nc - nt->pass_flags_cap));
+  nt->pass_flags = grown;
+  nt->pass_flags_cap = nc;
+}
+
+void nt_pass_flag_set(NodeTable *nt, int id, unsigned flag) {
+  nt_elab_touch(nt, id);
+  if (id < 0 || id >= nt->count) return;
+  nt_pass_flags_ensure(nt, id + 1);
+  if ((nt->pass_flags[id] & flag) != flag) {
+    nt->pass_flags[id] |= flag;
+    nt->edits++;
+  }
+}
+
+void nt_pass_flag_clear(NodeTable *nt, int id, unsigned flag) {
+  nt_elab_touch(nt, id);
+  if (id < 0 || id >= nt->count) return;
+  if (nt->pass_flags && id < nt->pass_flags_cap && (nt->pass_flags[id] & flag)) {
+    nt->pass_flags[id] &= ~flag;
+    nt->edits++;
+  }
+}
+
+void nt_pass_flags_copy(NodeTable *nt, int dst, int src) {
+  if (!nt->pass_flags || src < 0 || src >= nt->pass_flags_cap || !nt->pass_flags[src]) return;
+  unsigned fl = nt->pass_flags[src];
+  nt_pass_flag_set(nt, dst, fl);
+  if (fl & NT_PF_BUILTIN_ONLY) nt->builtin_marks++;
+}
+
+static void nt_const_id_ensure(NodeTable *nt, int need) {
+  if (need <= nt->const_id_cap) return;
+  int nc = nt->const_id_cap ? nt->const_id_cap : (nt->node_cap > 256 ? nt->node_cap : 256);
+  while (nc < need) {
+    if (nc > INT_MAX / 2) nt_oom();
+    nc *= 2;
+  }
+  int *grown = realloc(nt->const_id, sizeof(int) * (size_t)nc);
+  if (!grown) nt_oom();
+  memset(grown + nt->const_id_cap, 0, sizeof(int) * (size_t)(nc - nt->const_id_cap));
+  nt->const_id = grown;
+  nt->const_id_cap = nc;
+}
+
+void nt_const_id_set(NodeTable *nt, int id, int cid) {
+  if (!nt || id < 0 || id >= nt->count) return;
+  if (cid < 0) {
+    if (nt->const_id && id < nt->const_id_cap) nt->const_id[id] = 0;
+    return;
+  }
+  nt_const_id_ensure(nt, id + 1);
+  nt->const_id[id] = cid + 1;
+}
+
+void nt_const_id_clear(NodeTable *nt) {
+  if (nt && nt->const_id && nt->const_id_cap > 0)
+    memset(nt->const_id, 0, sizeof(int) * (size_t)nt->const_id_cap);
+}
+
 void nt_truncate(NodeTable *nt, int count) {
+  if (count < nt->elab_mark) nt->elab_touched = 1;
   if (count < 0 || count >= nt->count) return;
+  if (nt->pass_flags && count < nt->pass_flags_cap) {
+    int hi = nt->count < nt->pass_flags_cap ? nt->count : nt->pass_flags_cap;
+    if (hi > count) memset(nt->pass_flags + count, 0, sizeof(unsigned) * (size_t)(hi - count));
+  }
+  if (nt->const_id && count < nt->const_id_cap) {
+    int hi = nt->count < nt->const_id_cap ? nt->count : nt->const_id_cap;
+    if (hi > count) memset(nt->const_id + count, 0, sizeof(int) * (size_t)(hi - count));
+  }
   /* (the dropped nodes' slots counted toward the nodes they held) */
   par_drop(nt);
   if (count < nt->low_mark) nt->low_touched = 1;   /* (the ids from count on are made again) */
+  nt->kind_retype_ver++;
+  nt->lvw_ver++;
+  nt->const_ver++;
+  nki_drop(nt);
   nt->count = count;
 }
 
 void nt_parents_moved(NodeTable *nt, int parent, int old, int with) {
+  nt_elab_touch(nt, parent);
   if (old == with) return;
   par_link(nt, parent, with);
   par_unlink(nt, parent, old);
@@ -323,10 +699,21 @@ NodeTable *nt_new_table(void) {
    below the mark an index was built to (low_mark). */
 static void nt_low_touch(NodeTable *nt, int id) {
   if (id < nt->low_mark) nt->low_touched = 1;
+  nt_elab_touch(nt, id);
 }
 void nt_low_watch(NodeTable *nt) {
   nt->low_mark = nt->count;
   nt->low_touched = 0;
+}
+void nt_elab_watch(NodeTable *nt) {
+  nt->elab_mark = nt->count;
+  nt->elab_touched = nt->elab_adopted = 0;
+  /* (a record built while a swap is open places the swapped-in tree, which its restore takes back unseen) */
+  if (nt->elab_open) nt->elab_built_open = 1;
+}
+/* an edit of node id (one nt_low_touch does not see: an int, a ref or an array field), outside a swap */
+static void nt_elab_touch(NodeTable *nt, int id) {
+  if (id < nt->elab_mark && !nt->elab_swaps) nt->elab_touched = 1;
 }
 
 /* The node at `id`, the table first extended to it; the slots it grows by
@@ -350,30 +737,96 @@ static SpNode *node_put(NodeTable *nt, int id) {
   return &nt->nodes[id];
 }
 
-void nt_put_type(NodeTable *nt, int id, const char *type) {
+void nt_put_kind(NodeTable *nt, int id, NodeKind kind) {
   SpNode *nd = node_put(nt, id);
-  if (nd) node_set_type(nt, nd, type, strlen(type));
+  if (nd) nd->kind = (unsigned char)kind;
+}
+void nt_put_pm_flags(NodeTable *nt, int id, unsigned flags) {
+  SpNode *nd = node_put(nt, id);
+  if (nd) nd->pm_flags = (unsigned char)(NT_PMF_VALID | (flags & 0x7cu));
+}
+/* Invalidate cached Prism flags on up to `depth` ancestors of `id`, or set
+   `stale_bit` on the table when the parent map is not live or `id` is shared. */
+static void pm_flags_clear_up(NodeTable *nt, int id, int depth, unsigned char stale_bit) {
+  if (nt->par && id >= 0 && id < nt->count && nt->par_nref[id] <= 1) {
+    int p = nt->par[id];
+    if (p >= 0 && p < nt->count) {
+      nt->nodes[p].pm_flags = 0;
+      if (depth > 1) {
+        if (nt->par_nref[p] > 1) { nt->pm_flags_stale |= stale_bit; return; }
+        int gp = nt->par[p];
+        if (gp >= 0 && gp < nt->count) nt->nodes[gp].pm_flags = 0;
+      }
+    }
+    return;
+  }
+  nt->pm_flags_stale |= stale_bit;
+}
+static void pm_flags_on_retype(NodeTable *nt, int id, NodeKind was, NodeKind now) {
+  if (was == now) return;
+  if (was == NK_SplatNode || now == NK_SplatNode)
+    pm_flags_clear_up(nt, id, 1, NT_PMF_STALE_ARGS | NT_PMF_STALE_ARR);
+  else if (was == NK_KeywordHashNode || now == NK_KeywordHashNode ||
+           was == NK_ForwardingArgumentsNode || now == NK_ForwardingArgumentsNode ||
+           was == NK_BlockArgumentNode || now == NK_BlockArgumentNode)
+    pm_flags_clear_up(nt, id, 1, NT_PMF_STALE_ARGS);
+  if (was == NK_AssocSplatNode || now == NK_AssocSplatNode)
+    pm_flags_clear_up(nt, id, 2, NT_PMF_STALE_ARGS | NT_PMF_STALE_KWH);
+  else if (was == NK_AssocNode || was == NK_SymbolNode)
+    pm_flags_clear_up(nt, id, 2, NT_PMF_STALE_KWH);
+  if (was == NK_StringNode || now == NK_StringNode ||
+      was == NK_InterpolatedStringNode || now == NK_InterpolatedStringNode ||
+      was == NK_EmbeddedStatementsNode || now == NK_EmbeddedStatementsNode ||
+      was == NK_EmbeddedVariableNode || now == NK_EmbeddedVariableNode)
+    nt->pm_flags_stale |= NT_PMF_STALE_ISTR;
+}
+void nt_put_name_sym(NodeTable *nt, int id, SpSymId sym) {
+  if (sym && nt->sym_len[sym] == 16 && memcmp(nt->sym_cstr[sym], "__cext_extension", 16) == 0)
+    nt->has_cext_decls = 1;
+  SpNode *nd = node_put(nt, id);
+  if (nd && !nd->name_sym) nd->name_sym = sym;
+}
+void nt_put_str_sym(NodeTable *nt, int id, const char *key, SpSymId sym) {
+  if (!sym) return;
+  size_t klen = strlen(key);
+  if (klen == 4 && memcmp(key, "name", 4) == 0) {
+    nt_put_name_sym(nt, id, sym);
+    return;
+  }
+  SpNode *nd = node_put(nt, id);
+  if (nd) node_add_str(nt, nd, key, klen, (char *)nt->sym_cstr[sym], nt->sym_len[sym], 1);
 }
 void nt_put_str(NodeTable *nt, int id, const char *key, const char *val, size_t len) {
-  if (len == 16 && !memcmp(val, "__cext_extension", 16) && !strcmp(key, "name")) nt->has_cext_decls = 1;
+  size_t klen = strlen(key);
+  if (klen == 4 && memcmp(key, "name", 4) == 0) {
+    SpSymId sym = nt_sym_intern(nt, val, len);
+    nt_put_name_sym(nt, id, sym);
+    return;
+  }
   SpNode *nd = node_put(nt, id);
-  if (nd) node_add_str(nd, key, strlen(key), dup_n(val, len), len);
+  if (nd) {
+    unsigned char pooled = 0;
+    char *v = nt_val_alloc(nt, val, len, &pooled);
+    node_add_str(nt, nd, key, klen, v, len, pooled);
+  }
 }
 void nt_put_int(NodeTable *nt, int id, const char *key, long long val) {
   SpNode *nd = node_put(nt, id);
-  if (nd) node_add_int(nd, key, strlen(key), val);
+  if (nd) node_add_int(nt, nd, key, strlen(key), val);
 }
 void nt_put_ref(NodeTable *nt, int id, const char *key, int child) {
   SpNode *nd = node_put(nt, id);
   if (!nd) return;
-  node_add_ref(nd, key, strlen(key), child);
-  nt_place(nt, id, child, 'r', nd->nr - 1);
+  int hs = nt_hot_ref_slot(key);
+  node_add_ref(nt, nd, key, strlen(key), child);
+  int slot = (hs >= 0 && ((nd->rmask >> hs) & 1)) ? (int)nd->hpos[hs] : node_ref_count(nd) - 1;
+  nt_place(nt, id, child, 'r', slot);
   par_link(nt, id, child);
 }
 void nt_put_arr(NodeTable *nt, int id, const char *key, int *ids, int n) {
   SpNode *nd = node_put(nt, id);
   if (!nd) { free(ids); return; }
-  node_add_arr(nd, key, strlen(key), ids, n);
+  node_add_arr(nt, nd, key, strlen(key), ids, n);
   for (int e = 0; e < n; e++) { nt_place(nt, id, ids[e], 'a', nd->na - 1); par_link(nt, id, ids[e]); }
 }
 void nt_put_content(NodeTable *nt, int id, const char *content) {
@@ -427,8 +880,12 @@ unsigned long long nt_content_hash(const NodeTable *nt) {
   h = nt_hash_bytes(h, &nt->count, sizeof nt->count);
   for (int id = 0; id < nt->count; id++) {
     const SpNode *nd = &nt->nodes[id];
-    h = nt_hash_str(h, nd->type);
+    h = nt_hash_str(h, sp_kind_str(nd->kind));
     h = nt_hash_str(h, nd->content);
+    if (nd->name_sym) {
+      h = nt_hash_str(h, "name");
+      h = nt_hash_bytes(h, nt->sym_cstr[nd->name_sym], nt->sym_len[nd->name_sym]);
+    }
     for (int j = 0; j < nd->ns; j++) {
       h = nt_hash_str(h, nd->s[j].key);
       h = nt_hash_bytes(h, nd->s[j].val, nd->s[j].val_len);
@@ -439,18 +896,53 @@ unsigned long long nt_content_hash(const NodeTable *nt) {
         h = nt_hash_str(h, NT_POS_KEYS[k]);
         h = nt_hash_bytes(h, &v, sizeof v);
       }
+    if (nd->himask & NT_HI_DECL) {
+      long long v = nd->decl;
+      h = nt_hash_str(h, "decl");
+      h = nt_hash_bytes(h, &v, sizeof v);
+    }
+    if (nd->himask & NT_HI_DEPTH) {
+      long long v = nd->depth;
+      h = nt_hash_str(h, "depth");
+      h = nt_hash_bytes(h, &v, sizeof v);
+    }
+    if (nd->himask & NT_HI_VALUE) {
+      long long v = nd->hval;
+      h = nt_hash_str(h, "value");
+      h = nt_hash_bytes(h, &v, sizeof v);
+    }
+    if (nd->himask & NT_HI_FLAGS) {
+      long long v = nd->hval;
+      h = nt_hash_str(h, "flags");
+      h = nt_hash_bytes(h, &v, sizeof v);
+    }
     for (int j = 0; j < nd->ni; j++) {
       h = nt_hash_str(h, nd->i[j].key);
       h = nt_hash_bytes(h, &nd->i[j].val, sizeof nd->i[j].val);
     }
-    for (int j = 0; j < nd->nr; j++) {
-      h = nt_hash_str(h, nd->r[j].key);
-      h = nt_hash_bytes(h, &nd->r[j].ref, sizeof nd->r[j].ref);
+    for (int k = 0; k < NT_CF_COUNT; k++)
+      if ((nd->cmask >> k) & 1) {
+        long long v = (nd->cflags >> k) & 1;
+        h = nt_hash_str(h, NT_CFLAG_KEYS[k]);
+        h = nt_hash_bytes(h, &v, sizeof v);
+      }
+    int nrefs = node_ref_count(nd);
+    for (int j = 0; j < nrefs; j++) {
+      int loc = node_ref_locate(nd, j);
+      const char *rk = loc >= 0 ? NT_HREF_KEYS[loc] : nd->r[-loc - 1].key;
+      int rv = loc >= 0 ? nd->href[loc] : nd->r[-loc - 1].ref;
+      h = nt_hash_str(h, rk);
+      h = nt_hash_bytes(h, &rv, sizeof rv);
     }
     for (int j = 0; j < nd->na; j++) {
       h = nt_hash_str(h, nd->a[j].key);
       h = nt_hash_bytes(h, nd->a[j].ids, sizeof(int) * (size_t)nd->a[j].n);
     }
+  }
+  for (int i = 0; i < nt->nload_cands; i++) {
+    h = nt_hash_bytes(h, &nt->load_cands[i].node, sizeof nt->load_cands[i].node);
+    h = nt_hash_bytes(h, &nt->load_cands[i].n, sizeof nt->load_cands[i].n);
+    h = nt_hash_bytes(h, nt->load_cands[i].files, sizeof(int) * (size_t)nt->load_cands[i].n);
   }
   return h;
 }
@@ -470,16 +962,32 @@ void nt_dump(const NodeTable *nt, FILE *out) {
   }
   for (int id = 0; id < nt->count; id++) {
     const SpNode *nd = &nt->nodes[id];
-    if (nd->type) fprintf(out, "N %d %s\n", id, nd->type);
+    if (nd->kind) fprintf(out, "N %d %s\n", id, sp_kind_names[nd->kind - 1]);
+    if (nd->name_sym) {
+      fprintf(out, "S %d name ", id);
+      dump_escaped(out, nt->sym_cstr[nd->name_sym], nt->sym_len[nd->name_sym]);
+      fputc('\n', out);
+    }
     for (int j = 0; j < nd->ns; j++) {
       fprintf(out, "S %d %s ", id, nd->s[j].key);
       dump_escaped(out, nd->s[j].val, nd->s[j].val_len);
       fputc('\n', out);
     }
     for (int k = 0; k < 4; k++) if ((nd->posmask >> k) & 1) fprintf(out, "I %d %s %d\n", id, NT_POS_KEYS[k], nd->pos[k]);
+    if (nd->himask & NT_HI_DECL)  fprintf(out, "I %d decl %d\n", id, nd->decl);
+    if (nd->himask & NT_HI_DEPTH) fprintf(out, "I %d depth %u\n", id, (unsigned)nd->depth);
+    if (nd->himask & NT_HI_VALUE) fprintf(out, "I %d value %lld\n", id, nd->hval);
+    if (nd->himask & NT_HI_FLAGS) fprintf(out, "I %d flags %lld\n", id, nd->hval);
     for (int j = 0; j < nd->ni; j++) fprintf(out, "I %d %s %lld\n", id, nd->i[j].key, nd->i[j].val);
+    for (int k = 0; k < NT_CF_COUNT; k++) if ((nd->cmask >> k) & 1) fprintf(out, "I %d %s %d\n", id, NT_CFLAG_KEYS[k], (int)((nd->cflags >> k) & 1));
     if (nd->content) fprintf(out, "F %d value %s\n", id, nd->content);
-    for (int j = 0; j < nd->nr; j++) fprintf(out, "R %d %s %d\n", id, nd->r[j].key, nd->r[j].ref);
+    int nrefs = node_ref_count(nd);
+    for (int j = 0; j < nrefs; j++) {
+      int loc = node_ref_locate(nd, j);
+      const char *rk = loc >= 0 ? NT_HREF_KEYS[loc] : nd->r[-loc - 1].key;
+      int rv = loc >= 0 ? nd->href[loc] : nd->r[-loc - 1].ref;
+      fprintf(out, "R %d %s %d\n", id, rk, rv);
+    }
     for (int j = 0; j < nd->na; j++) {
       fprintf(out, "A %d %s ", id, nd->a[j].key);
       for (int k = 0; k < nd->a[j].n; k++) fprintf(out, k ? ",%d" : "%d", nd->a[j].ids[k]);
@@ -510,7 +1018,11 @@ static void nt_subtree_collect(NodeTable *nt, int id, int **list, int *n, int *c
   }
   (*list)[(*n)++] = id;
   SpNode *nd = &nt->nodes[id];
-  for (int j = 0; j < nd->nr; j++) nt_subtree_collect(nt, nd->r[j].ref, list, n, cap);
+  int nrefs = node_ref_count(nd);
+  for (int j = 0; j < nrefs; j++) {
+    int loc = node_ref_locate(nd, j);
+    nt_subtree_collect(nt, loc >= 0 ? nd->href[loc] : nd->r[-loc - 1].ref, list, n, cap);
+  }
   for (int j = 0; j < nd->na; j++)
     for (int k = 0; k < nd->a[j].n; k++) nt_subtree_collect(nt, nd->a[j].ids[k], list, n, cap);
 }
@@ -541,6 +1053,9 @@ int *nt_subtree_ids(NodeTable *nt, const int *roots, int n, int *out) {
 void nt_subtree_blank(NodeTable *nt, int id) {
   if (id < 0 || id >= nt->count) return;
   SpNode *nd = &nt->nodes[id];
+  if (nd->rmask)
+    for (int k = 0; k < NT_HREF_COUNT; k++)
+      if ((nd->rmask >> k) & 1) nt_subtree_blank(nt, nd->href[k]);
   for (int j = 0; j < nd->nr; j++) nt_subtree_blank(nt, nd->r[j].ref);
   for (int j = 0; j < nd->na; j++)
     for (int k = 0; k < nd->a[j].n; k++) nt_subtree_blank(nt, nd->a[j].ids[k]);
@@ -570,33 +1085,66 @@ int nt_clone_subtree(NodeTable *nt, int root) {
     nt->node_cap = nc;
   }
   memset(&nt->nodes[base], 0, sizeof(SpNode) * (size_t)sn);
+  if (nt->pass_flags) {
+    nt_pass_flags_ensure(nt, base + sn);
+    memset(&nt->pass_flags[base], 0, sizeof(unsigned) * (size_t)sn);
+    for (int i = 0; i < sn; i++)
+      if (list[i] < nt->pass_flags_cap) nt->pass_flags[base + i] = nt->pass_flags[list[i]];
+  }
+  if (nt->const_id) {
+    nt_const_id_ensure(nt, base + sn);
+    memset(&nt->const_id[base], 0, sizeof(int) * (size_t)sn);
+    for (int i = 0; i < sn; i++)
+      if (list[i] < nt->const_id_cap) nt->const_id[base + i] = nt->const_id[list[i]];
+  }
   for (int i = 0; i < sn; i++) {
     SpNode *src = &nt->nodes[list[i]];
     SpNode *dst = &nt->nodes[base + i];
-    if (src->type)    dst->type    = dup_n(src->type, strlen(src->type));
+    dst->kind = src->kind;
     if (src->content) dst->content = dup_n(src->content, strlen(src->content));
+    dst->name_sym = src->name_sym;
     dst->ns = dst->cs = src->ns;
     if (src->ns) { dst->s = nt_alloc(sizeof(SpStrField) * (size_t)src->ns);
       for (int j = 0; j < src->ns; j++) {
-        dst->s[j].key = dup_n(src->s[j].key, strlen(src->s[j].key)); dst->s[j].disc = src->s[j].disc;
+        dst->s[j].key = src->s[j].key; dst->s[j].disc = src->s[j].disc;
         dst->s[j].val_len = src->s[j].val_len;
-        dst->s[j].val = dup_n(src->s[j].val, src->s[j].val_len);
+        if (src->s[j].pooled) {
+          dst->s[j].pooled = 1;
+          dst->s[j].val = src->s[j].val;
+        }
+        else {
+          dst->s[j].pooled = 0;
+          dst->s[j].val = dup_n(src->s[j].val, src->s[j].val_len);
+        }
       } }
     memcpy(dst->pos, src->pos, sizeof dst->pos); dst->posmask = src->posmask;
+    dst->cflags = src->cflags; dst->cmask = src->cmask; dst->pm_flags = src->pm_flags;
+    dst->himask = src->himask; dst->depth = src->depth; dst->hval = src->hval;
+    if (src->himask & NT_HI_DECL) dst->decl = nt_clone_map(nt, base, src->decl);
     dst->ni = dst->ci = src->ni;
     if (src->ni) { dst->i = nt_alloc(sizeof(SpIntField) * (size_t)src->ni);
-      for (int j = 0; j < src->ni; j++) { dst->i[j].key = dup_n(src->i[j].key, strlen(src->i[j].key)); dst->i[j].disc = src->i[j].disc; dst->i[j].val = src->i[j].val; } }
+      for (int j = 0; j < src->ni; j++) {
+        dst->i[j].key = src->i[j].key; dst->i[j].disc = src->i[j].disc;
+        /* a local's decl names a scope: the copy of it when the scope is in the clone, else the same one */
+        dst->i[j].val = !strcmp(src->i[j].key, "decl") ? nt_clone_map(nt, base, (int)src->i[j].val) : src->i[j].val;
+      } }
+    dst->rmask = src->rmask;
+    if (src->rmask) {
+      memcpy(dst->hpos, src->hpos, sizeof dst->hpos);
+      for (int k = 0; k < NT_HREF_COUNT; k++)
+        if ((src->rmask >> k) & 1) dst->href[k] = nt_clone_map(nt, base, src->href[k]);
+    }
     dst->nr = dst->cr = src->nr;
     if (src->nr) { dst->r = nt_alloc(sizeof(SpRefField) * (size_t)src->nr);
       for (int j = 0; j < src->nr; j++) {
-        dst->r[j].key = dup_n(src->r[j].key, strlen(src->r[j].key));
+        dst->r[j].key = src->r[j].key;
         dst->r[j].disc = src->r[j].disc;
         dst->r[j].ref = nt_clone_map(nt, base, src->r[j].ref);
       } }
     dst->na = dst->ca = src->na;
     if (src->na) { dst->a = nt_alloc(sizeof(SpArrField) * (size_t)src->na);
       for (int j = 0; j < src->na; j++) {
-        dst->a[j].key = dup_n(src->a[j].key, strlen(src->a[j].key));
+        dst->a[j].key = src->a[j].key;
         dst->a[j].disc = src->a[j].disc;
         dst->a[j].n = src->a[j].n;
         dst->a[j].ids = nt_alloc(sizeof(int) * (size_t)src->a[j].n);
@@ -608,6 +1156,20 @@ int nt_clone_subtree(NodeTable *nt, int root) {
   nt_aux(nt, nt->count - 1);
   nt_aux_reset(nt, base, nt->count);
   if (nt->orig_lo) for (int i = 0; i < sn; i++) nt_set_origin(nt, base + i, list[i], 'c', 0);
+  /* a copy of a scope is the same declaration of its locals as its source, run at another place: it keeps the
+     slots, and names the scope it is a copy of (the first of a chain of copies) */
+  for (int i = 0; i < sn; i++) {
+    NodeKind k = nt_kind(nt, base + i);
+    if (k == NK_BlockNode || k == NK_LambdaNode || k == NK_ClassNode || k == NK_ModuleNode || k == NK_DefNode)
+      nt_node_set_int(nt, base + i, "clone_of", nt_int(nt, list[i], "clone_of", list[i]));
+    if (k == NK_LoadNode && nt->nload_cands) {
+      int nc = 0;
+      const int *cf = nt_load_cands(nt, list[i], &nc);
+      if (nc > 0) nt_add_load_cands(nt, base + i, cf, nc);
+    }
+    if (nt_is_lvw_kind(k)) nt->lvw_ver++;
+    if (nt_is_const_write_or_hdr_kind(k)) nt->const_ver++;
+  }
   nt->version++; nt->edits++;
   par_cover(nt);
   for (int i = 0; i < sn; i++) par_node(nt, base + i);
@@ -625,15 +1187,17 @@ static void nki_drop(NodeTable *nt);
    has to keep the id: the parent's ref names it. */
 void nt_node_set_type(NodeTable *nt, int id, const char *type) {
   if (id < 0 || id >= nt->count || !type) return;
-  NodeKind was = nt_kind(nt, id);
+  NodeKind was = (NodeKind)nt->nodes[id].kind;
   SpNode *nd = &nt->nodes[id];
   nt_low_touch(nt, id);
-  node_set_type(nt, nd, type, strlen(type));
-  nd->kind = 0;          /* the cached NodeKind is stale now */
+  NodeKind now = sp_kind_from_name(type);
+  nd->kind = (unsigned char)now;
+  nd->pm_flags = 0;
+  pm_flags_on_retype(nt, id, was, now);
   nt->version++; nt->edits++;
   nki_retyped(nt, id, was);
 }
-int nt_new_node(NodeTable *nt, const char *type) {
+static int nt_new_kind(NodeTable *nt, NodeKind kind) {
   if (nt->count >= nt->node_cap) {
     int nc = nt->node_cap ? nt->node_cap * 2 : 8;
     if (nc <= nt->count) nc = nt->count + 1;
@@ -647,9 +1211,16 @@ int nt_new_node(NodeTable *nt, const char *type) {
   nt_aux_reset(nt, id, id + 1);
   SpNode *nd = &nt->nodes[id];
   memset(nd, 0, sizeof(SpNode));
-  if (type) node_set_type(nt, nd, type, strlen(type));
+  if (nt->pass_flags && id < nt->pass_flags_cap) nt->pass_flags[id] = 0;
+  if (nt->const_id && id < nt->const_id_cap) nt->const_id[id] = 0;
+  nd->kind = (unsigned char)kind;
+  if (nt_is_lvw_kind(kind)) nt->lvw_ver++;
+  if (nt_is_const_write_or_hdr_kind(kind)) nt->const_ver++;
   par_cover(nt);
   return id;
+}
+int nt_new_node(NodeTable *nt, const char *type) {
+  return nt_new_kind(nt, sp_kind_from_name(type));
 }
 int nt_appended_only_local_reads(const NodeTable *nt, int from) {
   if (from < 0) return 0;
@@ -687,6 +1258,30 @@ int nt_new_int(NodeTable *nt, long long v) {
   return n;
 }
 
+void nt_copy_loc(NodeTable *nt, int id, int like) {
+  nt_node_set_int(nt, id, "node_line", nt_int(nt, like, "node_line", 0));
+  nt_node_set_int(nt, id, "node_file", nt_int(nt, like, "node_file", 0));
+  nt_node_set_int(nt, id, "node_col", nt_int(nt, like, "node_col", 0));
+}
+
+int nt_new_str_like(NodeTable *nt, int like, const char *s) {
+  int n = nt_new_node(nt, "StringNode");
+  if (n < 0) return -1;
+  if (like >= 0) nt_copy_loc(nt, n, like);
+  nt_node_set_str(nt, n, "unescaped", s);
+  nt_node_set_str(nt, n, "content", s);
+  return n;
+}
+
+int nt_str_freeze(NodeTable *nt, int n) {
+  if (n >= 0) nt_node_set_int(nt, n, "fzl", 1);
+  return n;
+}
+
+int nt_new_frozen_str_like(NodeTable *nt, int like, const char *s) {
+  return nt_str_freeze(nt, nt_new_str_like(nt, like, s));
+}
+
 /* Turn an existing node INTO a node of another type, dropping every field it
    carried. A desugar that rewrites one construct as another needs the result
    to BE the new node rather than a wrapper around it, because consumers
@@ -699,50 +1294,88 @@ void nt_node_reset(NodeTable *nt, int id, const char *type) {
   NodeKind was = nt_kind(nt, id);
   nt->version++; nt->edits++;
   nt_low_touch(nt, id);
-  nt_retire(nt, nd->type); nd->type = NULL;
   nt_retire(nt, nd->content); nd->content = NULL;
-  for (int j = 0; j < nd->ns; j++) { nt_retire(nt, nd->s[j].key); nt_retire(nt, nd->s[j].val); }
-  for (int j = 0; j < nd->ni; j++) free(nd->i[j].key);
+  nd->name_sym = SP_SYM_NONE;
+  for (int j = 0; j < nd->ns; j++) if (!nd->s[j].pooled) nt_retire(nt, nd->s[j].val);
   int nk = 0, *kids = NULL;
   if (nt->par) {
     for (int j = 0; j < nd->na; j++) nk += nd->a[j].n;
-    kids = nt_alloc(sizeof(int) * ((size_t)nk + (size_t)nd->nr + 1));
+    kids = nt_alloc(sizeof(int) * ((size_t)nk + (size_t)nd->nr + NT_HREF_COUNT + 1));
     nk = 0;
+    if (nd->rmask)
+      for (int k = 0; k < NT_HREF_COUNT; k++)
+        if ((nd->rmask >> k) & 1) kids[nk++] = nd->href[k];
     for (int j = 0; j < nd->nr; j++) kids[nk++] = nd->r[j].ref;
     for (int j = 0; j < nd->na; j++) for (int e = 0; e < nd->a[j].n; e++) kids[nk++] = nd->a[j].ids[e];
   }
-  for (int j = 0; j < nd->nr; j++) free(nd->r[j].key);
-  for (int j = 0; j < nd->na; j++) { free(nd->a[j].key); free(nd->a[j].ids); }
+  for (int j = 0; j < nd->na; j++) free(nd->a[j].ids);
   nd->ns = nd->ni = nd->nr = nd->na = 0;
+  nd->rmask = 0;
   for (int i = 0; i < nk; i++) par_unlink(nt, id, kids[i]);
   free(kids);
   nd->posmask = 0;
-  nd->kind = 0;
-  if (type) node_set_type(nt, nd, type, strlen(type));
+  nd->himask = 0;
+  nd->decl = 0;
+  nd->depth = 0;
+  nd->hval = 0;
+  nd->cflags = 0;
+  nd->cmask = 0;
+  nd->pm_flags = 0;
+  if (nt->pass_flags && id < nt->pass_flags_cap) nt->pass_flags[id] = 0;
+  if (nt->const_id && id < nt->const_id_cap) nt->const_id[id] = 0;
+  NodeKind now = sp_kind_from_name(type);
+  nd->kind = (unsigned char)now;
+  pm_flags_on_retype(nt, id, was, now);
   nki_retyped(nt, id, was);
 }
 
-/* A constant's key (elab_const_keys' "ckey") is of the name it had: a
-   rename after it, even to the same text, leaves the key behind */
-static void nt_stale_ckey(NodeTable *nt, SpNode *nd) {
-  for (int j = 0; j < nd->ns; j++)
-    if (sp_streq(nd->s[j].key, "ckey_at") && nd->s[j].val_len) {
-      nt_retire(nt, nd->s[j].val); nd->s[j].val = dup_n("", 0); nd->s[j].val_len = 0;
-    }
+void nt_node_reset_keep_loc(NodeTable *nt, int id, const char *type) {
+  SpNode *nd = (SpNode *)node_at(nt, id);
+  if (!nd) return;
+  unsigned char locmask = (unsigned char)(nd->posmask & 7u);
+  int loc[3] = { nd->pos[0], nd->pos[1], nd->pos[2] };
+  nt_node_reset(nt, id, type);
+  nd->posmask = locmask;
+  nd->pos[0] = loc[0];
+  nd->pos[1] = loc[1];
+  nd->pos[2] = loc[2];
 }
-void nt_node_set_str(NodeTable *nt, int id, const char *key, const char *val) {
+
+void nt_node_set_name_sym(NodeTable *nt, int id, SpSymId sym) {
   SpNode *nd = (SpNode *)node_at(nt, id);
   if (!nd) return;
   nt->version++; nt->edits++;
+  if (nt_is_lvw_kind(nt_kind(nt, id))) nt->lvw_ver++;
+  if (nt_is_const_ref_or_hdr_kind(nt_kind(nt, id))) nt->const_ver++;
   nt_low_touch(nt, id);
+  if (sym && nt->sym_len[sym] == 16 && memcmp(nt->sym_cstr[sym], "__cext_extension", 16) == 0)
+    nt->has_cext_decls = 1;
+  /* A constant's ConstId is of the name it had: renaming clears it. */
+  if (nt->const_id && id < nt->const_id_cap) nt->const_id[id] = 0;
+  nd->name_sym = sym;
+}
+
+void nt_node_set_str(NodeTable *nt, int id, const char *key, const char *val) {
   size_t klen = strlen(key), vlen = strlen(val);
-  if (vlen == 16 && !strcmp(val, "__cext_extension") && !strcmp(key, "name")) nt->has_cext_decls = 1;
-  if (!strcmp(key, "name")) nt_stale_ckey(nt, nd);
+  if (klen == 4 && memcmp(key, "name", 4) == 0) {
+    SpSymId sym = nt_sym_intern(nt, val, vlen);
+    nt_node_set_name_sym(nt, id, sym);
+    return;
+  }
+  SpNode *nd = (SpNode *)node_at(nt, id);
+  if (!nd) return;
+  nt->version++; nt->edits++;
+  if (nt_is_lvw_kind(nt_kind(nt, id))) nt->lvw_ver++;
+  if (nt_is_const_ref_or_hdr_kind(nt_kind(nt, id))) nt->const_ver++;
+  nt_low_touch(nt, id);
+  unsigned char pooled = 0;
+  char *nv = nt_val_alloc(nt, val, vlen, &pooled);
   for (int j = 0; j < nd->ns; j++)
     if (sp_streq(nd->s[j].key, key)) {
-      nt_retire(nt, nd->s[j].val); nd->s[j].val = dup_n(val, vlen); nd->s[j].val_len = vlen; return;
+      if (!nd->s[j].pooled) nt_retire(nt, nd->s[j].val);
+      nd->s[j].val = nv; nd->s[j].val_len = vlen; nd->s[j].pooled = pooled; return;
     }
-  node_add_str(nd, key, klen, dup_n(val, vlen), vlen);
+  node_add_str(nt, nd, key, klen, nv, vlen, pooled);
 }
 
 /* rename_log's entry for the rename about to be counted */
@@ -760,45 +1393,116 @@ char *nt_node_swap_str(NodeTable *nt, int id, const char *key, const char *val) 
   SpNode *nd = (SpNode *)node_at(nt, id);
   if (!nd) return NULL;
   nt->version++;
-  nt_low_touch(nt, id);
+  if (nt_is_lvw_kind(nt_kind(nt, id))) nt->lvw_ver++;
+  if (nt_is_const_ref_or_hdr_kind(nt_kind(nt, id))) nt->const_ver++;
   if (nt_kind(nt, id) == NK_CallNode && sp_streq(key, "name")) {
     nt_rename_note(nt, nt_str(nt, id, "name"), val);
     nt->rename_version++;
   }
   size_t vlen = strlen(val);
-  for (int j = 0; j < nd->ns; j++)
-    if (sp_streq(nd->s[j].key, key)) {
-      char *held = nd->s[j].val;
-      nd->s[j].val = dup_n(val, vlen); nd->s[j].val_len = vlen;
-      return held;
+  char *held = NULL;
+  const char *skey = NULL, *snew = NULL;
+  SpSymId old_sym = SP_SYM_NONE;
+  unsigned char old_pooled = 0;
+  if (nt_is_name_key(key)) {
+    old_sym = nd->name_sym;
+    old_pooled = 1;
+    held = old_sym ? (char *)nt->sym_cstr[old_sym] : NULL;
+    SpSymId nsym = nt_sym_intern(nt, val, vlen);
+    nd->name_sym = nsym;
+    skey = "name"; snew = nt->sym_cstr[nsym];
+  } else {
+    unsigned char pooled = 0;
+    char *nv = nt_val_alloc(nt, val, vlen, &pooled);
+    int found = 0;
+    for (int j = 0; j < nd->ns; j++)
+      if (sp_streq(nd->s[j].key, key)) {
+        held = nd->s[j].val;
+        old_pooled = nd->s[j].pooled;
+        nd->s[j].val = nv; nd->s[j].val_len = vlen; nd->s[j].pooled = pooled;
+        skey = nd->s[j].key; snew = nd->s[j].val;
+        found = 1;
+        break;
+      }
+    if (!found) {
+      node_add_str(nt, nd, key, strlen(key), nv, vlen, pooled);
+      skey = nd->s[nd->ns - 1].key; snew = nd->s[nd->ns - 1].val;
     }
-  node_add_str(nd, key, strlen(key), dup_n(val, vlen), vlen);
-  return NULL;
+  }
+  if (nt->nstr_swaps < NT_STR_SWAPS_MAX && nt->str_swap_overflow == 0) {
+    nt->str_swaps[nt->nstr_swaps++] = (NtStrSwap){ id, skey, held, snew, old_sym, old_pooled };
+    nt->str_swap_ver++;
+  }
+  else {
+    nt->str_swap_overflow++;
+    nt_low_touch(nt, id);
+  }
+  return held;
 }
 
 void nt_node_restore_str(NodeTable *nt, int id, const char *key, char *held) {
   SpNode *nd = (SpNode *)node_at(nt, id);
-  if (!nd) { free(held); return; }
+  if (!nd) {
+    if (held && !nt_sym_has_ptr(nt, held, strlen(held))) free(held);
+    return;
+  }
   nt->version++;
-  nt_low_touch(nt, id);
+  if (nt_is_lvw_kind(nt_kind(nt, id))) nt->lvw_ver++;
+  if (nt_is_const_ref_or_hdr_kind(nt_kind(nt, id))) nt->const_ver++;
   if (nt_kind(nt, id) == NK_CallNode && sp_streq(key, "name")) {
     nt_rename_note(nt, nt_str(nt, id, "name"), held);
     nt->rename_version++;
   }
+  int matched = 0;
+  SpSymId matched_sym = SP_SYM_NONE;
+  unsigned char matched_pooled = 0;
+  if (nt->str_swap_overflow > 0) {
+    nt->str_swap_overflow--;
+  } else {
+    for (int i = nt->nstr_swaps - 1; i >= 0; i--) {
+      if (nt->str_swaps[i].id == id && sp_streq(nt->str_swaps[i].key, key) &&
+          nt->str_swaps[i].old_val == held) {
+        matched_sym = nt->str_swaps[i].old_sym;
+        matched_pooled = nt->str_swaps[i].old_pooled;
+        for (int k = i; k + 1 < nt->nstr_swaps; k++) nt->str_swaps[k] = nt->str_swaps[k + 1];
+        nt->nstr_swaps--;
+        nt->str_swap_ver++;
+        matched = 1;
+        break;
+      }
+    }
+  }
+  if (!matched) nt_low_touch(nt, id);
+  if (nt_is_name_key(key)) {
+    if (matched) nd->name_sym = matched_sym;
+    else nd->name_sym = held ? nt_sym_intern(nt, held, strlen(held)) : SP_SYM_NONE;
+    return;
+  }
   for (int j = 0; j < nd->ns; j++)
     if (sp_streq(nd->s[j].key, key)) {
-      nt_retire(nt, nd->s[j].val);
-      if (held) { nd->s[j].val = held; nd->s[j].val_len = strlen(held); return; }
+      if (!nd->s[j].pooled) nt_retire(nt, nd->s[j].val);
+      if (held) {
+        size_t hlen = strlen(held);
+        nd->s[j].val = held; nd->s[j].val_len = hlen;
+        nd->s[j].pooled = matched ? matched_pooled : (unsigned char)nt_sym_has_ptr(nt, held, hlen);
+        return;
+      }
       /* the swap added the key: the node had none */
-      nt_retire(nt, nd->s[j].key);
       memmove(&nd->s[j], &nd->s[j + 1], (size_t)(nd->ns - j - 1) * sizeof nd->s[0]);
       nd->ns--;
+      if (strcmp(key, "vis_enforce") == 0) nd->cflags &= (unsigned short)~NT_CF_VIS_ENFORCE;
+      else if (strcmp(key, "send_blind") == 0) nd->cflags &= (unsigned short)~NT_CF_SEND_BLIND;
       return;
     }
-  if (held) node_add_str(nd, key, strlen(key), held, strlen(held));
+  if (held) {
+    size_t hlen = strlen(held);
+    unsigned char hp = matched ? matched_pooled : (unsigned char)nt_sym_has_ptr(nt, held, hlen);
+    node_add_str(nt, nd, key, strlen(key), held, hlen, hp);
+  }
 }
 
 void nt_node_set_int(NodeTable *nt, int id, const char *key, long long val) {
+  nt_elab_touch(nt, id);
   SpNode *nd = (SpNode *)node_at(nt, id);
   if (!nd) return;
   int ps = nt_pos_slot(key);
@@ -808,33 +1512,156 @@ void nt_node_set_int(NodeTable *nt, int id, const char *key, long long val) {
     }
     return;
   }
+  int cs = nt_cflag_slot(key);
+  if (cs >= 0) {
+    unsigned short bit = (unsigned short)(1u << cs);
+    unsigned short nv = val ? bit : 0;
+    if (!(nd->cmask & bit) || (nd->cflags & bit) != nv) {
+      nd->cmask |= bit;
+      nd->cflags = (unsigned short)((nd->cflags & ~bit) | nv);
+      nt->edits++;
+    }
+    return;
+  }
+  size_t klen = strlen(key);
+  if (klen == 4 && memcmp(key, "decl", 4) == 0 && val >= INT_MIN && val <= INT_MAX) {
+    if (!(nd->himask & NT_HI_DECL) || nd->decl != (int)val) {
+      nd->decl = (int)val; nd->himask |= NT_HI_DECL; nt->edits++;
+    }
+    return;
+  }
+  if (klen == 5 && memcmp(key, "depth", 5) == 0) {
+    if (nd->himask & NT_HI_DEPTH) {
+      if (val >= 0 && val <= 255) {
+        if (nd->depth != (unsigned char)val) { nd->depth = (unsigned char)val; nt->edits++; }
+        return;
+      }
+      nd->himask &= (unsigned char)~NT_HI_DEPTH;
+    } else if (val >= 0 && val <= 255) {
+      int in_cold = 0;
+      for (int j = 0; j < nd->ni; j++)
+        if (sp_streq(nd->i[j].key, "depth")) { in_cold = 1; break; }
+      if (!in_cold) { nd->depth = (unsigned char)val; nd->himask |= NT_HI_DEPTH; nt->edits++; return; }
+    }
+  }
+  if (klen == 5 && memcmp(key, "value", 5) == 0) {
+    if (nd->himask & NT_HI_VALUE) {
+      if (nd->hval != val) { nd->hval = val; nt->edits++; }
+      return;
+    }
+    if (!(nd->himask & NT_HI_FLAGS)) {
+      nd->hval = val; nd->himask |= NT_HI_VALUE; nt->edits++;
+      return;
+    }
+  }
+  if (klen == 5 && memcmp(key, "flags", 5) == 0) {
+    if (nd->himask & NT_HI_FLAGS) {
+      if (nd->hval != val) { nd->hval = val; nt->edits++; }
+      return;
+    }
+    if (!(nd->himask & NT_HI_VALUE)) {
+      nd->hval = val; nd->himask |= NT_HI_FLAGS; nt->edits++;
+      return;
+    }
+  }
   for (int j = 0; j < nd->ni; j++)
     if (sp_streq(nd->i[j].key, key)) {
       if (nd->i[j].val != val) { nd->i[j].val = val; nt->edits++; }
       return;
     }
   nt->edits++;
-  node_add_int(nd, key, strlen(key), val);
+  node_add_int(nt, nd, key, klen, val);
 }
 
 void nt_node_set_ref(NodeTable *nt, int id, const char *key, int child) {
+  nt_elab_touch(nt, id);
   SpNode *nd = (SpNode *)node_at(nt, id);
   if (!nd) return;
+  if (nd->kind == NK_AssocNode) pm_flags_clear_up(nt, id, 1, NT_PMF_STALE_KWH);
+  if (nt_is_const_ref_or_hdr_kind((NodeKind)nd->kind)) nt->const_ver++;
+  int hs = nt_hot_ref_slot(key);
+  if (hs >= 0) {
+    if ((nd->rmask >> hs) & 1) {
+      if (nd->href[hs] != child) {
+        int was = nd->href[hs];
+        nd->href[hs] = child;
+        nt->edits++;
+        nt_parents_moved(nt, id, was, child);
+      }
+      nt_place(nt, id, child, 'r', nd->hpos[hs]);
+      return;
+    }
+    int pos = node_ref_count(nd);
+    if (pos < 255) {
+      nt->edits++;
+      nd->hpos[hs] = (unsigned char)pos;
+      nd->href[hs] = child;
+      nd->rmask |= (unsigned char)(1u << hs);
+      nt_place(nt, id, child, 'r', pos);
+      par_link(nt, id, child);
+      return;
+    }
+  }
   for (int j = 0; j < nd->nr; j++)
     if (sp_streq(nd->r[j].key, key)) {
       if (nd->r[j].ref != child) { int was = nd->r[j].ref; nd->r[j].ref = child; nt->edits++; nt_parents_moved(nt, id, was, child); }
-      nt_place(nt, id, child, 'r', j);
+      int slot = j, nrefs = node_ref_count(nd);
+      for (int s = 0; s < nrefs; s++)
+        if (node_ref_locate(nd, s) == -(j + 1)) { slot = s; break; }
+      nt_place(nt, id, child, 'r', slot);
       return;
     }
   nt->edits++;
-  node_add_ref(nd, key, strlen(key), child);
-  nt_place(nt, id, child, 'r', nd->nr - 1);
+  node_add_ref(nt, nd, key, strlen(key), child);
+  nt_place(nt, id, child, 'r', node_ref_count(nd) - 1);
   par_link(nt, id, child);
 }
 
+int *nt_node_swap_arr(NodeTable *nt, int id, const char *key, const int *ids, int n, int *old_n) {
+  int m = 0;
+  const int *cur = nt_arr(nt, id, key, &m);
+  int *held = malloc(sizeof(int) * (size_t)(m ? m : 1));
+  if (!held) nt_oom();
+  if (m) memcpy(held, cur, sizeof(int) * (size_t)m);
+  *old_n = m;
+  for (int k = 0; k < m; k++) {
+    int kept = 0;
+    for (int j = 0; j < n && !kept; j++) kept = ids[j] == held[k];
+    if (kept) continue;
+    if (nt->nelab_out == nt->celab_out) {
+      nt->celab_out = nt->celab_out ? 2 * nt->celab_out : 8;
+      nt->elab_out = sp_xrealloc(nt->elab_out, sizeof(int) * (size_t)nt->celab_out);
+      if (!nt->elab_out) nt_oom();
+    }
+    nt->elab_out[nt->nelab_out++] = held[k];
+  }
+  nt->elab_swaps++;   /* (this edit alone is no edit of the record's nodes) */
+  nt_node_set_arr(nt, id, key, ids, n);
+  nt->elab_swaps--;
+  nt->elab_open++;
+  return held;
+}
+void nt_node_restore_arr(NodeTable *nt, int id, const char *key, int *held, int n) {
+  for (int k = 0; k < n; k++)
+    for (int i = nt->nelab_out - 1; i >= 0; i--)
+      if (nt->elab_out[i] == held[k]) { nt->elab_out[i] = nt->elab_out[--nt->nelab_out]; break; }
+  nt->elab_swaps++;
+  nt_node_set_arr(nt, id, key, held, n);
+  nt->elab_swaps--;
+  if (nt->elab_open > 0) nt->elab_open--;
+  if (nt->elab_built_open) {
+    nt->elab_touched = 1;
+    if (!nt->elab_open) nt->elab_built_open = 0;
+  }
+  free(held);
+}
 void nt_node_set_arr(NodeTable *nt, int id, const char *key, const int *ids, int n) {
+  nt_elab_touch(nt, id);
   SpNode *nd = (SpNode *)node_at(nt, id);
   if (!nd) return;
+  nd->pm_flags = 0;
+  if (nd->kind == NK_KeywordHashNode) pm_flags_clear_up(nt, id, 1, NT_PMF_STALE_ARGS);
+  else if (nd->kind == NK_InterpolatedStringNode) nt->pm_flags_stale |= NT_PMF_STALE_ISTR;
   nt->edits++;
   int *copy = NULL;
   if (n > 0) {
@@ -844,7 +1671,7 @@ void nt_node_set_arr(NodeTable *nt, int id, const char *key, const int *ids, int
   int j = 0, *was = NULL, wn = 0;
   while (j < nd->na && !sp_streq(nd->a[j].key, key)) j++;
   if (j < nd->na) { was = nd->a[j].ids; wn = nd->a[j].n; nd->a[j].ids = copy; nd->a[j].n = n; }
-  else node_add_arr(nd, key, strlen(key), copy, n);
+  else node_add_arr(nt, nd, key, strlen(key), copy, n);
   for (int e = 0; e < n; e++) nt_place(nt, id, copy[e], 'a', j);
   par_relist(nt, id, was, wn, copy, n);
   free(was);
@@ -868,14 +1695,16 @@ int nt_paren_peel(NodeTable *nt, int n) {
 void nt_replace_child(NodeTable *nt, int parent, int old, int with) {
   SpNode *nd = (SpNode *)node_at(nt, parent);
   if (!nd || old == with) return;
+  if (nd->rmask)
+    for (int k = 0; k < NT_HREF_COUNT; k++)
+      if (((nd->rmask >> k) & 1) && nd->href[k] == old) nt_node_set_ref(nt, parent, NT_HREF_KEYS[k], with);
   for (int j = 0; j < nd->nr; j++)
     if (nd->r[j].ref == old) nt_node_set_ref(nt, parent, nd->r[j].key, with);
   for (int j = 0; j < nd->na; j++) {
     int n = nd->a[j].n, hit = 0;
     for (int e = 0; e < n; e++) hit |= nd->a[j].ids[e] == old;
     if (!hit) continue;
-    int *ids = malloc(sizeof(int) * (size_t)n);
-    if (!ids) { fprintf(stderr, "spinel: out of memory\n"); exit(1); }
+    int *ids = sp_xmalloc(sizeof(int) * (size_t)n);
     for (int e = 0; e < n; e++) ids[e] = nd->a[j].ids[e] == old ? with : nd->a[j].ids[e];
     nt_node_set_arr(nt, parent, nd->a[j].key, ids, n);
     free(ids);
@@ -885,8 +1714,8 @@ void nt_replace_child(NodeTable *nt, int parent, int old, int with) {
 void nt_add_autoload(NodeTable *nt, int node, int file, const char *name, const char *path) {
   if (nt->nautoloads == nt->cautoloads) {
     nt->cautoloads = nt->cautoloads ? 2 * nt->cautoloads : 8;
-    nt->autoloads = realloc(nt->autoloads, sizeof *nt->autoloads * (size_t)nt->cautoloads);
-    if (!nt->autoloads) { fprintf(stderr, "spinel: out of memory\n"); exit(1); }
+    nt->autoloads = sp_xrealloc(nt->autoloads,
+                                sizeof *nt->autoloads * (size_t)nt->cautoloads);
   }
   nt->autoloads[nt->nautoloads++] = (AutoloadRegistration){ node, file, 0, 0, dup_n(name, strlen(name)), path ? dup_n(path, strlen(path)) : NULL };
 }
@@ -897,19 +1726,64 @@ int nt_autoload_named(const NodeTable *nt, const char *name) {
   return 0;
 }
 
+void nt_add_load_cands(NodeTable *nt, int node, const int *files, int n) {
+  if (n <= 0 || !files) return;
+  int *copy = sp_xmalloc(sizeof(int) * (size_t)n);
+  memcpy(copy, files, sizeof(int) * (size_t)n);
+  int lo = 0, hi = nt->nload_cands;
+  if (hi > 0 && nt->load_cands[hi - 1].node < node) {
+    lo = hi;
+  } else {
+    while (lo < hi) {
+      int mid = lo + (hi - lo) / 2;
+      if (nt->load_cands[mid].node < node) lo = mid + 1;
+      else hi = mid;
+    }
+    if (lo < nt->nload_cands && nt->load_cands[lo].node == node) {
+      free(nt->load_cands[lo].files);
+      nt->load_cands[lo].files = copy;
+      nt->load_cands[lo].n = n;
+      return;
+    }
+  }
+  if (nt->nload_cands == nt->cload_cands) {
+    nt->cload_cands = nt->cload_cands ? 2 * nt->cload_cands : 8;
+    nt->load_cands = sp_xrealloc(nt->load_cands, sizeof *nt->load_cands * (size_t)nt->cload_cands);
+  }
+  if (lo < nt->nload_cands)
+    memmove(&nt->load_cands[lo + 1], &nt->load_cands[lo], sizeof *nt->load_cands * (size_t)(nt->nload_cands - lo));
+  nt->load_cands[lo] = (LoadCands){ node, copy, n };
+  nt->nload_cands++;
+}
+
+const int *nt_load_cands(const NodeTable *nt, int node, int *out_n) {
+  int lo = 0, hi = nt->nload_cands;
+  while (lo < hi) {
+    int mid = lo + (hi - lo) / 2;
+    if (nt->load_cands[mid].node < node) lo = mid + 1;
+    else hi = mid;
+  }
+  if (lo < nt->nload_cands && nt->load_cands[lo].node == node) {
+    if (out_n) *out_n = nt->load_cands[lo].n;
+    return nt->load_cands[lo].files;
+  }
+  if (out_n) *out_n = 0;
+  return NULL;
+}
+
 void nt_free(NodeTable *nt) {
+  if (nt) free(nt->elab_out);
   if (!nt) return;
   for (int k = 0; k < nt->count; k++) {
     SpNode *nd = &nt->nodes[k];
-    free(nd->type);
     free(nd->content);
-    for (int j = 0; j < nd->ns; j++) { free(nd->s[j].key); free(nd->s[j].val); }
-    for (int j = 0; j < nd->ni; j++) free(nd->i[j].key);
-    for (int j = 0; j < nd->nr; j++) free(nd->r[j].key);
-    for (int j = 0; j < nd->na; j++) { free(nd->a[j].key); free(nd->a[j].ids); }
+    for (int j = 0; j < nd->ns; j++) if (!nd->s[j].pooled) free(nd->s[j].val);
+    for (int j = 0; j < nd->na; j++) free(nd->a[j].ids);
     free(nd->s); free(nd->i); free(nd->r); free(nd->a);
   }
   free(nt->nodes);
+  free(nt->pass_flags);
+  free(nt->const_id);
   nki_drop(nt);
   free(nt->kind_gen);
   for (int i = 0; i < nt->nkind_retired; i++) free(nt->kind_retired[i]);
@@ -925,6 +1799,8 @@ void nt_free(NodeTable *nt) {
   free(nt->file_roots);
   for (int i = 0; i < nt->nautoloads; i++) { free(nt->autoloads[i].name); free(nt->autoloads[i].path); }
   free(nt->autoloads);
+  for (int i = 0; i < nt->nload_cands; i++) free(nt->load_cands[i].files);
+  free(nt->load_cands);
   free(nt->aux);
   free(nt->counts);
   free(nt->par); free(nt->par_nref);
@@ -933,7 +1809,15 @@ void nt_free(NodeTable *nt) {
   if (nt->holders) { free(nt->holders->par); free(nt->holders->stamp); free(nt->holders); }
   for (int i = 0; i < nt->nsplits; i++) { free(nt->splits[i].buf); free(nt->splits[i].names); }
   free(nt->splits);
+  free(nt->build_scope);
+  if (nt->slots) {
+    for (int i = 0; i < nt->slots->n; i++) { free(nt->slots->slot[i]); free(nt->slots->written[i]); }
+    free(nt->slots->slot); free(nt->slots->written); free(nt->slots->minted); free(nt->slots->hash); free(nt->slots);
+  }
+  free(nt->pm_sym_map);
+  nt_sym_free(nt->syms);
   if (nt->builders) { free(nt->builders->call); free(nt->builders->module); free(nt->builders->stamp); free(nt->builders); }
+  free(nt->ffi_libs);
   free(nt);
 }
 
@@ -942,8 +1826,7 @@ void nt_free(NodeTable *nt) {
 void nt_put_file_defers(NodeTable *nt, int fid) {
   if (fid < 0) return;
   if (fid >= nt->nfile_defers) {
-    unsigned char *grown = realloc(nt->file_defers, (size_t)fid + 1);
-    if (!grown) { fprintf(stderr, "spinel: out of memory\n"); exit(1); }
+    unsigned char *grown = sp_xrealloc(nt->file_defers, (size_t)fid + 1);
     for (int k = nt->nfile_defers; k <= fid; k++) grown[k] = 0;
     nt->file_defers = grown;
     nt->nfile_defers = fid + 1;
@@ -956,8 +1839,7 @@ int nt_file_defers(const NodeTable *nt, int fid) {
 void nt_put_file_tier(NodeTable *nt, int fid, int tier) {
   if (fid < 0) return;
   if (fid >= nt->nfile_tier) {
-    unsigned char *grown = realloc(nt->file_tier, (size_t)fid + 1);
-    if (!grown) { fprintf(stderr, "spinel: out of memory\n"); exit(1); }
+    unsigned char *grown = sp_xrealloc(nt->file_tier, (size_t)fid + 1);
     for (int k = nt->nfile_tier; k <= fid; k++) grown[k] = SP_LIB_NONE;
     nt->file_tier = grown;
     nt->nfile_tier = fid + 1;
@@ -995,40 +1877,6 @@ void nt_work_step(const char *name, unsigned long long since) {
   (void)since;
 #endif
 }
-const char *nt_type(const NodeTable *nt, int id) {
-  NT_WORK();
-  const SpNode *nd = node_at(nt, id);
-  return nd ? nd->type : NULL;
-}
-
-/* Sorted node-type names; index i corresponds to enum value (i + 1) because
-   NK_NONE = 0 precedes the X-macro entries. The X-macro list is alphabetically
-   sorted, so this array is sorted and bsearch-able. */
-static const char *const sp_kind_names[] = {
-#define X(n) #n,
-  SP_NODE_KINDS(X)
-#undef X
-};
-
-static int sp_kind_cmp(const void *a, const void *b) {
-  return strcmp((const char *)a, *(const char *const *)b);
-}
-
-NodeKind nt_kind_resolve(const NodeTable *nt, int id) {
-  SpNode *nd = (SpNode *)node_at(nt, id);
-  if (!nd) return NK_NONE;
-  if (nd->kind) return (NodeKind)(nd->kind - 1);  /* cached (stored as kind+1) */
-  NodeKind k = NK_NONE;
-  if (nd->type) {
-    const char *const *hit = (const char *const *)bsearch(
-        nd->type, sp_kind_names, sizeof sp_kind_names / sizeof sp_kind_names[0],
-        sizeof sp_kind_names[0], sp_kind_cmp);
-    if (hit) k = (NodeKind)((hit - sp_kind_names) + 1);
-  }
-  nd->kind = (int)k + 1;  /* cache; 0 stays "uncomputed" */
-  return k;
-}
-
 /* The node ids of each kind, ascending (matching a forward `for id` scan),
    kept in the table (kind_ids): the analyze passes each scan the whole
    table filtering by node kind, dozens of times per fixpoint iteration, and
@@ -1074,6 +1922,9 @@ void nt_kind_iter_close(NtKindIter *it) {
   nt->nkind_retired = 0;
 }
 static void nki_drop(NodeTable *nt) {
+  nt->kind_retype_ver++;
+  nt->lvw_ver++;
+  nt->const_ver++;
   nt->nkind_moved = 0;
   if (nt->kind_gen)
     for (int k = 0; k < NK__COUNT; k++) nt->kind_gen[k]++;
@@ -1105,7 +1956,13 @@ static void nki_grow(NodeTable *nt, int k, int need) {
    TrueNode and read its absent name. Noted with the kind it had; the next
    ask moves it. */
 static void nki_retyped(NodeTable *nt, int id, NodeKind was) {
-  if (!nt->kind_ids || id >= nt->kind_count || nt_kind(nt, id) == was) return;
+  NodeKind now = nt_kind(nt, id);
+  if (now != was) {
+    nt->kind_retype_ver++;
+    if (nt_is_lvw_kind(was) || nt_is_lvw_kind(now)) nt->lvw_ver++;
+    if (nt_is_const_ref_or_hdr_kind(was) || nt_is_const_ref_or_hdr_kind(now)) nt->const_ver++;
+  }
+  if (!nt->kind_ids || id >= nt->kind_count || now == was) return;
   if (nt->nkind_moved + 2 > nt->ckind_moved) {
     int nc = nt->ckind_moved ? nt->ckind_moved * 2 : 64;
     int *np = (int *)realloc(nt->kind_moved, (size_t)nc * sizeof(int));
@@ -1170,13 +2027,13 @@ static void nki_apply_moves(NodeTable *nt) {
 static void nki_refresh(NodeTable *nt) {
   if (nt->kind_ids && nt->kind_count > nt->count) nki_drop(nt);
   if (!nt->kind_gen) {
-    nt->kind_gen = (unsigned *)calloc((size_t)NK__COUNT, sizeof(unsigned));
+    nt->kind_gen = (unsigned *)sp_xcalloc((size_t)NK__COUNT, sizeof(unsigned));
     if (!nt->kind_gen) nt_oom();
   }
   if (!nt->kind_ids) {
-    nt->kind_ids = (int **)calloc((size_t)NK__COUNT, sizeof(int *));
-    nt->kind_n = (int *)calloc((size_t)NK__COUNT, sizeof(int));
-    nt->kind_cap = (int *)calloc((size_t)NK__COUNT, sizeof(int));
+    nt->kind_ids = (int **)sp_xcalloc((size_t)NK__COUNT, sizeof(int *));
+    nt->kind_n = (int *)sp_xcalloc((size_t)NK__COUNT, sizeof(int));
+    nt->kind_cap = (int *)sp_xcalloc((size_t)NK__COUNT, sizeof(int));
     if (!nt->kind_ids || !nt->kind_n || !nt->kind_cap) nt_oom();
     nt->kind_count = 0;
   }
@@ -1194,11 +2051,51 @@ static void nki_refresh(NodeTable *nt) {
    one in node order (passes that fold by ascending id read it first) builds
    it at the end and swaps it into the earlier slot; the caller re-points the
    references to both. */
+/* the locals under id that a scope node declared by its number `from` (a scope that moved to `to`) */
+static void decl_follow(NodeTable *nt, int id, int from, int to) {
+  if (id < 0 || id >= nt->count) return;
+  SpNode *nd = &nt->nodes[id];
+  if ((nd->himask & NT_HI_DECL) && nd->decl == from) nd->decl = to;
+  for (int j = 0; j < nd->ni; j++)
+    if (!strcmp(nd->i[j].key, "decl") && nd->i[j].val == from) nd->i[j].val = to;
+  if (nd->rmask)
+    for (int k = 0; k < NT_HREF_COUNT; k++)
+      if ((nd->rmask >> k) & 1) decl_follow(nt, nd->href[k], from, to);
+  for (int j = 0; j < nd->nr; j++) decl_follow(nt, nd->r[j].ref, from, to);
+  for (int j = 0; j < nd->na; j++)
+    for (int k = 0; k < nd->a[j].n; k++) decl_follow(nt, nd->a[j].ids[k], from, to);
+}
+static int nt_is_decl_scope(NodeKind k) {
+  return k == NK_ProgramNode || k == NK_DefNode || k == NK_BlockNode || k == NK_LambdaNode || k == NK_ClassNode ||
+         k == NK_ModuleNode || k == NK_SingletonClassNode;
+}
 void nt_swap_nodes(NodeTable *nt, int a, int b) {
+  nt_elab_touch(nt, a); nt_elab_touch(nt, b);
   if (a < 0 || b < 0 || a >= nt->count || b >= nt->count || a == b) return;
   SpNode t = nt->nodes[a];
   nt->nodes[a] = nt->nodes[b];
   nt->nodes[b] = t;
+  if (nt->pass_flags) {
+    int hi = a > b ? a : b;
+    nt_pass_flags_ensure(nt, hi + 1);
+    unsigned pf = nt->pass_flags[a];
+    nt->pass_flags[a] = nt->pass_flags[b];
+    nt->pass_flags[b] = pf;
+  }
+  if (nt->const_id) {
+    int hi = a > b ? a : b;
+    nt_const_id_ensure(nt, hi + 1);
+    int cid = nt->const_id[a];
+    nt->const_id[a] = nt->const_id[b];
+    nt->const_id[b] = cid;
+  }
+  if (nt->nodes[a].kind != nt->nodes[b].kind) {
+    pm_flags_on_retype(nt, a, (NodeKind)nt->nodes[b].kind, (NodeKind)nt->nodes[a].kind);
+    pm_flags_on_retype(nt, b, (NodeKind)nt->nodes[a].kind, (NodeKind)nt->nodes[b].kind);
+  }
+  /* a scope that moved is the declaration its locals name by its new number */
+  if (nt_is_decl_scope(nt_kind(nt, b))) decl_follow(nt, b, a, b);
+  if (nt_is_decl_scope(nt_kind(nt, a))) decl_follow(nt, a, b, a);
   nt->version++; nt->edits++;
   nt_low_touch(nt, a); nt_low_touch(nt, b);
   par_drop(nt);   /* every node a or b held, and each that holds them, moves */
@@ -1224,55 +2121,24 @@ unsigned nt_kind_gen(const NodeTable *nt, NodeKind k) {
 }
 
 
-/* Renumber the table's nodes: order[k] is the id node k had. Every field
-   that holds a node id moves with it: the refs, the arrays, the root and
-   the two int fields the parse writes that hold a node id: node_bi (the
-   builtin node a builtins/ node counts from, plus one) and a root's load_by
-   (the LoadNode that first runs its file). */
-void nt_renumber(NodeTable *nt, const int *order) {
-  int n = nt->count;
-  int *perm = malloc(sizeof(int) * (size_t)(n ? n : 1));
-  SpNode *nodes = malloc(sizeof(SpNode) * (size_t)(nt->node_cap ? nt->node_cap : 1));
-  if (!perm || !nodes) { fprintf(stderr, "spinel: out of memory\n"); exit(1); }
-  for (int k = 0; k < n; k++) perm[order[k]] = k;
-  for (int k = 0; k < n; k++) nodes[k] = nt->nodes[order[k]];
-  for (int k = n; k < nt->node_cap; k++) nodes[k] = nt->nodes[k];
-  for (int k = 0; k < n; k++) {
-    SpNode *nd = &nodes[k];
-    for (int j = 0; j < nd->nr; j++) if (nd->r[j].ref >= 0 && nd->r[j].ref < n) nd->r[j].ref = perm[nd->r[j].ref];
-    for (int j = 0; j < nd->na; j++)
-      for (int q = 0; q < nd->a[j].n; q++) if (nd->a[j].ids[q] >= 0 && nd->a[j].ids[q] < n) nd->a[j].ids[q] = perm[nd->a[j].ids[q]];
-    if (((nd->posmask >> 3) & 1) && nd->pos[3] > 0 && nd->pos[3] <= n) nd->pos[3] = perm[nd->pos[3] - 1] + 1;
-    for (int j = 0; j < nd->ni; j++) {
-      if (sp_streq(nd->i[j].key, "node_bi") && nd->i[j].val > 0 && nd->i[j].val <= n) nd->i[j].val = perm[nd->i[j].val - 1] + 1;
-      if (sp_streq(nd->i[j].key, "load_by") && nd->i[j].val >= 0 && nd->i[j].val < n) nd->i[j].val = perm[nd->i[j].val];
-    }
-  }
-  free(nt->nodes);
-  nt->nodes = nodes;
-  if (nt->root_id >= 0 && nt->root_id < n) nt->root_id = perm[nt->root_id];
-  for (int f = 0; f < nt->nfile_roots; f++)
-    if (nt->file_roots[f] >= 0 && nt->file_roots[f] < n) nt->file_roots[f] = perm[nt->file_roots[f]];
-  for (int i = 0; i < nt->nautoloads; i++) nt->autoloads[i].node = perm[nt->autoloads[i].node];
-  free(perm);
-  nt->version++; nt->edits++;
-  if (nt->low_mark > 0) nt->low_touched = 1;   /* (every id moved) */
-  par_drop(nt);
-  nki_drop(nt);   /* the ids of each kind moved */
-  free(nt->aux); nt->aux = NULL; nt->aux_cap = 0;   /* and so did each one's entry */
-}
-
 int nt_set_str(NodeTable *nt, int id, const char *key, const char *val) {
   SpNode *nd = (SpNode *)node_at(nt, id);
   if (!nd) return 0;
   nt->version++; nt->edits++;
+  if (nt_is_lvw_kind(nt_kind(nt, id))) nt->lvw_ver++;
+  if (nt_is_const_ref_or_hdr_kind(nt_kind(nt, id))) nt->const_ver++;
   nt_low_touch(nt, id);
-  if (!strcmp(key, "name")) nt_stale_ckey(nt, nd);
   size_t vlen = strlen(val);
+  if (nt_is_name_key(key)) {
+    if (nt->const_id && id < nt->const_id_cap) nt->const_id[id] = 0;
+    if (!nd->name_sym) return 0;
+    nd->name_sym = nt_sym_intern(nt, val, vlen);
+    return 1;
+  }
   for (int j = 0; j < nd->ns; j++) {
     if (sp_streq(nd->s[j].key, key)) {
-      nt_retire(nt, nd->s[j].val);
-      nd->s[j].val = dup_n(val, vlen);
+      if (!nd->s[j].pooled) nt_retire(nt, nd->s[j].val);
+      nd->s[j].val = nt_val_alloc(nt, val, vlen, &nd->s[j].pooled);
       nd->s[j].val_len = vlen;
       return 1;
     }
@@ -1284,11 +2150,140 @@ int nt_set_str(NodeTable *nt, int id, const char *key, const char *val) {
 
 
 
-void nt_rename_local(NodeTable *nt, int id, const char *newname) {
-  const char *was = nt_str(nt, id, "name");
-  if (!was) return;
-  if (!nt_str(nt, id, "wname")) nt_node_set_str(nt, id, "wname", was);
-  nt_set_str(nt, id, "name", newname);
+void nt_build_scope_push(NodeTable *nt, int id) {
+  if (nt->nbuild_scope == nt->cbuild_scope) {
+    nt->cbuild_scope = nt->cbuild_scope ? 2 * nt->cbuild_scope : 64;
+    nt->build_scope = sp_xrealloc(nt->build_scope, sizeof(int) * (size_t)nt->cbuild_scope);
+    if (!nt->build_scope) nt_oom();
+  }
+  nt->build_scope[nt->nbuild_scope++] = id;
+}
+void nt_build_scope_pop(NodeTable *nt) { nt->nbuild_scope--; }
+int nt_build_scope_at(const NodeTable *nt, int depth) {
+  int at = nt->nbuild_scope - 1 - depth;
+  return at >= 0 ? nt->build_scope[at] : -1;
+}
+static unsigned slot_hash(const char *s) { return sp_strhash(s); }
+static int slot_find(const struct NtSlots *t, const char *name) {
+  if (!t || !t->hcap) return -1;
+  for (unsigned i = slot_hash(name) & (unsigned)(t->hcap - 1); t->hash[i]; i = (i + 1) & (unsigned)(t->hcap - 1))
+    if (!strcmp(t->slot[t->hash[i] - 1], name)) return t->hash[i] - 1;
+  return -1;
+}
+static void slot_record(NodeTable *nt, const char *slot, const char *written, int minted) {
+  if (!nt->slots && !(nt->slots = sp_xcalloc(1, sizeof *nt->slots))) nt_oom();
+  struct NtSlots *t = nt->slots;
+  if (slot_find(t, slot) >= 0) return;
+  if (t->n == t->cap) {
+    t->cap = t->cap ? 2 * t->cap : 64;
+    t->slot = sp_xrealloc(t->slot, (size_t)t->cap * sizeof *t->slot);
+    t->written = sp_xrealloc(t->written, (size_t)t->cap * sizeof *t->written);
+    t->minted = sp_xrealloc(t->minted, (size_t)t->cap);
+    if (!t->slot || !t->written || !t->minted) nt_oom();
+  }
+  if (2 * (t->n + 1) > t->hcap) {
+    free(t->hash);
+    t->hcap = t->hcap ? 2 * t->hcap : 128;
+    t->hash = sp_xcalloc((size_t)t->hcap, sizeof *t->hash);
+    if (!t->hash) nt_oom();
+    for (int j = 0; j < t->n; j++) {
+      unsigned i = slot_hash(t->slot[j]) & (unsigned)(t->hcap - 1);
+      while (t->hash[i]) i = (i + 1) & (unsigned)(t->hcap - 1);
+      t->hash[i] = j + 1;
+    }
+  }
+  t->slot[t->n] = dup_n(slot, strlen(slot));
+  t->written[t->n] = dup_n(written, strlen(written));
+  t->minted[t->n] = (unsigned char)minted;
+  unsigned i = slot_hash(slot) & (unsigned)(t->hcap - 1);
+  while (t->hash[i]) i = (i + 1) & (unsigned)(t->hcap - 1);
+  t->hash[i] = ++t->n;
+}
+const char *nt_slot_name(NodeTable *nt, const char *written, const char *tag) {
+  size_t n = strlen(written) + strlen(tag) + 24;
+  char *r = malloc(n);
+  if (!r) nt_oom();
+  snprintf(r, n, "B%zu_%s_%s", strlen(tag), tag, written);
+  slot_record(nt, r, written, 1);
+  int i = slot_find(nt->slots, r);
+  free(r);
+  return nt->slots->slot[i];
+}
+const char *nt_slot_written(const NodeTable *nt, const char *name) {
+  int i = slot_find(nt->slots, name);
+  return i >= 0 ? nt->slots->written[i] : NULL;
+}
+int nt_slot_minted(const NodeTable *nt, const char *name) {
+  int i = slot_find(nt->slots, name);
+  return i >= 0 && nt->slots->minted[i];
+}
+void nt_set_local_name(NodeTable *nt, int id, const char *name) {
+  const char *w = nt_wname(nt, id);
+  if (!nt_str(nt, id, "wname")) {
+    char *was = dup_n(w, strlen(w));
+    nt_node_set_str(nt, id, "wname", was);
+    free(was);
+    w = nt_str(nt, id, "wname");
+  }
+  if (strcmp(w, name)) slot_record(nt, name, w, 0);
+  nt_node_set_str(nt, id, "name", name);
+}
+void nt_decl_in(NodeTable *nt, int id, int scope) {
+  const char *nm = nt_str(nt, id, "name"), *w = nm ? nt_slot_written(nt, nm) : NULL;
+  nt_node_set_int(nt, id, "decl", scope);
+  if (w && !nt_str(nt, id, "wname")) nt_node_set_str(nt, id, "wname", w);
+}
+void nt_local_facts_from(NodeTable *nt, int id, int model) {
+  const char *w = nt_wname(nt, model);
+  if (w) nt_node_set_str(nt, id, "wname", w);
+  nt_node_set_int(nt, id, "decl", nt_int(nt, model, "decl", -1));
+}
+int nt_new_local_of(NodeTable *nt, const char *type, int model) {
+  int id = nt_new_node(nt, type);
+  if (id < 0) return id;
+  const char *nm = nt_str(nt, model, "name");
+  if (nm) nt_node_set_str(nt, id, "name", nm);
+  nt_local_facts_from(nt, id, model);
+  return id;
+}
+const char *nt_scope_slot_of(const NodeTable *nt, int scope, const char *written) {
+  int n = 0;
+  const char *const *ls = nt_scope_locals(nt, scope, &n);
+  for (int i = 0; i < n; i++) {
+    const char *w = nt_slot_written(nt, ls[i]);
+    if (sp_streq(w ? w : ls[i], written)) return ls[i];
+  }
+  return NULL;
+}
+
+void nt_rekey_scope(NodeTable *nt, int id, int from, int to) {
+  if (id < 0 || id >= nt->count) return;
+  if (id == from) {   /* the scope's own `locals` list, in the written names; it is a frame root now */
+    nt_node_set_int(nt, id, "frame_root", 1);
+    int n = 0;
+    const char *const *ls = nt_scope_locals(nt, id, &n);
+    if (n > 0) {
+      const char **out = malloc((size_t)n * sizeof *out);
+      if (!out) nt_oom();
+      for (int i = 0; i < n; i++) {
+        const char *w = nt_slot_minted(nt, ls[i]) ? nt_slot_written(nt, ls[i]) : NULL;
+        out[i] = w ? w : ls[i];
+      }
+      nt_scope_locals_set(nt, id, out, n);
+      free(out);
+    }
+  }
+  if (nt_int(nt, id, "decl", -1) == from && nt_str(nt, id, "name")) {
+    /* a slot a pass invented for it (a repeated `_a`'s, a reassigned parameter's) is not renamed */
+    const char *nm = nt_str(nt, id, "name"), *w = nt_wname(nt, id);
+    if (nt_slot_minted(nt, nm)) nt_node_set_str(nt, id, "name", w);
+    nt_node_set_int(nt, id, "decl", to);
+  }
+  for (int i = 0; i < nt_num_refs(nt, id); i++) nt_rekey_scope(nt, nt_ref_at(nt, id, i), from, to);
+  for (int i = 0; i < nt_num_arrs(nt, id); i++) {
+    int n = 0; const int *ids = nt_arr_at(nt, id, i, &n);
+    for (int j = 0; j < n; j++) nt_rekey_scope(nt, ids[j], from, to);
+  }
 }
 
 /* A condition's predicate as a constant: 1 always truthy, 0 always falsy,
@@ -1317,14 +2312,137 @@ const char *nt_content(const NodeTable *nt, int id) {
   return nd ? nd->content : NULL;
 }
 
+/* Does any node under root have kind k? Descends every ref and array field (the walk is bounded: a tree deeper than 200 has none). */
+typedef struct { int id, depth; } NtWalkItem;
+
+int nt_walk_preorder(const NodeTable *nt, int root, NtWalkFn fn, void *ud) {
+  if (!nt || root < 0 || root >= nt->count) return 0;
+  NtWalkItem sbuf[64];
+  NtWalkItem *stk = sbuf;
+  int top = 0, cap = 64;
+  stk[top++] = (NtWalkItem){ root, 0 };
+  int stopped = 0;
+  while (top > 0) {
+    NtWalkItem cur = stk[--top];
+    if (cur.id < 0 || cur.id >= nt->count) continue;
+    NtWalkAction act = fn(nt, cur.id, cur.depth, ud);
+    if (act == NT_WALK_STOP) { stopped = 1; break; }
+    if (act == NT_WALK_SKIP) continue;
+    const SpNode *nd = &nt->nodes[cur.id];
+    int nrefs = node_ref_count(nd);
+    int need = nrefs;
+    for (int i = 0; i < nd->na; i++) need += nd->a[i].n;
+    if (need == 0) continue;
+    if (top + need > cap) {
+      int ncap = cap;
+      while (ncap < top + need) ncap *= 2;
+      if (stk == sbuf) {
+        stk = nt_alloc((size_t)ncap * sizeof *stk);
+        memcpy(stk, sbuf, (size_t)top * sizeof *stk);
+      } else {
+        NtWalkItem *np = realloc(stk, (size_t)ncap * sizeof *stk);
+        if (!np) nt_oom();
+        stk = np;
+      }
+      cap = ncap;
+    }
+    int ndepth = cur.depth + 1;
+    for (int i = nd->na - 1; i >= 0; i--) {
+      const int *ids = nd->a[i].ids;
+      for (int j = nd->a[i].n - 1; j >= 0; j--) {
+        if (ids[j] >= 0) stk[top++] = (NtWalkItem){ ids[j], ndepth };
+      }
+    }
+    for (int i = nrefs - 1; i >= 0; i--) {
+      int loc = node_ref_locate(nd, i);
+      int ch = loc >= 0 ? nd->href[loc] : nd->r[-loc - 1].ref;
+      if (ch >= 0) stk[top++] = (NtWalkItem){ ch, ndepth };
+    }
+  }
+  if (stk != sbuf) free(stk);
+  return stopped;
+}
+
+static NtWalkAction nt_has_kind_cb(const NodeTable *nt, int id, int depth, void *ud) {
+  if (depth > 200) return NT_WALK_SKIP;
+  return nt_kind(nt, id) == *(const NodeKind *)ud ? NT_WALK_STOP : NT_WALK_CONTINUE;
+}
+int nt_subtree_has_kind(const NodeTable *nt, int root, NodeKind k) {
+  return nt_walk_preorder(nt, root, nt_has_kind_cb, &k);
+}
+typedef struct { const NodeKind *ks; int nk; } NtKindSet;
+static NtWalkAction nt_has_any_kind_cb(const NodeTable *nt, int id, int depth, void *ud) {
+  if (depth > 200) return NT_WALK_SKIP;
+  const NtKindSet *s = (const NtKindSet *)ud;
+  NodeKind k = nt_kind(nt, id);
+  for (int i = 0; i < s->nk; i++) if (k == s->ks[i]) return NT_WALK_STOP;
+  return NT_WALK_CONTINUE;
+}
+int nt_subtree_has_any_kind(const NodeTable *nt, int root, const NodeKind *ks, int nk) {
+  NtKindSet s = { ks, nk };
+  return nt_walk_preorder(nt, root, nt_has_any_kind_cb, &s);
+}
+static NtWalkAction nt_contains_cb(const NodeTable *nt, int id, int depth, void *ud) {
+  (void)nt; (void)depth;
+  return id == *(const int *)ud ? NT_WALK_STOP : NT_WALK_CONTINUE;
+}
+int nt_subtree_contains(const NodeTable *nt, int root, int target) {
+  if (target < 0) return 0;
+  return nt_walk_preorder(nt, root, nt_contains_cb, &target);
+}
 int nt_num_refs(const NodeTable *nt, int id) {
   const SpNode *nd = node_at(nt, id);
-  return nd ? nd->nr : 0;
+  return nd ? node_ref_count(nd) : 0;
 }
 int nt_ref_at(const NodeTable *nt, int id, int i) {
   const SpNode *nd = node_at(nt, id);
-  if (!nd || i < 0 || i >= nd->nr) return -1;
-  return nd->r[i].ref;
+  if (!nd || i < 0 || i >= node_ref_count(nd)) return -1;
+  int loc = node_ref_locate(nd, i);
+  return loc >= 0 ? nd->href[loc] : nd->r[-loc - 1].ref;
+}
+const char *nt_ref_key_at(const NodeTable *nt, int id, int i) {
+  const SpNode *nd = node_at(nt, id);
+  if (!nd || i < 0 || i >= node_ref_count(nd)) return NULL;
+  int loc = node_ref_locate(nd, i);
+  return loc >= 0 ? NT_HREF_KEYS[loc] : nd->r[-loc - 1].key;
+}
+void nt_set_ref_at(NodeTable *nt, int id, int i, int child) {
+  SpNode *nd = (SpNode *)node_at(nt, id);
+  if (!nd || i < 0 || i >= node_ref_count(nd)) return;
+  int loc = node_ref_locate(nd, i);
+  if (loc >= 0) {
+    int was = nd->href[loc];
+    nd->href[loc] = child;
+    nt_parents_moved(nt, id, was, child);
+    return;
+  }
+  int j = -loc - 1;
+  int was = nd->r[j].ref;
+  nd->r[j].ref = child;
+  nt_parents_moved(nt, id, was, child);
+}
+void nt_copy_refs(NodeTable *nt, int dst_id, int src_id) {
+  int nrefs = nt_num_refs(nt, src_id);
+  for (int j = 0; j < nrefs; j++) {
+    const char *k = nt_ref_key_at(nt, src_id, j);
+    int ref = nt_ref_at(nt, src_id, j);
+    nt_node_set_ref(nt, dst_id, k, ref);
+  }
+}
+void nt_replace_ref_in_place(NodeTable *nt, int parent, int old_child, int new_child) {
+  SpNode *nd = (SpNode *)node_at(nt, parent);
+  if (!nd) return;
+  if (nd->rmask)
+    for (int k = 0; k < NT_HREF_COUNT; k++)
+      if (((nd->rmask >> k) & 1) && nd->href[k] == old_child) {
+        nd->href[k] = new_child;
+        nt_parents_moved(nt, parent, old_child, new_child);
+      }
+  for (int r = 0; r < nd->nr; r++)
+    if (nd->r[r].ref == old_child) {
+      nd->r[r].ref = new_child;
+      nt_parents_moved(nt, parent, old_child, new_child);
+    }
 }
 int nt_num_arrs(const NodeTable *nt, int id) {
   const SpNode *nd = node_at(nt, id);
@@ -1341,6 +2459,11 @@ const int *nt_arr_at(const NodeTable *nt, int id, int i, int *out_n) {
 int nt_call_args_plain(const NodeTable *nt, int id) {
   int args = nt_ref(nt, id, "arguments");
   if (args < 0) return 1;
+  if (args < nt->count) {
+    const SpNode *nd = &nt->nodes[args];
+    if (nd->kind == NK_ArgumentsNode && (nd->pm_flags & NT_PMF_VALID) && !(nt->pm_flags_stale & NT_PMF_STALE_ARGS))
+      return (nd->pm_flags & NT_PMF_ARGS_SPLAT) == 0;
+  }
   int argc = 0;
   const int *argv = nt_arr(nt, args, "arguments", &argc);
   return !nt_argv_has(nt, argv, argc, NT_ARG_SPLAT | NT_ARG_BLOCK);
@@ -1349,34 +2472,68 @@ int nt_call_args_plain(const NodeTable *nt, int id) {
 /* Copy the subtree at `root` of `src` into `dst` (every field, children
    recursively); the new root's id in dst, or -1. A desugar parses a snippet
    into its own table and grafts the result into the program's. */
-int nt_import_subtree(NodeTable *dst, const NodeTable *src, int root) {
-  if (!dst || !src || root < 0 || root >= src->count) return -1;
-  dst->has_cext_decls |= src->has_cext_decls;
+static int nt_import_rec(NodeTable *dst, const NodeTable *src, int root, int *map) {
   const SpNode *sn = &src->nodes[root];
-  int id = nt_new_node(dst, sn->type ? sn->type : "");
+  int id = nt_new_kind(dst, (NodeKind)sn->kind);
   if (id < 0) return -1;
+  map[root] = id;
   if (sn->content) { SpNode *dn = &dst->nodes[id]; dn->content = dup_n(sn->content, strlen(sn->content)); }
+  if (sn->name_sym) {
+    dst->nodes[id].name_sym = nt_sym_intern(dst, src->sym_cstr[sn->name_sym], src->sym_len[sn->name_sym]);
+  }
   for (int j = 0; j < sn->ns; j++) {
-    char *v = dup_n(sn->s[j].val, sn->s[j].val_len);
-    node_add_str(&dst->nodes[id], sn->s[j].key, strlen(sn->s[j].key), v, sn->s[j].val_len);
+    unsigned char pooled = 0;
+    char *v = nt_val_alloc(dst, sn->s[j].val, sn->s[j].val_len, &pooled);
+    node_add_str(dst, &dst->nodes[id], sn->s[j].key, strlen(sn->s[j].key), v, sn->s[j].val_len, pooled);
   }
   for (int k = 0; k < 4; k++) if ((sn->posmask >> k) & 1) nt_node_set_int(dst, id, NT_POS_KEYS[k], sn->pos[k]);
-  for (int j = 0; j < sn->ni; j++) {
-    nt_node_set_int(dst, id, sn->i[j].key, sn->i[j].val);
-    /* (an imported builtin-call mark counts in dst as nt_mark_builtin_call's does) */
-    dst->builtin_marks += sn->i[j].val != 0 && !strcmp(sn->i[j].key, "builtin_only");
+  for (int k = 0; k < NT_CF_COUNT; k++) if ((sn->cmask >> k) & 1) nt_node_set_int(dst, id, NT_CFLAG_KEYS[k], (sn->cflags >> k) & 1);
+  if (sn->himask & NT_HI_DECL) {
+    int dv = sn->decl >= 0 && sn->decl < src->count ? map[sn->decl] : -1;
+    if (dv >= 0) nt_node_set_int(dst, id, "decl", dv);
   }
-  for (int j = 0; j < sn->nr; j++) {
-    int ch = sn->r[j].ref >= 0 ? nt_import_subtree(dst, src, sn->r[j].ref) : -1;
-    nt_node_set_ref(dst, id, sn->r[j].key, ch);
+  if (sn->himask & NT_HI_DEPTH) nt_node_set_int(dst, id, "depth", sn->depth);
+  if (sn->himask & NT_HI_VALUE) nt_node_set_int(dst, id, "value", sn->hval);
+  if (sn->himask & NT_HI_FLAGS) nt_node_set_int(dst, id, "flags", sn->hval);
+  for (int j = 0; j < sn->ni; j++) {
+    long long v = sn->i[j].val;
+    if (!strcmp(sn->i[j].key, "decl")) {   /* the scope's copy: an ancestor, so already imported; one outside has none */
+      v = v >= 0 && v < src->count ? map[v] : -1;
+      if (v < 0) continue;
+    }
+    nt_node_set_int(dst, id, sn->i[j].key, v);
+  }
+  if (src->pass_flags && root < src->pass_flags_cap && src->pass_flags[root]) {
+    nt_pass_flag_set(dst, id, src->pass_flags[root]);
+    if (src->pass_flags[root] & NT_PF_BUILTIN_ONLY) dst->builtin_marks++;
+  }
+  if (src->const_id && root < src->const_id_cap && src->const_id[root])
+    nt_const_id_set(dst, id, src->const_id[root] - 1);
+  int nrefs = node_ref_count(sn);
+  for (int j = 0; j < nrefs; j++) {
+    int loc = node_ref_locate(sn, j);
+    const char *rk = loc >= 0 ? NT_HREF_KEYS[loc] : sn->r[-loc - 1].key;
+    int rv = loc >= 0 ? sn->href[loc] : sn->r[-loc - 1].ref;
+    int ch = rv >= 0 ? nt_import_rec(dst, src, rv, map) : -1;
+    nt_node_set_ref(dst, id, rk, ch);
   }
   for (int j = 0; j < sn->na; j++) {
     int n = sn->a[j].n;
     int *ids = nt_alloc(sizeof(int) * (size_t)n);
-    for (int q = 0; q < n; q++) ids[q] = sn->a[j].ids[q] >= 0 ? nt_import_subtree(dst, src, sn->a[j].ids[q]) : -1;
+    for (int q = 0; q < n; q++) ids[q] = sn->a[j].ids[q] >= 0 ? nt_import_rec(dst, src, sn->a[j].ids[q], map) : -1;
     nt_node_set_arr(dst, id, sn->a[j].key, ids, n);
     free(ids);
   }
+  if (!src->pm_flags_stale) dst->nodes[id].pm_flags = sn->pm_flags;
+  return id;
+}
+int nt_import_subtree(NodeTable *dst, const NodeTable *src, int root) {
+  if (!dst || !src || root < 0 || root >= src->count) return -1;
+  dst->has_cext_decls |= src->has_cext_decls;
+  int *map = nt_alloc(sizeof(int) * (size_t)src->count);
+  for (int i = 0; i < src->count; i++) map[i] = -1;
+  int id = nt_import_rec(dst, src, root, map);
+  free(map);
   return id;
 }
 
@@ -1400,7 +2557,7 @@ const char *const *nt_scope_locals(const NodeTable *nt, int id, int *out_n) {
     for (const char *p = s; *p; p++) if (*p == ',') n++;
     free(e->buf); free(e->names);
     e->buf = dup_n(s, strlen(s));
-    e->names = malloc((size_t)n * sizeof *e->names);
+    e->names = sp_xmalloc((size_t)n * sizeof *e->names);
     if (!e->names) nt_oom();
     int k = 0;
     for (char *p = e->buf; ; ) {
@@ -1469,19 +2626,15 @@ static int nt_names_a_binding(NodeKind k) {
   }
 }
 
-int nt_param_binds(const NodeTable *nt, int id, const char *name) {
-  if (id < 0) return 0;
+static NtWalkAction nt_param_binds_cb(const NodeTable *nt, int id, int depth, void *ud) {
+  (void)depth;
   if (nt_names_a_binding(nt_kind(nt, id))) {
     const char *pn = nt_str(nt, id, "name");
-    if (pn && sp_streq(pn, name)) return 1;
+    if (pn && sp_streq(pn, (const char *)ud)) return NT_WALK_STOP;
   }
-  int nr = nt_num_refs(nt, id);
-  for (int i = 0; i < nr; i++)
-    if (nt_param_binds(nt, nt_ref_at(nt, id, i), name)) return 1;
-  int na = nt_num_arrs(nt, id);
-  for (int i = 0; i < na; i++) {
-    int n = 0; const int *ids = nt_arr_at(nt, id, i, &n);
-    for (int j = 0; j < n; j++) if (nt_param_binds(nt, ids[j], name)) return 1;
-  }
-  return 0;
+  return NT_WALK_CONTINUE;
+}
+
+int nt_param_binds(const NodeTable *nt, int id, const char *name) {
+  return nt_walk_preorder(nt, id, nt_param_binds_cb, (void *)name);
 }

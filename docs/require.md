@@ -114,9 +114,16 @@ confusing failure later. With the gate off this is a warning instead.
 
 `require`, `require_relative`, and `autoload` calls inside branches ruled out by
 provably fixed compile-time guards (`RUBY_ENGINE`, `RUBY_PLATFORM`,
-`RUBY_VERSION`, target-fixed `defined?`, or `-D NAME[=VALUE]`) are pruned before
-require resolution, so cross-runtime libraries can guard CRuby/server-only
-requires cleanly even under `--strict-require`.
+`RUBY_VERSION`, `RbConfig::CONFIG["host_os"]` when RbConfig is the builtin's,
+target-fixed `defined?`, or `-D NAME[=VALUE]`) are pruned before require
+resolution, so cross-runtime libraries can guard CRuby/server-only requires
+cleanly even under `--strict-require`. A regexp of plain alternatives against
+one of those (`RUBY_PLATFORM =~ /mswin|mingw/`, `!~`, `match?`) is read the
+same way, and so is a `case` on one whose `when`s are such regexps or fixed
+values, as a library picks its terminal layer by the host OS: the branches that
+do not run on the target are dropped with their requires. A match sets `$~`,
+so `=~`, `!~` and a regexp `when` are left to run time in a frame that reads
+the match state (`$~`, `$&`, `$1`, `Regexp.last_match`); `match?` sets nothing.
 
 A few `require`s name a capability Spinel already provides as core, and are
 **tolerated** as a no-op (modern CRuby treats them as already-loaded too):
@@ -129,13 +136,15 @@ A few `require`s name a capability Spinel already provides as core, and are
 
 Some stdlib ships with Spinel as Ruby source and is spliced when required --
 `set`, `forwardable`, `optparse` (the bundled release with a few hunks; see `packages/optparse/README.md`), `erb`, `csv`, `pathname`, `digest`, `base64`,
-`fileutils`, `tmpdir`, `etc` (`getlogin`, the user and group lookups by name or id, and `passwd` and `group` with a block; see `packages/etc/etc.rb`), `syslog` (CRuby's Syslog module over syslog(3), without `syslog/logger`; see `packages/syslog/syslog.rb`), `zlib`, `open3` (the capture forms), `pty` (`PTY.spawn`; not on
+`fileutils`, `tmpdir`, `etc` (`getlogin`, the user and group lookups by name or id, and `passwd` and `group` with a block; see `packages/etc/etc.rb`), `syslog` (CRuby's Syslog module over syslog(3), without `syslog/logger`; see `packages/syslog/syslog.rb`), `fcntl` (the Fcntl constants, each the platform's value), `io/nonblock` (`IO#nonblock?` and `#nonblock=`; the block form `#nonblock` raises NotImplementedError), `zlib`, `open3` (the capture forms), `pty` (`PTY.spawn`; not on
 wasm32-wasi, which has no fork), `fiddle` (where libffi is,
 like `ffi`),
 `benchmark` (CRuby's own gem, unmodified), `shellwords` (likewise), `find` (likewise, but for one line; see its note),
 `getoptlong` (the bundled gem, unmodified; pinned in `packages/getoptlong/README.md`),
 `observer` (the bundled gem, unmodified; pinned in `packages/observer/README.md`),
 `abbrev`,
+`prime` (the bundled gem with a few changes; see `packages/prime/README.md`),
+`matrix` (the bundled gem with a few changes; see `packages/matrix/README.md`),
 `tsort` (ruby/tsort's, without its documentation),
 `did_you_mean` (its spell checker and formatter; see `packages/did_you_mean/README.md`),
 `fileutils`, `tmpdir`, `zlib`, `logger` (a compact implementation of its API),

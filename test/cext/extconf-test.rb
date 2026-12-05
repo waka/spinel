@@ -19,7 +19,9 @@ Dir.mktmpdir('spinel-extconf-test-') do |dir|
     CPPFLAGS = -DEXAMPLE=7
     CFLAGS = -arch arm64 -O3 -fno-fast-math -ggdb3 -Wall -fstack-clash-protection -fcf-protection -ffile-prefix-map=/build=/src
     LOCAL_LIBS = vendor/libsample.a
-    LIBS = -lssl -lcrypto
+    RUBY_SO_NAME = ruby.4.0
+    LIBRUBYARG_SHARED = -l$(RUBY_SO_NAME)
+    LIBS = $(LIBRUBYARG_SHARED) -lssl -lcrypto
     DLDFLAGS = -shared -L vendor
   MAKE
   recipe = CextExtconf.recipe(makefile)
@@ -29,6 +31,22 @@ Dir.mktmpdir('spinel-extconf-test-') do |dir|
   raise 'extension definition lost' unless recipe.fetch('cflags').include?('-DEXAMPLE=7')
   raise 'native library path lost' unless recipe.fetch('libs').include?(File.join(dir, 'vendor/libsample.a'))
   raise 'library search path lost' unless recipe.fetch('libs').include?('-L' + File.join(dir, 'vendor'))
+  raise "host CRuby's library linked" if recipe.fetch('libs').include?('-lruby.4.0')
+  raise 'native library lost' unless recipe.fetch('libs').include?('-lssl')
+  File.write(makefile, File.read(makefile).sub('-Wall', '-Wall -lm'))
+  linked = CextExtconf.recipe(makefile)
+  raise 'a CFLAGS library was not linked' unless linked.fetch('libs').include?('-lm') && !linked.fetch('cflags').include?('-lm')
+  File.write(makefile, File.read(makefile).sub('-Wall -lm', '-Wall -lruby.4.0').sub('$(LIBRUBYARG_SHARED)', '-l ruby.4.0'))
+  separated = CextExtconf.recipe(makefile)
+  raise "host CRuby's library linked from CFLAGS or a separated -l" if separated.fetch('libs').include?('-lruby.4.0')
+  File.write(makefile, File.read(makefile).sub('-Wall -lruby.4.0', '-Wall').sub('-l ruby.4.0', '$(LIBRUBYARG_SHARED)'))
+  # $objs (bcrypt): make links OBJS, building x86.o from x86.S, while SRCS names x86.c and every .c in the directory.
+  File.write(File.join(dir, 'x86.S'), "\t.text\n")
+  File.write(File.join(dir, 'unlisted.c'), 'int unlisted(void) { return 0; }')
+  File.write(makefile, File.read(makefile).sub('SRCS = sample.c', "SRCS = sample.c unlisted.c sample.c x86.c\nOBJS = sample.o x86.o"))
+  assembled = CextExtconf.recipe(makefile)
+  raise "OBJS's sources were not taken" unless assembled.fetch('sources') == [File.join(dir, 'sample.c'), File.join(dir, 'x86.S')]
+  File.write(makefile, File.read(makefile).sub("SRCS = sample.c unlisted.c sample.c x86.c\nOBJS = sample.o x86.o", 'SRCS = sample.c'))
   CextRecord.validate_flags(recipe.fetch('cflags'))
   File.write(makefile, File.read(makefile).sub('-Wall', '-include custom.h'))
   begin

@@ -10,10 +10,17 @@
 #define _GNU_SOURCE
 #endif
 #include "sp_fiber.h"
+#if defined(__FreeBSD__)
+#include <pthread_np.h>
+#include <sys/sysctl.h>
+#endif
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
+#include <signal.h>
 
 /* OpenBSD requires the stack a coroutine runs on to be MAP_STACK, else the
    first push faults. Linux defines MAP_STACK as a (currently) no-op; keep it
@@ -23,6 +30,14 @@
 #endif
 #ifndef MAP_STACK
 #define MAP_STACK 0
+#endif
+/* FreeBSD's MAP_STACK is a grow-down region with its own guard inside the
+   mapping, above the PROT_NONE one put below it, so the overflow faulted
+   in the usable stack where the handler did not look for it */
+#if defined(__FreeBSD__)
+#define SP_MAP_STACK 0
+#else
+#define SP_MAP_STACK MAP_STACK
 #endif
 
 /* A PROT_NONE guard page below the usable stack: the coroutine stack grows down
@@ -110,6 +125,9 @@ __asm__(
   ".text\n"
   ".globl " SP_CTX_SYM "\n"
   SP_CTX_SYM ":\n"
+  /* bti c, a landing pad for a call through a PLT (a shared object's) where
+     BTI is enforced (OpenBSD), and a nop elsewhere */
+  "  hint #34\n"
   /* save x19..x30 (12*8) + d8..d15 (8*8) = 160 bytes onto the current stack */
   "  stp x19, x20, [sp, #-160]!\n"
   "  stp x21, x22, [sp, #16]\n"
@@ -141,13 +159,16 @@ __asm__(
      return address of 0 and an unwinder (backtrace() under --debug) stops
      at it. Returning into the entry with lr holding the entry itself made
      the frame's caller the entry's address less one, the function before
-     it, whose unwind rules walked off the stack (#10839). */
+     it, whose unwind rules walked off the stack (#10839). The branch goes
+     through x16: under BTI (OpenBSD arm64 enforces it) the entry's landing
+     pad takes an indirect br only from x16 or x17. */
   ".p2align 2\n"
   ".globl " SP_CTX_START_SYM "\n"
   SP_CTX_START_SYM ":\n"
   "  mov x29, xzr\n"
   "  mov x30, xzr\n"
-  "  br x19\n"
+  "  mov x16, x19\n"
+  "  br x16\n"
 );
 #endif
 #ifdef SP_ASAN
@@ -216,6 +237,24 @@ static void sp_raise(const char *msg) {SP_GC_ROOT_STR(msg); sp_raise_cls("Runtim
    self-contained here rather than borrowing the runtime's sym_poly_hash so
    the runtime sym_poly_hash stays collector-private to the generated TU. */
 typedef struct { sp_sym *keys; sp_RbVal *vals; sp_int len, cap; } sp_FiberStore;
+/* cap == -1 identifies the extended store. No extra fields or allocations
+   are needed by ordinary storage or Fiber attributes. */
+typedef struct {
+  sp_FiberStore base;
+  sp_RbVal hash;
+  const sp_FiberStorageHashOps *ops;
+} sp_FiberHashStore;
+static void sp_FiberHashStore_scan(void *p) {
+  sp_mark_rbval(((sp_FiberHashStore *)p)->hash);
+}
+static sp_FiberStore *sp_FiberHashStore_new(sp_RbVal hash, const sp_FiberStorageHashOps *ops) {
+  SP_GC_ROOT_RBVAL(hash);
+  sp_FiberHashStore *s = sp_gc_alloc(sizeof(*s), NULL, sp_FiberHashStore_scan);
+  s->base = (sp_FiberStore){ .cap = -1 };
+  s->hash = hash;
+  s->ops = ops;
+  return &s->base;
+}
 static void sp_FiberStore_scan(void *p) { sp_FiberStore *s = (sp_FiberStore *)p; for (sp_int i = 0; i < s->len; i++) sp_mark_rbval(s->vals[i]); }
 static void sp_FiberStore_fin(void *p) { sp_FiberStore *s = (sp_FiberStore *)p; free(s->keys); free(s->vals); }
 static sp_FiberStore *sp_FiberStore_new(void) {
@@ -265,6 +304,10 @@ static void sp_FiberStore_delete(sp_FiberStore *s, sp_sym k) {
   }
 }
 static sp_FiberStore *sp_FiberStore_dup(sp_FiberStore *o) {SP_GC_ROOT(o);
+  if (o->cap == -1) {
+    sp_FiberHashStore *h = (sp_FiberHashStore *)o;
+    return sp_FiberHashStore_new(h->ops->copy(h->hash), h->ops);
+  }
   sp_FiberStore *s = sp_FiberStore_new();
   for (sp_int i = 0; i < o->len; i++) sp_FiberStore_set(s, o->keys[i], o->vals[i]);
   return s;
@@ -346,6 +389,7 @@ void sp_sig_unblock(int a, int b) {
   sigprocmask(SIG_UNBLOCK, &m, 0);   /* one thread: the same mask */
 #endif
 }
+#ifndef SP_NO_SIGNALS
 static void sp_fiber_fault_write(const char *s) { size_t n = strlen(s); while (n) { ssize_t w = write(2, s, n); if (w <= 0) break; s += w; n -= (size_t)w; } }
 static void sp_fiber_fault_write_num(size_t v) { char b[24]; int i = (int)sizeof b; b[--i] = 0; do { b[--i] = (char)('0' + v % 10); v /= 10; } while (v); sp_fiber_fault_write(b + i); }
 /* The handler this one stands in front of: the GC verifier's fault report,
@@ -425,6 +469,7 @@ static void sp_fiber_fault_handler(int sig, siginfo_t *si, void *uctx) {
   if (sp_fiber_fault_chain) { sp_fiber_fault_chain(sig); return; }   /* the verifier's report */
   signal(sig, SIG_DFL);
 }
+#endif
 void (*sp_stack_overflow_raise_fn)(void) = 0;
 SP_TLS char *sp_thread_stack_lo = 0;
 SP_TLS char *sp_thread_stack_hi = 0;
@@ -460,10 +505,26 @@ static void sp_thread_stack_bounds(char *here) {
 #else
   pthread_attr_t at;
   void *base = 0; size_t sz = 0;
+#if defined(__FreeBSD__)
+  if (pthread_attr_init(&at) == 0) {
+    if (pthread_attr_get_np(self, &at) == 0 &&
+        pthread_attr_getstack(&at, &base, &sz) != 0) { base = 0; sz = 0; }
+    pthread_attr_destroy(&at);
+  }
+  /* FreeBSD's MAP_STACK keeps its guard inside the range reported: the
+     lowest security.bsd.stack_guard_page pages, where the overflow faults */
+  if (base) {
+    int gp = 1; size_t gl = sizeof gp;
+    if (sysctlbyname("security.bsd.stack_guard_page", &gp, &gl, NULL, 0) != 0 || gp < 0) gp = 1;
+    size_t g = (size_t)gp * (size_t)getpagesize();
+    if (g < sz) { base = (char *)base + g; sz -= g; }
+  }
+#else
   if (pthread_getattr_np(self, &at) == 0) {
     if (pthread_attr_getstack(&at, &base, &sz) != 0) { base = 0; sz = 0; }
     pthread_attr_destroy(&at);
   }
+#endif
   sp_thread_stack_lo = (char *)base;
   sp_thread_stack_hi = (char *)base + sz;
 #endif
@@ -488,7 +549,13 @@ static void sp_thread_stack_bounds(char *here) {
 static SP_TLS int sp_fiber_fault_armed = 0;
 /* this thread's sigaltstack buffer; external, so the store is not optimized away */
 SP_TLS void *sp_fiber_altstack;
+extern int (*sp_stack_headroom_low_fn)(void);   /* lib/sp_slab.c */
+extern void (*sp_stack_too_deep_fn)(void);
+extern void sp_stack_too_deep(void);            /* lib/sp_exc.c */
 static void sp_fiber_fault_arm(void) {
+  /* the allocator's slow paths check the stack left through these */
+  sp_stack_headroom_low_fn = sp_stack_headroom_low;
+  sp_stack_too_deep_fn = sp_stack_too_deep;
 #ifdef SP_NO_SIGNALS
   /* Targets with no signals (ESP32: newlib+FreeRTOS): no handler can be
      installed, and the per-thread 64 KB sigaltstack buffer would be charged
@@ -530,6 +597,38 @@ static void sp_fiber_fault_arm(void) {
    into SystemStackError. Fiber creation and worker startup arm it too, so
    this is a no-op once either has run. */
 void sp_stack_guard_init(void) { sp_fiber_fault_arm(); }
+
+/* Whether the running stack has less than SP_STACK_MARGIN left above its
+   guard: a fiber's own stack, or the thread's (sp_thread_stack_lo); a
+   fiber's margin is at most a quarter of its stack. The fault handler above
+   raises an overflow by a longjmp out of the frame that faulted, which is
+   safe in the program's frames and in the runtime's, but not inside libc:
+   an overflow in malloc left its lock held, and the next malloc, from the
+   rescue clause, aborted the process. So the allocator's slow paths, which
+   take malloc and start a collection, ask this first and raise the
+   SystemStackError themselves, from a frame of their own, with the margin
+   for malloc and for the collector's frames (sp_slab.c, sp_alloc.c). */
+int sp_stack_headroom_low(void) {
+  char here;
+  sp_Fiber *f = sp_fiber_current;
+  char *lo, *hi;
+  size_t margin = SP_STACK_MARGIN;
+  if (f && f != &sp_fiber_root && f->stack) {
+    lo = f->stack + sp_fiber_guard();
+    hi = lo + f->stack_size;
+    if (margin > f->stack_size / 4) margin = f->stack_size / 4;
+  } else if (sp_thread_stack_lo && sp_thread_stack_hi) {
+    lo = sp_thread_stack_lo;
+    hi = sp_thread_stack_hi;
+  } else {
+    return 0;
+  }
+  /* a frame outside the stack these bounds are of runs on another one (a
+     host's thread calling into a C extension, where the bounds are the
+     thread that armed the handler's): nothing is known of its room */
+  if (&here < lo || &here >= hi) return 0;
+  return (size_t)(&here - lo) < margin;
+}
 
 /* ---- the stack the program body runs on -------------------------------
    The OS gives a process one stack and decides how big: 8 MB on macOS, and
@@ -576,6 +675,28 @@ static size_t sp_main_stack_bytes(void) {
   return sz;
 }
 
+#ifdef SIGPIPE
+static void sp_sigpipe_nothing(int sig) { (void)sig; }
+#endif
+
+/* SIGPIPE does nothing to the program: a write to a pipe or a socket whose
+   reader is gone fails with EPIPE, and the program raises Errno::EPIPE, as
+   CRuby's does (sig_do_nothing in its signal.c). A handler and not SIG_IGN:
+   a child process that exec starts gets the default disposition back, and
+   SIG_IGN would stay with it. The runtime installs it at the start of the
+   program (sp_main_stack_run), and trap("PIPE", "DEFAULT") puts it back.
+   The socket code (sp_net.c) relies on it and sets nothing of its own. */
+void sp_sigpipe_default(void) {
+#ifdef SIGPIPE
+  struct sigaction sa;
+  memset(&sa, 0, sizeof sa);
+  sa.sa_handler = sp_sigpipe_nothing;
+  sigemptyset(&sa.sa_mask);
+  sa.sa_flags = SA_RESTART;
+  sigaction(SIGPIPE, &sa, NULL);
+#endif
+}
+
 static char *sp_main_stack_base = 0;   /* mmap base (guard + stack), or NULL */
 static size_t sp_main_stack_map = 0;
 static void (*sp_main_stack_body)(void) = 0;
@@ -593,6 +714,14 @@ static void sp_main_stack_entry(void) {
    any size, down to the floor -- run it where we are: a program must not fail
    to start because it could not reserve a big stack. */
 void sp_main_stack_run(void (*body)(void)) {
+  /* (not over a SIGPIPE the process started with ignored, which stays
+     ignored, as CRuby's does) */
+#ifdef SIGPIPE
+  { struct sigaction o;
+    if (sigaction(SIGPIPE, NULL, &o) != 0 || o.sa_handler != SIG_IGN) sp_sigpipe_default(); }
+#else
+  sp_sigpipe_default();
+#endif
   /* STDOUT on a terminal is written through, as CRuby's is (its FMODE_TTY):
      what a write call wrote is on the terminal when the call returns, though
      STDOUT.sync answers false. stdio's line buffering kept a partial line
@@ -602,12 +731,33 @@ void sp_main_stack_run(void (*body)(void)) {
      is what is set, once, before the program's first write and its first
      thread. A file or a pipe keeps the buffer stdio gives it. */
   if (isatty(1)) setvbuf(stdout, NULL, _IONBF, 0);
+  /* ... and so is STDOUT on a descriptor that came O_NONBLOCK */
+  { extern void sp_io_stdout_nb_note(void);
+    sp_io_stdout_nb_note(); }
+  /* a closed fd 0 reads as the end of an empty pipe, as CRuby's
+     fill_standard_fds makes it, and the program's first open does not take it */
+  {
+    struct stat st;
+    int p[2];
+    if (fstat(0, &st) == -1 && errno == EBADF && pipe(p) == 0) {
+      close(p[1]);
+      if (p[0] != 0) { dup2(p[0], 0); close(p[0]); }
+    }
+  }
+#ifdef __EMSCRIPTEN__
+  /* Emscripten maps the stack (wasi-libc's mmap fails, so wasm32-wasi falls
+     through to the same) but has no context to switch to it with
+     (lib/emscripten/sp_em.c): the body runs on the stack the link gave main,
+     -sSTACK_SIZE's */
+  body();
+  return;
+#endif
   size_t guard = sp_fiber_guard();
   size_t want = sp_main_stack_bytes();
   char *base = MAP_FAILED;
   for (;;) {
     base = (char *)mmap(NULL, guard + want, PROT_READ | PROT_WRITE,
-                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK | MAP_NORESERVE, -1, 0);
+                        MAP_PRIVATE | MAP_ANONYMOUS | SP_MAP_STACK | MAP_NORESERVE, -1, 0);
     if (base != MAP_FAILED) break;
     if (want <= (size_t)(1u << 20)) break;    /* the floor: give up on mapping */
     want /= 2;                                 /* halve and ask again */
@@ -799,24 +949,76 @@ static void sp_Fiber_scan(void*p){sp_Fiber*f=(sp_Fiber*)p;if(f->user_data)sp_gc_
   /* a reachable suspended fiber keeps what its stack holds (its published
      roots); the running one's roots are live, a dead one's are gone */
   if(f!=sp_fiber_collecting&&f!=sp_fiber_current&&f->state!=3)sp_fiber_mark_roots(f);}
-sp_Fiber*sp_Fiber_new(void(*body)(sp_Fiber*)){sp_fiber_fault_arm();sp_Fiber*f=(sp_Fiber*)sp_gc_alloc(sizeof(sp_Fiber),sp_Fiber_fin,sp_Fiber_scan);{size_t _g=sp_fiber_guard();f->stack_size=sp_fiber_stack_bytes();
+static _Alignas(8) unsigned long long sp_fiber_uid_next;
+sp_Fiber*sp_Fiber_new(void(*body)(sp_Fiber*)){sp_fiber_fault_arm();sp_Fiber*f=(sp_Fiber*)sp_gc_alloc(sizeof(sp_Fiber),sp_Fiber_fin,sp_Fiber_scan);f->uid=SP_ATOMIC_ADD_FETCH(&sp_fiber_uid_next,1,__ATOMIC_RELAXED);{size_t _g=sp_fiber_guard();f->stack_size=sp_fiber_stack_bytes();
 /* MAP_NORESERVE: the stack is virtual space until touched, and a strict-overcommit host must not charge every fiber the whole of it (#4496) */
-f->stack=sp_stack_cache_take(f->stack_size);if(!f->stack){f->stack=(char*)mmap(NULL,_g+f->stack_size,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS|MAP_STACK|MAP_NORESERVE,-1,0);if(f->stack==MAP_FAILED){f->stack=NULL;sp_raise_cls("FiberError","failed to allocate fiber stack");}mprotect(f->stack,_g,PROT_NONE);}}f->state=0;f->transferred=0;f->body=body;f->yielded_value=sp_box_nil();f->resumed_value=sp_box_nil();f->user_data=NULL;f->saved_exc_top=0;f->saved_catch_top=0;f->exc_ctx=sp_exc_ctx_new();f->raised=0;f->raised_cls=NULL;f->raised_msg=NULL;f->raised_obj=NULL;f->inject=0;f->inject_defer=0;f->inj_cls=NULL;f->inj_msg=NULL;f->inj_obj=NULL;f->storage=NULL;f->attrs=NULL;f->birth_file=NULL;f->birth_line=0;f->pass_argc=-1;f->pass_kw=0;f->owner=sp_thread_owner_id();f->return_to=NULL;f->thread_main=0;f->blocking=0;f->stack_released=0;f->saved_roots=NULL;f->saved_nroots=0;f->saved_roots_cap=0;f->fiber_next=NULL;f->fiber_prev=NULL;sp_fiber_list_add(f);sp_fiber_install_gc_hook();if(sp_fiber_current&&sp_fiber_current->storage){sp_Fiber*volatile _froot=f;int _pushed=0;if(sp_gc_nroots<SP_GC_STACK_MAX){sp_gc_roots[sp_gc_nroots++]=(void**)&_froot;_pushed=1;}sp_FiberStore*_fst=sp_FiberStore_dup((sp_FiberStore*)sp_fiber_current->storage);sp_gc_wb((void*)f);f->storage=_fst;if(_pushed)sp_gc_nroots--;}
+/* A fiber's stack. wasm32-emscripten maps one but has no context to switch to
+   it with (lib/emscripten/sp_em.c), so it is refused there as wasi-libc's mmap
+   refuses it on wasm32-wasi: Fiber.new raises FiberError, rather than a resume
+   that swaps into nothing and skips the body. */
+#ifdef __EMSCRIPTEN__
+#define SP_FIBER_STACK_MAP(sz) ((void)(sz), MAP_FAILED)
+#else
+#define SP_FIBER_STACK_MAP(sz) mmap(NULL, (sz), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | SP_MAP_STACK | MAP_NORESERVE, -1, 0)
+#endif
+f->stack=sp_stack_cache_take(f->stack_size);if(!f->stack){f->stack=(char*)SP_FIBER_STACK_MAP(_g+f->stack_size);if(f->stack==MAP_FAILED){f->stack=NULL;sp_raise_cls("FiberError","failed to allocate fiber stack");}mprotect(f->stack,_g,PROT_NONE);}}f->state=0;f->transferred=0;f->body=body;f->yielded_value=sp_box_nil();f->resumed_value=sp_box_nil();f->user_data=NULL;f->saved_exc_top=0;f->saved_catch_top=0;f->exc_ctx=sp_exc_ctx_new();f->raised=0;f->raised_cls=NULL;f->raised_msg=NULL;f->raised_obj=NULL;f->inject=0;f->inject_defer=0;f->inj_cls=NULL;f->inj_msg=NULL;f->inj_obj=NULL;f->storage=NULL;f->attrs=NULL;f->birth_file=NULL;f->birth_line=0;f->pass_argc=-1;f->pass_kw=0;f->owner=sp_thread_owner_id();f->return_to=NULL;f->thread_main=0;f->blocking=0;f->stack_released=0;f->saved_roots=NULL;f->saved_nroots=0;f->saved_roots_cap=0;f->fiber_next=NULL;f->fiber_prev=NULL;sp_fiber_list_add(f);sp_fiber_install_gc_hook();if(sp_fiber_current&&sp_fiber_current->storage){sp_Fiber*volatile _froot=f;int _pushed=0;if(sp_gc_nroots<SP_GC_STACK_MAX){sp_gc_roots[sp_gc_nroots++]=(void**)&_froot;_pushed=1;}sp_FiberStore*_fst=sp_FiberStore_dup((sp_FiberStore*)sp_fiber_current->storage);sp_gc_wb((void*)f);f->storage=_fst;if(_pushed)sp_gc_nroots--;}
 #ifdef SP_TSAN
   if(!sp_fiber_root.tsan_fiber)sp_fiber_root.tsan_fiber=__tsan_get_current_fiber();
   f->tsan_fiber=__tsan_create_fiber(0);f->caller_fiber=NULL;
 #endif
   return f;}
-sp_RbVal sp_Fiber_storage_get(sp_Fiber*f,sp_sym k){if(!f->storage)return sp_box_nil();return sp_FiberStore_get((sp_FiberStore*)f->storage,k);}
+sp_RbVal sp_Fiber_storage_get(sp_Fiber *f, sp_sym k) {
+  if (!f->storage) return sp_box_nil();
+  sp_FiberStore *s = f->storage;
+  if (s->cap == -1) {
+    sp_FiberHashStore *h = (sp_FiberHashStore *)s;
+    return h->ops->get(h->hash, k);
+  }
+  return sp_FiberStore_get(s, k);
+}
 /* store v under k as it is, nil included */
-void sp_Fiber_storage_put(sp_Fiber*f,sp_sym k,sp_RbVal v){SP_GC_ROOT_RBVAL(v);SP_GC_ROOT(f); sp_gc_wb((void*)f);if(!f->storage){f->storage=sp_FiberStore_new();sp_gc_wb((void*)f);}sp_FiberStore_set((sp_FiberStore*)f->storage,k,v);}
+void sp_Fiber_storage_put(sp_Fiber *f, sp_sym k, sp_RbVal v) {
+  SP_GC_ROOT_RBVAL(v); SP_GC_ROOT(f);
+  sp_gc_wb(f);
+  if (!f->storage) {
+    f->storage = sp_FiberStore_new();
+    sp_gc_wb(f);
+  }
+  sp_FiberStore *s = f->storage;
+  if (s->cap == -1) {
+    sp_FiberHashStore *h = (sp_FiberHashStore *)s;
+    h->ops->put(h->hash, k, v);
+    return;
+  }
+  sp_FiberStore_set(s, k, v);
+}
 /* Fiber[k] = v: nil removes the key (CRuby) */
 void sp_Fiber_storage_set(sp_Fiber*f,sp_sym k,sp_RbVal v){
   if(v.tag==SP_TAG_NIL){
-    if(f->storage)sp_FiberStore_delete((sp_FiberStore*)f->storage,k);
+    if (f->storage) {
+      sp_FiberStore *s = f->storage;
+      if (s->cap == -1) {
+        sp_FiberHashStore *h = (sp_FiberHashStore *)s;
+        sp_RbVal key = { .tag = SP_TAG_SYM, .v.i = k };
+        /* parenthesized: lib/win32/stdio.h defines remove(p) as a function-like macro */
+        (h->ops->remove)(h->hash, key);
+      }
+      else sp_FiberStore_delete(s, k);
+    }
     return;
   }
   sp_Fiber_storage_put(f,k,v);
+}
+void sp_Fiber_storage_from_hash(sp_Fiber *f, sp_RbVal hash, const sp_FiberStorageHashOps *ops) {
+  SP_GC_ROOT(f);
+  sp_FiberStore *s = sp_FiberHashStore_new(hash, ops);
+  sp_gc_wb(f);
+  f->storage = s;
+}
+sp_RbVal sp_Fiber_storage_hash_copy(sp_Fiber *f) {
+  if (!f->storage || ((sp_FiberStore *)f->storage)->cap != -1) return sp_box_nil();
+  sp_FiberHashStore *h = f->storage;
+  return h->ops->copy(h->hash);
 }
 /* the whole store, for Fiber#storage / #storage= (the Hash side is in
    spinel_rt.h) */
@@ -887,12 +1089,29 @@ static void sp_fiber_inject_publish(sp_Fiber*f,int kind,const char*cls,const cha
   sp_fiber_inject_unlock(f,kind);
 }
 
+/* The slot's payload is taken, its lock held: the raise waiting first behind it
+   moves into the slot (kind 3, a thread raise) and fires at the fiber's next
+   check: a wait, a Thread.pass or a join, as CRuby raises a second pending
+   interrupt at the thread's next blocking call and not in a loop that only
+   computes, so no safe point is asked for here. With none waiting the slot
+   is empty (kind 0). *out is the node to free once the lock is released. */
+static int sp_fiber_inject_next(sp_Fiber*f,struct sp_fiber_inj**out){
+  struct sp_fiber_inj*n=f->inj_qh;
+  *out=n;
+  if(!n){f->inj_cls=NULL;f->inj_msg=NULL;f->inj_obj=NULL;return 0;}
+  f->inj_qh=n->next;if(!f->inj_qh)f->inj_qt=NULL;
+  f->inj_cls=n->cls;f->inj_msg=n->msg;f->inj_obj=n->obj;
+  return 3;
+}
+
 /* Raise the exception queued by sp_Fiber_raise / sp_Fiber_kill in the fiber's
    own context. Runs at the fiber's suspension point (sp_Fiber_yield) or, for an
    unstarted fiber, at body entry (the trampoline). inject==2 is a kill signal;
    inject==1 is an ordinary raise. Clears the slot (under the inject spinlock)
    first so a rescue/retry does not re-fire it. */
-static void sp_fiber_consume_inject(sp_Fiber*f){SP_GC_ROOT(f);int kind=sp_fiber_inject_lock(f);const char*cl=f->inj_cls;const char*ms=f->inj_msg;void*ob=f->inj_obj;f->inj_cls=NULL;f->inj_msg=NULL;f->inj_obj=NULL;sp_fiber_inject_unlock(f,0);if(kind==2)sp_raise_cls(SP_FIBER_KILL_CLS,(&("\xff")[1]));else sp_fiber_reraise(cl,ms,ob);/* kind 1 (Fiber#raise) and 3 (Thread#raise) both re-raise */}
+/* (an exception raised into a wait ends it: sp_sched_wait_span's mark) */
+void sp_sched_wait_span(int on);
+static void sp_fiber_consume_inject(sp_Fiber*f){SP_GC_ROOT(f);sp_sched_wait_span(0);struct sp_fiber_inj*nx=NULL;int kind=sp_fiber_inject_lock(f);const char*cl=f->inj_cls;const char*ms=f->inj_msg;void*ob=f->inj_obj;sp_fiber_inject_unlock(f,sp_fiber_inject_next(f,&nx));free(nx);if(kind==2)sp_raise_cls(SP_FIBER_KILL_CLS,(&("\xff")[1]));else sp_fiber_reraise(cl,ms,ob);/* kind 1 (Fiber#raise) and 3 (Thread#raise) both re-raise */}
 
 /* Thread #kill / #raise support: the scheduler sets a pending inject on a target
    thread's fiber, then fires it (sp_fiber_fire_inject_if_pending) when that
@@ -906,13 +1125,28 @@ static void sp_fiber_consume_inject(sp_Fiber*f){SP_GC_ROOT(f);int kind=sp_fiber_
    the thread's next suspension point (sp_sched_block / sleep / Thread.pass /
    yield) delivers it inside the body, where its rescue/ensure can see it. */
 void sp_fiber_set_raise_inject(sp_Fiber*f,const char*cls,const char*msg,void*obj){SP_GC_ROOT(f);SP_GC_ROOT_STR(msg);sp_fiber_inject_publish(f,3,cls,msg,obj);}
-/* A raise, unless an exit waits in f's slot. Read under the slot's lock, which
-   the consumer takes too, so an exit it has just taken leaves room for this. */
-void sp_fiber_set_raise_inject_behind_exit(sp_Fiber*f,const char*cls,const char*msg,void*obj){SP_GC_ROOT(f);SP_GC_ROOT_STR(msg);
+/* A raise into f from another thread's end (abort_on_exception, an exit, a
+   #raise on main). With a raise or an exit in the slot it waits behind that
+   one, first in first out, and each is raised at a check of f's after the one
+   before it (sp_fiber_inject_next), as CRuby queues a thread's pending
+   interrupts: an exit is never replaced by a raise that could be rescued, and
+   a raise ahead of an exit is raised first. Read under the slot's lock, which
+   the consumer takes too, so one it has just taken leaves room for this.
+   Returns 0, with the slot and the queue as they were, where no node could be
+   made for a raise that has to wait: the caller ends the program. */
+int sp_fiber_set_raise_inject_behind_exit(sp_Fiber*f,const char*cls,const char*msg,void*obj){SP_GC_ROOT(f);SP_GC_ROOT_STR(msg);
+  struct sp_fiber_inj*n=(struct sp_fiber_inj*)malloc(sizeof *n);   /* (made ahead of the lock) */
   int kind=sp_fiber_inject_lock(f);
-  if(f->inj_cls&&sp_exc_cls_matches(f->inj_cls,"SystemExit")){sp_fiber_inject_unlock(f,kind);return;}
-  f->inj_cls=cls;f->inj_msg=msg;f->inj_obj=obj;
-  sp_fiber_inject_unlock(f,3);
+  if(!kind||!f->inj_cls){
+    f->inj_cls=cls;f->inj_msg=msg;f->inj_obj=obj;
+    sp_fiber_inject_unlock(f,3);free(n);return 1;
+  }
+  if(!n){sp_fiber_inject_unlock(f,kind);return 0;}
+  n->next=NULL;n->cls=cls;n->msg=msg;n->obj=obj;
+  if(f->inj_qt)f->inj_qt->next=n;else f->inj_qh=n;
+  f->inj_qt=n;
+  sp_fiber_inject_unlock(f,kind);
+  return 1;
 }
 /* (#8702) The slot held across a step of the scheduler's own. A thread that
    parks under a lock other than the scheduler's checks for a pending inject
@@ -933,7 +1167,7 @@ void sp_fiber_fire_inject_if_pending(void){sp_Fiber*f=sp_fiber_current;if(!f||f-
      delivered in that fiber, and a kill goes on up to the thread's own. */
   if(f->thread_main||f==&sp_fiber_root)return;
   sp_Fiber*m=sp_thread_inject_home();if(!m||!SP_INJECT_PEEK(m))return;
-  SP_GC_ROOT(m);int kind=sp_fiber_inject_lock(m);const char*cl=m->inj_cls;const char*ms=m->inj_msg;void*ob=m->inj_obj;m->inj_cls=NULL;m->inj_msg=NULL;m->inj_obj=NULL;sp_fiber_inject_unlock(m,0);
+  SP_GC_ROOT(m);int kind=sp_fiber_inject_lock(m);const char*cl=m->inj_cls;const char*ms=m->inj_msg;void*ob=m->inj_obj;struct sp_fiber_inj*nx=NULL;sp_fiber_inject_unlock(m,sp_fiber_inject_next(m,&nx));free(nx);
   if(kind==2)sp_raise_cls(SP_FIBER_KILL_CLS,(&("\xff" SP_FIBER_KILL_MAIN)[1]));else sp_fiber_reraise(cl,ms,ob);}
 /* Lock-free peek for the scheduler's pre-park checks (sp_sched_block etc.). */
 int sp_fiber_inject_pending(sp_Fiber*f){return SP_INJECT_PEEK(f)!=0;}

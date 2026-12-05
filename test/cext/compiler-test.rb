@@ -5,6 +5,8 @@ require 'rbconfig'
 require 'shellwords'
 require_relative '../../tools/cext-record'
 ROOT = File.expand_path('../..', __dir__)
+# backtrace(3) is libexecinfo's on the BSDs
+PLATFORM_LIBS = RbConfig::CONFIG['host_os'].match?(/freebsd|netbsd|openbsd/) ? ['-lexecinfo'] : []
 def command(*args, env: {}, chdir: ROOT)
   out, err, status = Open3.capture3(env, *args, chdir: chdir)
   raise "#{args.join(' ')}\n#{out}#{err}" unless status.success?
@@ -62,7 +64,7 @@ Dir.mktmpdir('spinel-cext-compiler-') do |tmp|
   bridge_source = File.join(tmp, 'bridge-check.c')
   FileUtils.cp(File.join(ROOT, 'test/cext/compiler/bridge-check.c'), bridge_source)
   bridge_exe = File.join(tmp, 'bridge-check')
-  command(*cc, '-O2', "-I#{ROOT}/lib", "-I#{ROOT}/include", bridge_source, checked_bridge, File.join(tmp, 'sample.a'), File.join(ROOT, 'lib/libspinel_cext_rt.a'), '-lm', '-o', bridge_exe)
+  command(*cc, '-O2', "-I#{ROOT}/lib", "-I#{ROOT}/include", bridge_source, checked_bridge, File.join(tmp, 'sample.a'), File.join(ROOT, 'lib/libspinel_cext_rt.a'), *PLATFORM_LIBS, '-lm', '-o', bridge_exe)
   command(bridge_exe)
   command(bridge_exe, env: {'SPINEL_GC_STRESS' => '1'})
   native = File.join(tmp, 'cruby')
@@ -70,18 +72,19 @@ Dir.mktmpdir('spinel-cext-compiler-') do |tmp|
   FileUtils.cp(File.join(ROOT, 'test/cext/compiler/sample.c'), File.join(native, 'sample.c'))
   FileUtils.cp(File.join(ROOT, 'test/cext/compiler/program.rb'), File.join(native, 'program.rb'))
   command(RbConfig.ruby, '-rmkmf', '-e', 'create_makefile("sample")', chdir: native)
-  command('make', chdir: native)
-  expected = command(RbConfig.ruby, File.join(native, 'program.rb'))
+  command('make', "CC=#{ENV.fetch('CC', RbConfig::CONFIG['CC'])}", env: CextRecord::MAKE_ENV, chdir: native)
+  expected = command(RbConfig.ruby, '-EUTF-8', File.join(native, 'program.rb'))
   raise "CRuby differs\nexpected:\n#{expected}\nactual:\n#{actual}" unless actual == expected
 end
 # An extension and its program, compiled plain, with shared Strings and under GC
 # stress, each printing what CRuby prints with the same C built by mkmf.
-def cruby_oracle(name)
+def cruby_oracle(name, assembly: [])
   Dir.mktmpdir("spinel-cext-#{name}-") do |tmp|
     source = File.join(ROOT, "test/cext/compiler/#{name}.c")
     program = File.join(ROOT, "test/cext/compiler/#{name}.rb")
     archive = File.join(tmp, "#{name}.a")
-    CextRecord.record(name: name, init: "Init_#{name}", sources: [source],
+    machine = assembly.map { |file| File.join(ROOT, "test/cext/compiler", file) }
+    CextRecord.record(name: name, init: "Init_#{name}", sources: [source, *machine],
       output: File.join(tmp, "#{name}.json"), declarations: File.join(tmp, "#{name}.rb"),
       object_archive: archive)
     FileUtils.cp(program, File.join(tmp, 'program.rb'))
@@ -93,10 +96,13 @@ def cruby_oracle(name)
     native = File.join(tmp, 'cruby')
     FileUtils.mkdir_p(native)
     FileUtils.cp(source, File.join(native, "#{name}.c"))
+    machine.each { |file| FileUtils.cp(file, native) }
     FileUtils.cp(program, File.join(native, 'program.rb'))
-    command(RbConfig.ruby, '-rmkmf', '-e', "create_makefile(#{name.dump})", chdir: native)
-    command('make', chdir: native)
-    expected = command(RbConfig.ruby, File.join(native, 'program.rb'))
+    # Not mkmf's own source list: it takes no .S, so the objects are named as bcrypt's extconf names them.
+    objects = ["#{name}.o", *assembly.map { |file| File.basename(file, '.*') + '.o' }]
+    command(RbConfig.ruby, '-rmkmf', '-e', "$objs = #{objects.inspect}; create_makefile(#{name.dump})", chdir: native)
+    command('make', "CC=#{ENV.fetch('CC', RbConfig::CONFIG['CC'])}", env: CextRecord::MAKE_ENV, chdir: native)
+    expected = command(RbConfig.ruby, '-EUTF-8', File.join(native, 'program.rb'))
     recorded = File.join(ROOT, "test/cext/compiler/#{name}.rb.expected")
     raise "stale #{name} CRuby expectation" if File.file?(recorded) && File.read(recorded) != expected
     raise "CRuby differs on #{name}\nexpected:\n#{expected}\nactual:\n#{actual}" unless actual == expected
@@ -123,4 +129,13 @@ cruby_oracle('spread_sends')
 cruby_oracle('callback_versions')
 cruby_oracle('string_returns')
 cruby_oracle('yield_next_result')
+cruby_oracle('string_buffers')
+cruby_oracle('text_scan')
+cruby_oracle('private_sends')
+cruby_oracle('st_hashes')
+cruby_oracle('unsigned_longs')
+cruby_oracle('assembly_sources', assembly: ['assembly_answer.S'])
+cruby_oracle('util_strdup')
+cruby_oracle('string_constants')
+cruby_oracle('opened_consts')
 puts 'C extension compiler bridge: CRuby oracle and GC modes passed'

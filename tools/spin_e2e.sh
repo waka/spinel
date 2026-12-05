@@ -3,6 +3,10 @@
 # offline -> test, all hermetic (file:// git remote, scratch HOME cache).
 # Usage: tools/spin_e2e.sh <spin-binary>   (run from the repo root)
 set -e
+# The fixture repositories are scratch: the user's own git settings (a signing key whose
+# agent may be locked) must not reach their commits and tags, nor spin's own git calls.
+export GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=commit.gpgsign GIT_CONFIG_VALUE_0=false \
+       GIT_CONFIG_KEY_1=tag.gpgsign GIT_CONFIG_VALUE_1=false
 
 SPIN=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
 WORK=$(mktemp -d /tmp/spin-e2e.XXXXXX)
@@ -115,6 +119,43 @@ after=$(head -c 4 build/bin/app | od -An -c | tr -d ' \n')
 expect "build -- -c leaves the binary" "$before" "$after"
 "$SPIN" clean >/dev/null
 
+# --- `spin test -- <flags>` passes compiler flags --------------------------------
+# `spin test` passed the compiler -O 1 and the project's flags, and dropped the
+# words after `--`. A run with flags builds into build/test-flags/ and compiles
+# each time: with the inputs backdated, a reused binary would pass the
+# default-mode run after the promote run, or print "(cached)".
+printf 'x = 4611686018427387904 + ARGV.size\nputs x * 4\n' > test/ovf_test.rb
+printf '18446744073709551616\n' > test/ovf_test.rb.expected
+find . -path ./build -prune -o -type f -exec touch -t 200001010000 {} +
+expect "test (default mode raises)" "0/1 passed" "$("$SPIN" test ovf_test.rb 2>&1 | tail -1)"
+expect "test -- <flag>" "1/1 passed" "$("$SPIN" test ovf_test.rb -- --int-overflow=promote 2>&1 | tail -1)"
+[ -x build/test-flags/ovf_test ] || fail "test -- <flag>: no binary in build/test-flags/"
+expect "test -- <flag> (compiled again)" "ok   ovf_test.rb" "$("$SPIN" test ovf_test.rb -- --int-overflow=promote 2>&1 | grep '^ok')"
+expect "test (default mode after -- <flag>)" "0/1 passed" "$("$SPIN" test ovf_test.rb 2>&1 | tail -1)"
+"$SPIN" test ovf_test.rb -- -c >/dev/null 2>&1 && fail "test -- -c: exited zero"
+rm -f test/ovf_test.rb test/ovf_test.rb.expected
+# A word after `--` is one word to the compiler: a directory whose name has
+# spaces and ` -c ` in it, through the shell (build) and through xargs (test).
+mkdir -p "$WORK/inc -c dir"
+printf 'def helper = "h"\n' > "$WORK/inc -c dir/helper.rb"
+printf 'require "helper"\nputs helper\n' > test/inc_test.rb
+printf 'h\n' > test/inc_test.rb.expected
+expect "test -- -I <dir with a space>" "1/1 passed" "$("$SPIN" test inc_test.rb -- -I "$WORK/inc -c dir" 2>&1 | tail -1)"
+cp test/inc_test.rb bin/inc.rb
+"$SPIN" build inc -- -I "$WORK/inc -c dir" >/dev/null 2>&1 || fail "build -- -I <dir with a space>: exited non-zero"
+expect "build -- -I <dir with a space>" "h" "$(build/bin/inc)"
+"$SPIN" clean >/dev/null
+rm -rf bin/inc.rb test/inc_test.rb test/inc_test.rb.expected "$WORK/inc -c dir"
+
+# --- a manifest key outside the keys spin reads gets a warning on stderr ----------
+# `[build] spinel-flags` left the build as it was, and stderr was empty.
+cp spin.toml spin.toml.orig
+printf '[package]\nname = "app"\nversion = "0.1.0"\n' >> spin.toml
+[ -z "$("$SPIN" flags 2>&1 >/dev/null)" ] || fail "manifest of keys spin reads: warned"
+printf '\n[build]\nspinel-flags = ["--int-overflow=wrap"]\n' >> spin.toml
+"$SPIN" flags 2>&1 >/dev/null | grep -q '^spin: spin.toml: \[build\] spinel-flags is ignored' || fail "unread manifest key: no warning"
+mv spin.toml.orig spin.toml
+
 # --- library package (path dependency) --------------------------------------------
 cd "$WORK"
 "$SPIN" new spinel-ansi >/dev/null
@@ -133,7 +174,7 @@ git init -q
 printf '[package]\nname = "greet"\n' > spin.toml
 printf 'module Greet\n  def self.hi(n) = "hi " + n\nend\n' > greet.rb
 git add spin.toml greet.rb
-git -c user.email=spin@e2e -c user.name=spin-e2e commit -qm init
+git -c commit.gpgsign=false -c tag.gpgsign=false -c user.email=spin@e2e -c user.name=spin-e2e commit -qm init
 cd "$WORK/app"
 
 printf '[package]\nname = "app"\n\n[dependencies]\nansi = { path = "../spinel-ansi" }\ngreet = { git = "file://%s/gitgem" }\n' "$WORK" > spin.toml
@@ -360,12 +401,12 @@ git init -q
 printf '[package]\nname = "hello"\nversion = "1.0.0"\n' > spin.toml
 printf 'module Hello\n  def self.greet = "hello v1"\nend\n' > hello.rb
 git add spin.toml hello.rb
-git -c user.email=spin@e2e -c user.name=spin-e2e commit -qm v1
+git -c commit.gpgsign=false -c tag.gpgsign=false -c user.email=spin@e2e -c user.name=spin-e2e commit -qm v1
 SHA1=$(git rev-parse HEAD)
 printf '[package]\nname = "hello"\nversion = "1.1.0"\n' > spin.toml
 printf 'module Hello\n  def self.greet = "hello v11"\nend\n' > hello.rb
 git add spin.toml hello.rb
-git -c user.email=spin@e2e -c user.name=spin-e2e commit -qm v11
+git -c commit.gpgsign=false -c tag.gpgsign=false -c user.email=spin@e2e -c user.name=spin-e2e commit -qm v11
 SHA2=$(git rev-parse HEAD)
 cd "$WORK"
 mkdir -p index/packages
@@ -373,7 +414,7 @@ cd index
 git init -q
 printf 'name = "hello"\nrepo = "file://%s/hello"\n\n[[release]]\nversion = "1.0.0"\nref = "%s"\n\n[[release]]\nversion = "1.1.0"\nref = "%s"\n' "$WORK" "$SHA1" "$SHA2" > packages/hello.toml
 git add packages
-git -c user.email=spin@e2e -c user.name=spin-e2e commit -qm seed
+git -c commit.gpgsign=false -c tag.gpgsign=false -c user.email=spin@e2e -c user.name=spin-e2e commit -qm seed
 cd "$WORK"
 export SPIN_INDEX="file://$WORK/index"
 "$SPIN" new idxapp >/dev/null
@@ -405,7 +446,7 @@ unset SPIN_INDEX
 cd "$WORK"
 git clone -q index index2
 printf 'name = "hello"\nrepo = "file://%s/hello"\n\n[[release]]\nversion = "1.0.0"\nref = "%s"\n' "$WORK" "$SHA1" > index2/packages/hello.toml
-git -C index2 -c user.email=spin@e2e -c user.name=spin-e2e commit -qam "1.0.0 only"
+git -C index2 -c commit.gpgsign=false -c tag.gpgsign=false -c user.email=spin@e2e -c user.name=spin-e2e commit -qam "1.0.0 only"
 export SPIN_INDEX="file://$WORK/index"
 "$SPIN" search hell | grep -q "^hello 1.1.0 " || fail "first index not read"
 export SPIN_INDEX="file://$WORK/index2"
@@ -440,7 +481,7 @@ printf '[package]\nname = "publib"\nversion = "0.1.0"\n' > spin.toml
 printf 'module Publib\n  def self.hi = "hi"\nend\n' > publib.rb
 git init -q
 git add spin.toml publib.rb .gitignore
-git -c user.email=spin@e2e -c user.name=spin-e2e commit -qm v1
+git -c commit.gpgsign=false -c tag.gpgsign=false -c user.email=spin@e2e -c user.name=spin-e2e commit -qm v1
 git init -q --bare "$WORK/publib-remote.git"
 git remote add origin "$WORK/publib-remote.git"
 git push -q origin HEAD
@@ -450,7 +491,7 @@ OUT=$("$SPIN" publish --direct --repo https://example.com/you/spinel-publib 2>&1
 echo "$OUT" | grep -q "publish requires tests" || fail "missing-tests message"
 printf 'require "publib"\nputs Publib.hi\n' > test/hi_test.rb
 git add test/hi_test.rb
-git -c user.email=spin@e2e -c user.name=spin-e2e commit -qm tests
+git -c commit.gpgsign=false -c tag.gpgsign=false -c user.email=spin@e2e -c user.name=spin-e2e commit -qm tests
 git push -q origin HEAD
 git fetch -q origin
 expect "publish --direct" "published publib 0.1.0 (direct)" "$("$SPIN" publish --direct --repo https://example.com/you/spinel-publib 2>&1 | tail -1)"
@@ -464,14 +505,14 @@ echo "$OUT" | grep -q "already in the index" || fail "duplicate message"
 # native object cache -- whose directory is the version AS WRITTEN -- then
 # split in two. Same shape as "2026.9.8" against "2026.09.08".
 sed 's/^version = "0.1.0"$/version = "0.1"/' spin.toml > spin.toml.t && mv spin.toml.t spin.toml
-git -c user.email=spin@e2e -c user.name=spin-e2e commit -qam "respell the version"
+git -c commit.gpgsign=false -c tag.gpgsign=false -c user.email=spin@e2e -c user.name=spin-e2e commit -qam "respell the version"
 git push -q origin HEAD
 git fetch -q origin
 OUT=$("$SPIN" publish --direct --repo https://example.com/you/spinel-publib 2>&1) \
   && fail "a respelled version must be refused as the duplicate it is"
 echo "$OUT" | grep -q "which is the same version" || fail "respelled-duplicate message"
 sed 's/^version = "0.1"$/version = "0.1.0"/' spin.toml > spin.toml.t && mv spin.toml.t spin.toml
-git -c user.email=spin@e2e -c user.name=spin-e2e commit -qam "restore the version"
+git -c commit.gpgsign=false -c tag.gpgsign=false -c user.email=spin@e2e -c user.name=spin-e2e commit -qam "restore the version"
 git push -q origin HEAD
 git fetch -q origin
 OUT=$("$SPIN" publish --direct --repo https://example.com/other/spinel-publib 2>&1) \
@@ -485,7 +526,7 @@ grep -q '^result = "pass"$' "$WORK/index/packages/publib.toml" || fail "probe re
 REV=$(cd "$WORK" && "$(dirname "$SPIN")/spinel" --version | awk '{print $3}' | tr -d '()')
 printf '\n[[probe]]\nversion = "0.1.0"\nspinel = "%s"\nresult = "fail"\ndetail = "e2e-injected"\ndate = "2026-01-01"\n' "$REV" >> "$WORK/index/packages/publib.toml"
 git -C "$WORK/index" add packages/publib.toml
-git -C "$WORK/index" -c user.email=spin@e2e -c user.name=spin-e2e commit -qm failprobe
+git -C "$WORK/index" -c commit.gpgsign=false -c tag.gpgsign=false -c user.email=spin@e2e -c user.name=spin-e2e commit -qm failprobe
 cd "$WORK"
 "$SPIN" new probeapp >/dev/null
 cd probeapp
@@ -546,7 +587,7 @@ printf 'require "mathx"\nputs Mathx.mx_add(20, 21)\n' > spinel-mathx/bin/mxdemo.
 
 # app-as-root: unconsented build is refused with instructions
 cd spinel-mathx
-OUT=$("$SPIN" build 2>&1) && fail "unconsented native build must be refused"
+OUT=$("$SPIN" build 2>&1 </dev/null) && fail "unconsented native build must be refused"
 echo "$OUT" | grep -q "declares a native build step" || fail "refusal message"
 echo "$OUT" | grep -q "allow-native-build" || fail "refusal hint"
 # consented: the patch applied to the scratch copy biases the sum by one
@@ -588,7 +629,7 @@ cd nbconsumer
 # fetch never runs a native build (R2: packages compute nothing at fetch)
 "$SPIN" fetch >/dev/null 2>&1
 # unconsented dependent build is refused; `spin trust` records durable consent
-OUT=$("$SPIN" build 2>&1) && fail "unconsented dependent native build must be refused"
+OUT=$("$SPIN" build 2>&1 </dev/null) && fail "unconsented dependent native build must be refused"
 "$SPIN" trust mathx | grep -q '^trusted: mathx' || fail "spin trust"
 OUT=$("$SPIN" run 2>&1)
 expect "native lib-dependency run (patched)" "201" "$(echo "$OUT" | tail -1)"
@@ -844,6 +885,32 @@ echo "$OUT" | grep -q "standalone.c is not named by \[package\] sources" ||
   fail "sources: the undeclared .c was dropped without saying so"
 echo "$OUT" | grep -q "cbits/helper.c is not named by \[package\] sources" ||
   fail "sources: the undeclared .c in a subdirectory was not reported"
+
+# An excluded directory is neither compiled nor reported, written with or
+# without a trailing slash.
+for ex in cbits cbits/; do
+  printf '[package]\nname = "excl"\nexclude = ["%s"]\n' "$ex" > spin.toml
+  OUT=$("$SPIN" run 2>&1) || fail "exclude $ex: did not build"
+  echo "$OUT" | grep -q "cbits/helper.c" && fail "exclude $ex: the excluded directory's .c was reported"
+done
+printf '[package]\nname = "excl"\nsources = ["./cbits/*.c"]\nexclude = ["./cbits/helper.c"]\n' > spin.toml
+OUT=$("$SPIN" run 2>&1) || fail "exclude ./cbits/helper.c: did not build"
+echo "$OUT" | grep -q "^cc .*helper.c$" && fail "exclude ./cbits/helper.c: the excluded source was compiled"
+echo "$OUT" | grep -q "matched no .c file" && fail "exclude ./cbits/helper.c: a glob whose matches are all excluded was reported as empty"
+# An excluded directory also removes the sources declared under it, and
+# leaves a sibling whose name starts with the same letters.
+mkdir -p cbits2
+printf 'int cbits2_unused(void) { return 8; }\n' > cbits2/other.c
+n=0
+for ex in cbits cbits/; do
+  n=$((n + 1))
+  rm -rf build
+  printf '[package]\nname = "excl"\nsources = ["cbits/*.c", "cbits2/*.c"]\nexclude = ["%s"]\n' "$ex" > spin.toml
+  OUT=$(XDG_CACHE_HOME="$WORK/cache-sibling$n" "$SPIN" run 2>&1) || fail "exclude $ex with sources: did not build"
+  echo "$OUT" | grep -q "^cc .*helper.c$" && fail "exclude $ex: a source declared under the excluded directory was compiled"
+  echo "$OUT" | grep -q "^cc .*other.c$" || fail "exclude $ex: the sibling directory cbits2 was excluded"
+done
+rm -rf cbits2
 
 # A glob is allowed -- it is the old behaviour, and the author owns it. What it
 # picks up beyond the sources is `exclude`'s job: that field now subtracts from
@@ -1267,5 +1334,78 @@ REQGATEEOF
 "$SPIN" build >/dev/null 2>&1 ||
   fail "reqgate: spin build refused a Kernel.require in a dead RUBY_ENGINE branch"
 expect "reqgate: the dead Kernel.require's branch never runs" "spinel" "$("$SPIN" run 2>&1 | tail -1)"
+
+# --- a git dependency's pin follows its manifest: moving `ref` from one tag to
+# the next, or the dependency to another URL, is resolved again on `spin lock`,
+# where the lock used to keep the old tag's commit until it was deleted. An
+# unchanged ref keeps its pin when the tag it named has since moved. ---------
+cd "$WORK"
+mkdir refgem
+cd refgem
+git init -q
+printf '[package]\nname = "refgem"\nversion = "1.0.0"\n' > spin.toml
+printf 'module Refgem\n  def self.which = "one"\nend\n' > refgem.rb
+git add spin.toml refgem.rb
+git -c commit.gpgsign=false -c tag.gpgsign=false -c user.email=spin@e2e -c user.name=spin-e2e commit -qm one
+git -c tag.gpgsign=false tag v1
+printf '[package]\nname = "refgem"\nversion = "2.0.0"\n' > spin.toml
+printf 'module Refgem\n  def self.which = "two"\nend\n' > refgem.rb
+git -c commit.gpgsign=false -c tag.gpgsign=false -c user.email=spin@e2e -c user.name=spin-e2e commit -qam two
+git -c tag.gpgsign=false tag v2
+REF_V1=$(git rev-parse v1)
+REF_V2=$(git rev-parse v2)
+cd "$WORK"
+"$SPIN" new refapp >/dev/null || fail "refapp: new refapp"
+cd refapp
+printf 'require "refgem"\nputs Refgem.which\n' > bin/refapp.rb
+printf '[dependencies]\nrefgem = { git = "file://%s/refgem", ref = "v1" }\n' "$WORK" > spin.toml
+"$SPIN" lock >/dev/null 2>&1 || fail "refapp: lock at v1"
+grep -q "^ref = \"$REF_V1\"$" spin.lock || fail "refapp: the lock does not pin v1"
+grep -q '^requested = "v1"$' spin.lock || fail "refapp: the lock does not record the ref it answers"
+printf '[dependencies]\nrefgem = { git = "file://%s/refgem", ref = "v2" }\n' "$WORK" > spin.toml
+"$SPIN" lock >/dev/null 2>&1 || fail "refapp: lock at v2"
+grep -q "^ref = \"$REF_V2\"$" spin.lock || fail "refapp: moving ref to v2 kept the v1 pin"
+expect "refapp: the build takes the new ref" "two" "$("$SPIN" run 2>&1 | tail -1)"
+# offline, a ref changed since the lock is refused, not resolved to the
+# vendored copy of the old pin
+"$SPIN" vendor >/dev/null 2>&1 || fail "refapp: vendor at v2"
+printf '[dependencies]\nrefgem = { git = "file://%s/refgem", ref = "v1" }\n' "$WORK" > spin.toml
+OUT=$(SPIN_OFFLINE=1 "$SPIN" lock 2>&1) && fail "refapp: offline lock took a changed ref"
+echo "$OUT" | grep -q "ref changed since spin.lock" || fail "refapp: offline refusal does not say why: $OUT"
+grep -q "^ref = \"$REF_V2\"$" spin.lock || fail "refapp: the refused offline lock rewrote spin.lock"
+printf '[dependencies]\nrefgem = { git = "file://%s/refgem", ref = "v2" }\n' "$WORK" > spin.toml
+# the same ref with the tag moved behind it: the pin stays
+( cd "$WORK/refgem" && git -c tag.gpgsign=false tag -f v2 "$REF_V1" >/dev/null 2>&1 )
+"$SPIN" lock >/dev/null 2>&1 || fail "refapp: relock at a moved v2"
+grep -q "^ref = \"$REF_V2\"$" spin.lock || fail "refapp: an unchanged ref lost its pin"
+
+# --- a test edit is no input of an executable: touching test/*.rb leaves
+# `spin build` up to date, where a bin/*.rb edit rebuilds. A private copy of
+# the toolchain, its files dated 2000 (as the runtime freshness case has):
+# the live one's archives move under a gate that builds beside this script,
+# and a build is stale by them.
+cd "$WORK"
+TE_BIN="$WORK/te-toolchain"
+[ "$layout" = installed ] || TE_BIN="$TE_BIN/bin"
+mkdir -p "$TE_BIN"
+cp "$SPIN" "$TE_BIN/spin"
+cp "$COMPILER" "$TE_BIN/spinel"
+cp -R "$TOOLCHAIN/lib" "$WORK/te-toolchain/lib"
+cp -R "$TOOLCHAIN/builtins" "$WORK/te-toolchain/builtins"
+find "$WORK/te-toolchain" -type f -exec touch -t 200001010000 {} +
+"$TE_BIN/spin" new testedit >/dev/null || fail "testedit: new testedit"
+cd testedit
+mkdir -p test
+printf 'puts "ok"\n' > test/testedit_test.rb
+# (the freshness compares whole seconds: the first build in the second the
+# sources were written is stale by its own inputs)
+sleep 1.1
+"$TE_BIN/spin" build >/dev/null 2>&1 || fail "testedit: first build"
+sleep 1.1; touch test/testedit_test.rb
+OUT=$("$TE_BIN/spin" build 2>&1 | tail -1)
+case "$OUT" in *"(up to date)"*) ;; *) fail "testedit: a test edit rebuilt the executable: $OUT" ;; esac
+sleep 1.1; touch bin/testedit.rb
+OUT=$("$TE_BIN/spin" build 2>&1 | tail -1)
+case "$OUT" in *"(up to date)"*) fail "testedit: a bin edit did not rebuild" ;; esac
 
 echo "spin-e2e: ALL GREEN"

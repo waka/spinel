@@ -6,19 +6,8 @@
 
 #include "codegen_internal.h"
 #include "builtin_ops.h"
+#include "call_plan.h"
 #include "codegen_call_arms.h"
-
-int emit_op_thread_set_report(Compiler *c, const BopCtx *x, Buf *b) {
-  int recv = x->recv;
-  int argc;
-  const int *argv = call_args(c->nt, x->id, &argc);
-  int t = ++g_tmp;
-  buf_printf(b, "({ sp_thread *_t%d = ", t); emit_expr(c, recv, b);
-  buf_printf(b, "; sp_Thread_set_report(_t%d, ", t);
-  emit_coerce(c, argv[0], TY_BOOL, CO_CONVERT, "Thread#report_on_exception=", b);
-  buf_puts(b, "); })");
-  return 1;
-}
 
 int emit_op_thread_raise(Compiler *c, const BopCtx *x, Buf *b) {
   int recv = x->recv;
@@ -44,6 +33,16 @@ int emit_op_thread_tls(Compiler *c, const BopCtx *x, Buf *b) {
   const int *argv = call_args(c->nt, x->id, &argc);
   int tv_get = sp_streq(name, "thread_variable_get"), tv_set = sp_streq(name, "thread_variable_set"),
       tv_key = sp_streq(name, "thread_variable?");
+  /* fetch(key[, default]): the local, the default, or the KeyError */
+  if (sp_streq(name, "fetch") && (argc == 1 || argc == 2)) {
+    int tt = ++g_tmp, tk = ++g_tmp, tv = ++g_tmp;
+    buf_printf(b, "({ sp_thread *_t%d = ", tt); emit_expr(c, recv, b);
+    buf_printf(b, "; SP_GC_ROOT(_t%d); sp_RbVal _t%d = ", tt, tk); emit_boxed(c, argv[0], b);
+    buf_printf(b, "; SP_GC_ROOT_RBVAL(_t%d); sp_RbVal _t%d = ", tk, tv);
+    if (argc == 2) emit_boxed(c, argv[1], b); else buf_puts(b, "sp_box_nil()");
+    buf_printf(b, "; SP_GC_ROOT_RBVAL(_t%d); sp_Thread_tls_fetch(_t%d, _t%d, %d, _t%d); })", tv, tt, tk, argc == 2, tv);
+    return 1;
+  }
   if (((sp_streq(name, "[]") || sp_streq(name, "key?") || tv_get || tv_key) && argc == 1) ||
       ((sp_streq(name, "[]=") || tv_set) && argc == 2)) {
     int tt = ++g_tmp, tk = ++g_tmp, tv = ++g_tmp;
@@ -72,7 +71,7 @@ int emit_op_mutex_sleep(Compiler *c, const BopCtx *x, Buf *b) {
   buf_printf(b, "({ sp_mutex *_t%d = ", tm); emit_expr(c, recv, b);
   buf_printf(b, "; SP_GC_ROOT(_t%d); ", tm);   /* it may be the only reference while we park */
   if (argc == 0) buf_printf(b, "sp_Mutex_sleep(_t%d, 0, 0.0); })", tm);
-  else if (st == TY_INT || st == TY_FLOAT) {
+  else if (ty_is_int_or_float(st)) {
     buf_printf(b, "sp_Mutex_sleep(_t%d, 1, (double)(", tm); emit_expr(c, argv[0], b); buf_puts(b, ")); })");
   }
   else if (st == TY_NIL) {
@@ -145,7 +144,7 @@ int emit_op_condvar_wait(Compiler *c, const BopCtx *x, Buf *b) {
       }
       /* an Integer or Float timeout that can be nil: nil waits with no
          timeout, as a boxed nil does */
-      else if (tr.nil_scalar) {
+      else if (tr.kind == RK_OPT) {
         int timeout = ++g_tmp;
         TyKind tk = tr.as_ty;
         buf_printf(b, "; %s _timeout%d = ", oint_ctype(tk), timeout); emit_oint_expr(c, to_arg, tk, b);
@@ -164,6 +163,43 @@ int emit_op_condvar_wait(Compiler *c, const BopCtx *x, Buf *b) {
   return 1;
 }
 
+/* Queue.new, and Queue.new(items): a Queue that starts with the elements
+   of items, an Array (desugar_queue_new_items wrote the call of to_a), or
+   nil for none */
+void emit_queue_new(Compiler *c, int argc, const int *argv, Buf *b) {
+  if (argc != 1) { buf_puts(b, "sp_Queue_new()"); return; }
+  int ta = ++g_tmp, tq = ++g_tmp, ti = ++g_tmp;
+  buf_printf(b, "({ sp_PolyArray *_t%d = sp_poly_to_a_arr_as(", ta);
+  emit_boxed(c, argv[0], b);
+  buf_printf(b, ", \"to_a\", 1); SP_GC_ROOT(_t%d); sp_queue *_t%d = sp_Queue_new(); SP_GC_ROOT(_t%d); "
+                "for (sp_int _t%d = 0; _t%d < sp_PolyArray_length(_t%d); _t%d++) "
+                "sp_Queue_push(_t%d, sp_PolyArray_get(_t%d, _t%d)); _t%d; })",
+             ta, tq, tq, ti, ti, ta, ti, tq, ta, ti, tq);
+}
+
+/* The value node of a Queue call's keyword hash written as `timeout: x`
+   alone, or -1: a hash of another shape (another key, a second key, a `**`
+   source) is read at run time (sp_queue_pop_kw, sp_queue_push_kw) */
+static int queue_kw_timeout_only(Compiler *c, int kwh) {
+  int n = 0;
+  (void)nt_arr(c->nt, kwh, "elements", &n);
+  return n == 1 ? struct_kwarg_value(c, kwh, "timeout") : -1;
+}
+
+/* fn(queue, [object,] has_non_block, non_block, keyword Hash) for a keyword
+   hash of another shape: the receiver, the arguments and the Hash are held
+   in source order (the Hash's values run in statements before the call) */
+static int emit_queue_kw_call(Compiler *c, const char *fn, int recv, const int *argv, int pos_argc, int nobj, int kwh, Buf *b) {
+  int tq = hold_operand_pre(c, recv, TY_QUEUE, 0, ++g_tmp, 1), ta[2] = { -1, -1 };
+  for (int k = 0; k < pos_argc; k++) ta[k] = hold_operand_pre(c, argv[k], TY_POLY, 1, ++g_tmp, 1);
+  int tk = hold_operand_pre(c, kwh, TY_POLY, 1, ++g_tmp, 1);
+  buf_printf(b, "%s(_t%d, ", fn, tq);
+  if (nobj) buf_printf(b, "_t%d, ", ta[0]);
+  if (pos_argc > nobj) buf_printf(b, "1, _t%d, ", ta[nobj]); else buf_puts(b, "0, sp_box_nil(), ");
+  buf_printf(b, "_t%d)", tk);
+  return 1;
+}
+
 /* Queue#push / << / enq (value, non_block = false, timeout: nil). The
    row's arity counts the keyword hash; one or two positional arguments are
    taken. */
@@ -174,10 +210,15 @@ int emit_op_queue_push(Compiler *c, const BopCtx *x, Buf *b) {
   const int *argv = call_args(nt, x->id, &argc);
   int kwh = nt_argv_kwh(nt, argv, argc);
   int pos_argc = kwh >= 0 ? argc - 1 : argc;
-  int timeout_arg = kwh >= 0 ? struct_kwarg_value(c, kwh, "timeout") : -1;
+  int timeout_arg = kwh >= 0 ? queue_kw_timeout_only(c, kwh) : -1;
   if (pos_argc >= 1 && pos_argc <= 2) {
     int timed = timeout_arg >= 0;
+    if (kwh >= 0 && !timed) return emit_queue_kw_call(c, "sp_queue_push_kw", recv, argv, pos_argc, 1, kwh, b);
     int t = ++g_tmp;
+    /* a timed push returns the queue, or nil when the wait times out: boxed
+       where inference typed the call TY_POLY (an_queue_timeout_arg) */
+    int boxed = timed && repr_of(c, x->id).as_ty == TY_POLY;
+    if (boxed) buf_puts(b, "sp_box_nullable_obj((void *)");
     buf_printf(b, "({ sp_queue *_t%d = ", t); emit_expr(c, recv, b);
     int v = ++g_tmp;
     buf_printf(b, "; sp_RbVal _v%d = ", v); emit_boxed(c, argv[0], b);
@@ -209,6 +250,7 @@ int emit_op_queue_push(Compiler *c, const BopCtx *x, Buf *b) {
     else buf_printf(b, "(sp_Queue_push(_t%d, _v%d), _t%d) : ", t, v, t);
     buf_printf(b, "(sp_Queue_push_timeout(_t%d, _v%d, sp_queue_timeout_f(_timeout%d)) ? _t%d : NULL); })",
                t, v, to, t);
+    if (boxed) buf_puts(b, ", SP_BUILTIN_QUEUE)");
     return 1;
   }
   return 0;
@@ -222,9 +264,10 @@ int emit_op_queue_pop(Compiler *c, const BopCtx *x, Buf *b) {
   const int *argv = call_args(nt, x->id, &argc);
   int kwh = nt_argv_kwh(nt, argv, argc);
   int pos_argc = kwh >= 0 ? argc - 1 : argc;
-  int timeout_arg = kwh >= 0 ? struct_kwarg_value(c, kwh, "timeout") : -1;
+  int timeout_arg = kwh >= 0 ? queue_kw_timeout_only(c, kwh) : -1;
   if (pos_argc <= 1) {
     int timed = timeout_arg >= 0;
+    if (kwh >= 0 && !timed) return emit_queue_kw_call(c, "sp_queue_pop_kw", recv, argv, pos_argc, 0, kwh, b);
     if (!timed && pos_argc == 0) {
       buf_puts(b, "sp_Queue_pop("); emit_expr(c, recv, b); buf_puts(b, ")"); return 1;
     }
@@ -275,11 +318,15 @@ int emit_op_queue_pop(Compiler *c, const BopCtx *x, Buf *b) {
    (sp_poly_queue_pop_timeout, sp_poly_queue_push_timeout). The boxed
    dispatch's other arms read the keyword Hash as Array#pop's count or as
    non_block. An Array's push takes the keywords as one more element, a
-   Hash, as CRuby's does; its << takes one argument. */
+   Hash, as CRuby's does; its << takes one argument. A keyword Hash of
+   another shape (`**h`, another key: an_queue_kw_hash) is read whole by
+   the Queue (sp_poly_queue_pop_kw, sp_poly_queue_push_kw), and is the
+   Hash an Array's push takes. */
 int emit_poly_queue_timeout(Compiler *c, int id, Buf *b, const NodeTable *nt, const char *name, int recv, int argc, const int *argv, TyKind rt) {
   if (recv < 0 || rt != TY_POLY) return 0;
   int to_arg = an_queue_timeout_arg(nt, id);
-  if (to_arg < 0 || poly_name_user_claimed(c, name, argc)) return 0;
+  int kwh = to_arg < 0 ? an_queue_kw_hash(nt, id) : -1;
+  if ((to_arg < 0 && kwh < 0) || cplan_boxed_own_arm(c, name, argc)) return 0;
   int push = !is_pop_shift(name) && !sp_streq(name, "deq");
   int pos = argc - 1, has_nb = pos == (push ? 2 : 1);
   int tr = ++g_tmp, tx = push ? ++g_tmp : -1, tn = has_nb ? ++g_tmp : -1, tt = ++g_tmp;
@@ -293,15 +340,26 @@ int emit_poly_queue_timeout(Compiler *c, int id, Buf *b, const NodeTable *nt, co
     buf_printf(b, "sp_RbVal _t%d = ", tn); emit_boxed(c, argv[pos - 1], b);
     buf_printf(b, "; SP_GC_ROOT_RBVAL(_t%d); ", tn);
   }
-  buf_printf(b, "sp_RbVal _t%d = ", tt); emit_boxed(c, to_arg, b);
+  buf_printf(b, "sp_RbVal _t%d = ", tt); emit_boxed(c, kwh >= 0 ? kwh : to_arg, b);
   buf_printf(b, "; SP_GC_ROOT_RBVAL(_t%d); ", tt);
   char nbv[32];
   if (has_nb) snprintf(nbv, sizeof nbv, "_t%d", tn); else snprintf(nbv, sizeof nbv, "sp_box_nil()");
   Buf qv; memset(&qv, 0, sizeof qv);
+  const char *kfx = kwh >= 0 ? "kw" : "timeout";
   if (!push)
-    buf_printf(&qv, "sp_poly_queue_pop_timeout(_t%d, \"%s\", %d, %s, _t%d)", tr, name, has_nb, nbv, tt);
+    buf_printf(&qv, "sp_poly_queue_pop_%s(_t%d, \"%s\", %d, %s, _t%d)", kfx, tr, name, has_nb, nbv, tt);
   else if (!sp_streq(name, "push"))
-    buf_printf(&qv, "sp_poly_queue_push_timeout(_t%d, \"%s\", _t%d, %d, %s, _t%d)", tr, name, tx, has_nb, nbv, tt);
+    buf_printf(&qv, "sp_poly_queue_push_%s(_t%d, \"%s\", _t%d, %d, %s, _t%d)", kfx, tr, name, tx, has_nb, nbv, tt);
+  else if (kwh >= 0) {
+    /* (an Array's push takes the keyword Hash as one more element) */
+    int tv = ++g_tmp;
+    buf_printf(&qv, "({ sp_RbVal _t%d; if (_t%d.tag == SP_TAG_OBJ && sp_poly_is_array_kind(_t%d.cls_id)) {"
+                    " sp_poly_shl(_t%d, _t%d);", tv, tr, tr, tr, tx);
+    if (has_nb) buf_printf(&qv, " sp_poly_shl(_t%d, _t%d);", tr, tn);
+    buf_printf(&qv, " sp_poly_shl(_t%d, _t%d); _t%d = _t%d; }"
+                    " else _t%d = sp_poly_queue_push_kw(_t%d, \"push\", _t%d, %d, %s, _t%d); _t%d; })",
+               tr, tt, tv, tr, tv, tr, tx, has_nb, nbv, tt, tv);
+  }
   else {
     int tv = ++g_tmp, th = ++g_tmp;
     buf_printf(&qv, "({ sp_RbVal _t%d; if (_t%d.tag == SP_TAG_OBJ && sp_poly_is_array_kind(_t%d.cls_id)) {"
@@ -374,7 +432,7 @@ int emit_call_synchronize_arms(Compiler *c, int id, Buf *b, const NodeTable *nt,
     int bbn = 0; const int *bbb = bdy >= 0 ? nt_arr(nt, bdy, "body", &bbn) : NULL;
     Repr rr = repr_of(c, id);
     TyKind res = rr.as_ty;
-    int scalar = is_scalar_ret(res) && res != TY_VOID && res != TY_NIL && res != TY_UNKNOWN;
+    int scalar = is_scalar_ret(res) && !ty_is_nil_void_or_unknown(res);
     int rv = ++g_tmp;
     /* A real Mutex#synchronize takes the lock around the block and releases it
        with ensure semantics: the unlock runs on normal completion, on an
@@ -401,10 +459,13 @@ int emit_call_synchronize_arms(Compiler *c, int id, Buf *b, const NodeTable *nt,
     buf_puts(b, "({ ");
     /* result temp is declared before the setjmp so it survives the block scope;
        the body assigns into it. */
-    if (scalar) { emit_ctype(c, res, b); buf_printf(b, " _t%d = %s; ", rv, default_value_from_compiler(c, res)); }
+    /* (the block's tail can be nil: the result is its oint, node_is_oint) */
+    int sync_ro = scalar && oint_kind(res) && node_is_oint(c, id);
+    if (sync_ro) { emit_res_ctype(c, res, 1, b); buf_printf(b, " _t%d = %s; ", rv, oint_nil(res)); }
+    else if (scalar) { emit_ctype(c, res, b); buf_printf(b, " _t%d = %s; ", rv, default_value_from_compiler(c, res)); }
     if (is_mx) {
       mtmp = ++g_tmp; eid = ++g_tmp;
-      has_retval = (g_ret_type != TY_VOID && g_ret_type != TY_UNKNOWN);
+      has_retval = ensure_region_has_retval();
       buf_printf(b, "sp_mutex *_t%d = ", mtmp);
       if (rtyr.kind == RK_BOXED) { buf_puts(b, "sp_poly_mutex_recv("); emit_boxed(c, recv, b); buf_puts(b, ")"); }
       else emit_expr(c, recv, b);
@@ -413,11 +474,13 @@ int emit_call_synchronize_arms(Compiler *c, int id, Buf *b, const NodeTable *nt,
          a call) is held by this temp alone: the body and the exception it
          raises allocate */
       { NodeKind rk = nt_kind(c->nt, recv);
-        if (rk != NK_LocalVariableReadNode && rk != NK_InstanceVariableReadNode &&
+        if (!nt_is_lvar_or_ivar_read_kind(rk) &&
             rk != NK_ConstantReadNode && rk != NK_ConstantPathNode && rk != NK_GlobalVariableReadNode &&
             rk != NK_ClassVariableReadNode)
           buf_printf(b, "SP_GC_ROOT(_t%d); ", mtmp); }
-      buf_printf(b, "sp_Mutex_lock(_t%d); ", mtmp);
+      /* a handler stack that is full raises before the lock, as the runtime's
+         synchronize does: a raise after it would leave the mutex held */
+      buf_printf(b, "sp_exc_check_room(); sp_Mutex_lock(_t%d); ", mtmp);
       buf_printf(b, "int _retf%d = 0; int _excf%d = 0; const char *_excmsg%d = NULL, *_exccls%d = NULL; ",
                  eid, eid, eid, eid);
       /* the fields a begin..ensure nested in the block hands its deferred
@@ -430,11 +493,11 @@ int emit_call_synchronize_arms(Compiler *c, int id, Buf *b, const NodeTable *nt,
       if (has_retval) {
         /* a number slot holding its nil beside the value is the oint */
         if (oint_kind(g_ret_type) && g_ret_oint) buf_printf(b, "%s _retv%d = %s; ", oint_ctype(g_ret_type), eid, oint_nil(g_ret_type));
-        else { emit_ctype(c, g_ret_type, b); buf_printf(b, " _retv%d = %s; ", eid, default_value_from_compiler(c, g_ret_type)); }
+        else { emit_ctype_h(c, g_ret_type, g_ret_handle, b); buf_printf(b, " _retv%d = %s; ", eid, default_value_from_compiler(c, g_ret_type)); }
       }
       g_ensure_stack[g_ensure_depth++] = (EnsureCtx){ .lid = eid, .has_retval = has_retval, .exc_base = g_exc_frame_depth,
-                                                      .retv_ty = g_ret_type, .rescue_base = g_rescue_save_depth,
-                                                      .retv_o = g_ret_oint };
+                                                      .retv_ty = g_ret_type, .retv_h = g_ret_handle, .rescue_base = g_rescue_save_depth,
+                                                      .retv_o = g_ret_oint, .pr_track = 1, .pr_label = g_method_pr_label };
       buf_puts(b, "sp_exc_check_depth(); sp_exc_rootmark[sp_exc_top] = sp_gc_nroots; ");
       buf_puts(b, "sp_exc_msg[sp_exc_top] = 0; sp_exc_obj[sp_exc_top] = 0; sp_exc_top++; if (setjmp(sp_exc_stack[sp_exc_top-1]) == 0) { ");
       g_exc_frame_depth++;
@@ -450,10 +513,9 @@ int emit_call_synchronize_arms(Compiler *c, int id, Buf *b, const NodeTable *nt,
       int dv = rv;
       if (!scalar) { dv = ++g_tmp; buf_printf(b, "sp_RbVal _t%d = sp_box_nil(); (void)_t%d; ", dv, dv); }
       snprintf(dest, sizeof dest, "_t%d", dv);
-      Buf *sv_pre = g_pre; int sv_ind = g_indent;
-      g_pre = b; g_indent = 0;
+      CgPre sv_pre = cg_pre_enter(b, 0);
       emit_block_value_into(c, blk, dest, !scalar || rr.kind == RK_BOXED, 0);
-      g_pre = sv_pre; g_indent = sv_ind;
+      cg_pre_leave(sv_pre);
     }
     for (int k = 0; !via_next && k < bbn - 1; k++) emit_stmt(c, bbb[k], b, 0);
     if (bbn > 0 && !via_next) {
@@ -461,7 +523,7 @@ int emit_call_synchronize_arms(Compiler *c, int id, Buf *b, const NodeTable *nt,
       TyKind lty = ltyr.as_ty;
       NodeKind lnk = nt_kind(nt, bbb[bbn - 1]);
       int nil_lit = (lty == TY_NIL && lnk == NK_NilNode);
-      int can_expr = (lty != TY_VOID && lty != TY_UNKNOWN && (lty != TY_NIL || nil_lit));
+      int can_expr = (!ty_is_unknown_or_void(lty) && (lty != TY_NIL || nil_lit));
       if (scalar && can_expr) {
         /* The tail is emitted as an EXPRESSION, and an expression's
            statement-shaped setup goes to g_pre -- which at this point is the
@@ -471,18 +533,17 @@ int emit_call_synchronize_arms(Compiler *c, int id, Buf *b, const NodeTable *nt,
            the same thing written as two statements did not (#3387). Catch the
            prelude in a local buffer and flush it inside the critical section,
            where it belongs. */
-        Buf tpre; memset(&tpre, 0, sizeof tpre);
-        Buf tval; memset(&tval, 0, sizeof tval);
-        Buf *sv_pre = g_pre; int sv_ind = g_indent;
-        g_pre = &tpre; g_indent = 0;
+        Buf tpre = {0}, tval = {0};
+        CgPre sv_pre = cg_pre_enter(&tpre, 0);
         if (rr.kind == RK_BOXED && ltyr.kind != RK_BOXED) emit_boxed(c, bbb[bbn-1], &tval);
+        else if (sync_ro) emit_oint_expr(c, bbb[bbn-1], res, &tval);
         else emit_expr(c, bbb[bbn-1], &tval);
-        g_pre = sv_pre; g_indent = sv_ind;
-        if (tpre.p) buf_puts(b, tpre.p);
+        cg_pre_leave(sv_pre);
+        buf_drain_to(&tpre, b);
         buf_printf(b, "_t%d = ", rv);
         buf_puts(b, tval.p ? tval.p : "0");
         buf_puts(b, "; ");
-        free(tpre.p); free(tval.p);
+        free(tval.p);
       }
       else {
         emit_stmt(c, bbb[bbn-1], b, 0);  /* scalar default already set at rv decl */
@@ -520,15 +581,14 @@ int emit_call_synchronize_arms(Compiler *c, int id, Buf *b, const NodeTable *nt,
         if (fpl > 0) buf_printf(b, "sp_exc_top -= %d; ", fpl);
         buf_printf(b, "sp_rescue_sp -= _brkf%d - 1; break; } ", eid);
       }
+      /* the deferred return, as a begin..ensure hands it on (codegen_stmt.c): to an
+         enclosing ensure of the method, else out through the method's exit, which
+         for a yielding method spliced at its call is the splice's, not the caller's */
+      emit_ensure_return(c, &region, eid, has_retval, b, 0);
       if (g_ensure_depth > 0) {
-        /* nested inside another begin..ensure / synchronize: hand the deferred
-           return and unhandled exception to the enclosing ensure. */
+        /* nested inside another begin..ensure / synchronize: hand the unhandled
+           exception to the enclosing ensure. */
         EnsureCtx *outer = &g_ensure_stack[g_ensure_depth - 1];
-        buf_printf(b, "if (_retf%d) { ", eid);
-        if (has_retval && outer->has_retval) buf_printf(b, "_retv%d = _retv%d; ", outer->lid, eid);
-        buf_printf(b, "_retf%d = 1; ", outer->lid);
-        emit_ensure_chain_pops(b, outer);
-        buf_printf(b, "goto _ensure%d; } ", outer->lid);
         /* An intervening rescue owns the exception after the unlock, as
            in the begin..ensure epilogue. Its still-live frame distinguishes
            it from a direct handoff to the enclosing ensure. */
@@ -540,32 +600,6 @@ int emit_call_synchronize_arms(Compiler *c, int id, Buf *b, const NodeTable *nt,
                      eid, outer->lid, outer->lid, eid, outer->lid, eid, outer->lid, eid, outer->lid);
       }
       else {
-        /* the deferred return leaves through every enclosing live begin
-           frame: pop them (see the begin..ensure epilogue in codegen_stmt.c),
-           and pop the sp_rescue_sp handler for each rescue body it leaves */
-        { char g[24]; snprintf(g, sizeof g, "_retf%d", eid);
-          if (emit_frame_unwind(b, 0, g)) buf_puts(b, " "); }
-        /* Inside a first-class proc body whose returns route through the boxed
-           slot, the deferred value leaves through the slot -- a raw C return
-           of an sp_RbVal from an sp_int function does not compile. The
-           statement-side copy of this funnel (codegen_stmt.c) has had the
-           branch; this one did not, so `Mutex#synchronize` inside a proc body
-           emitted it (#3383). */
-        if (has_retval && g_ret_type == TY_POLY && proc_ret_slot())
-          buf_printf(b, "if (_retf%d) { %s = _retv%d; return 0; } ", eid, proc_ret_slot(), eid);
-        /* a fiber body is `static void`: see g_c_ret_void */
-        else if (has_retval && g_c_ret_void) buf_printf(b, "if (_retf%d) return; ", eid);
-        /* (a handle slot's answer is published as it returns, as
-           emit_retf_return's is) */
-        else if (has_retval) buf_printf(b, "if (_retf%d) return _retv%d; ", eid, eid);
-        else if (g_in_proc_body && g_result_var && g_result_poly)
-          buf_printf(b, "if (_retf%d) { %s = sp_box_nil(); return 0; } ", eid, g_result_var);
-        else if (g_c_ret_void) buf_printf(b, "if (_retf%d) return; ", eid);
-        else if (g_ret_type == TY_POLY) buf_printf(b, "if (_retf%d) return sp_box_nil(); ", eid);
-        else if (g_ret_type == TY_UNKNOWN) buf_printf(b, "if (_retf%d) return 0; ", eid);
-        /* a proc body returns sp_int: see the sibling in codegen_iter.c */
-        else if (g_in_proc_body) buf_printf(b, "if (_retf%d) return 0; ", eid);
-        else buf_printf(b, "if (_retf%d) return; ", eid);
         buf_printf(b, "if (_excf%d) { sp_pending_exc_obj = _excobj%d; sp_reraise_continues = 1; sp_raise_cls(_exccls%d, _excmsg%d); } ", eid, eid, eid, eid);
       }
     }
@@ -581,7 +615,7 @@ int emit_call_handle_op_arms(Compiler *c, int id, Buf *b, const char *name, int 
   /* the concurrency handles: builtin-op rows (builtin_ops.c). nil? and
      itself sat above the Proc arms, which no handle reaches. */
   if (recv >= 0) {
-    TyKind hrt = comp_ntype(c, recv);
+    TyKind hrt = repr_of(c, recv).as_ty;
     if ((hrt == TY_FIBER || hrt == TY_THREAD || hrt == TY_QUEUE || hrt == TY_MUTEX ||
          hrt == TY_CONDVAR) && emit_builtin_op(c, id, recv, hrt, name, b)) return 1;
   }

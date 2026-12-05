@@ -65,6 +65,8 @@ int sp_net_accept_nb(int sfd);
 /* The peer IP of a connected fd as text, "" when it has none. */
 const char *sp_net_peer_ip(int fd);
 int sp_net_connect(const char *host, int port);
+/* the packed address of connect's last failed attempt; returns its length */
+int sp_net_connect_failed_addr(void *out, int cap);
 /* connect an existing fd to a packed sockaddr, waiting as connect does */
 int sp_net_connect_sa(int fd, const void *sa, int len);
 
@@ -84,15 +86,17 @@ int sp_net_take_connect_timeout(void);
 int sp_net_connect_timeout_ip(char *ipbuf, int cap);
 
 /* ---- UDP ----
- * udp_open: an unbound SOCK_DGRAM fd. bind/connect attach it to a local /
- * remote address. send_to with a NULL host uses the connected peer.
+ * udp_open: an unbound SOCK_DGRAM fd. udp_addr resolves the address a
+ * bind, a connect or a send names, apart from the call itself, which the
+ * caller makes on the fd.
  * recv_from reads one datagram and reports the sender. */
 int sp_net_udp_open(int family);
 int sp_net_fd_family(int fd);
-int sp_net_udp_bind(int fd, const char *host, int port);
-int sp_net_udp_connect(int fd, const char *host, int port);
-int sp_net_udp_send_to(int fd, const char *data, int len, int flags, const char *host, int port);
+int sp_net_udp_addr(int family, const char *host, int port, int passive, void *to, int cap);
 int sp_net_udp_recv_from(int fd, char *buf, int cap, char *ipbuf, int ipcap, int *port_out);
+int sp_net_udp_recv_from_flags(int fd, char *buf, int cap, int flags, char *ipbuf, int ipcap, int *port_out);
+int sp_net_recv_from_addr(int fd, char *buf, int cap, int flags, char *addrbuf, int addrcap,
+                          int *port_out, int *fam_out);
 
 /* ---- UNIX-domain stream sockets ---- */
 int sp_net_unix_listen(const char *path, int backlog);
@@ -232,7 +236,7 @@ const char *sp_net_shell_capture(const char *cmd, int max_bytes);
  * and returns the packed length, or -1. sp_net_unpack_sockaddr_in reads one
  * back, returning the port and writing the numeric address into ipbuf. */
 int sp_net_pack_sockaddr_in(const char *host, int port, void *out, int cap);
-int sp_net_pack_sockaddr_un(const char *path, void *out, int cap);
+int sp_net_pack_sockaddr_un(const char *path, int n, void *out, int cap);
 int sp_net_unpack_sockaddr_in(const void *sa, int salen, char *ipbuf, int cap);
 
 #ifdef __cplusplus

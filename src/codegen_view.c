@@ -45,18 +45,28 @@
    the emission (a class-tag arm's), for the Class emitters that answer
    from a statically known class; like a target it views no cached type.
 
+   view_push_range_tested says an element write's index was tested against
+   the array's cached write length ahead of it (the header cache's joint
+   guard), so the write stores in place with no test of its own, and with
+   RANGE_TESTED_OPND that its right-hand side, held as an optional value,
+   was tested for nil there too; like a call's nil test it views no cached
+   type.
+
    view_push_arm does the same for the arm context a poly dispatch's
    builtin arm re-enters the call under (g_arm: the node whose dispatch
    declines its own re-entry, g_pd_skip and g_prbd_skip, and
    g_poly_builtin_arm, under which no user class owns a name), and
    view_push_gap_watch for the call whose own gap an arm reads as the
-   builtin declining (ArmCtx.gap_watch), and view_push_dsend for the
-   dynamic send whose arms are being emitted (ArmCtx.dsend). None is a view
+   builtin declining (ArmCtx.gap_watch), view_push_dsend for the
+   dynamic send whose arms are being emitted (ArmCtx.dsend), and
+   view_push_rt_switch for the class-value `new` switch whose arms are
+   being written (ArmCtx.rt_switch), view_push_masgn_back for the boxed
+   element temps of an assignment read for its value (ArmCtx.masgn_back).
+   None is a view
    of a node: they count toward neither view_depth nor view_epoch. */
 
 #define SP_NODE_FACT_OWNER 1
 #include "codegen_internal.h"
-#include "share.h"
 #include <stdarg.h>
 
 #define VIEW_MAX 256
@@ -64,15 +74,16 @@
 /* what an entry overrides: the node's type, one representation flag, or
    the arm context */
 enum { VK_TYPE = -1, VK_ARM = -2, VK_FACE = -3, VK_STMT = -4, VK_TARGET = -7, VK_CONVERSION = -8,
-       VK_CONST_READ = -9, VK_CLASS_IS = -10, VK_CALL_NIL_TESTED = -11, VK_BIND_PARKED = -12 };
+       VK_CONST_READ = -9, VK_CLASS_IS = -10, VK_CALL_NIL_TESTED = -11, VK_BIND_PARKED = -12,
+       VK_RANGE_TESTED = -13, VK_DISCARDED = -14, VK_STR_SHADOW = -15, VK_HEAD_HELD = -16,
+       VK_NIL_TESTED = -17, VK_NILNARROW = -18 };
 static struct { Compiler *c; int id; int kind; int saved; int val; ArmCtx arm_saved; const void *pre; } view_stack[VIEW_MAX];
 static int view_face = -1;   /* the innermost face entry, or -1 */
 static int view_stmt = -1;   /* the innermost statement entry, or -1 */
 static int view_sp;
 static int view_nodes;   /* the entries that view a node (all but VK_ARM) */
-static unsigned view_epoch_n;
 
-ArmCtx g_arm = { -1, -1, 0, -1, -1, -1, -1, NULL, NULL, NULL, 0 };
+ArmCtx g_arm = { -1, -1, 0, -1, -1, -1, -1, NULL, NULL, NULL, 0, NULL, NULL, -1, -1, -1 };
 
 /* Argument-hoist overrides: emit_args_filled pre-evaluates GC-hazardous
    call arguments into rooted temps; emit_expr then substitutes the temp
@@ -81,22 +92,18 @@ ArmCtx g_arm = { -1, -1, 0, -1, -1, -1, -1, NULL, NULL, NULL, 0 };
 static int  argov_node0[2 * MAX_ARG_OVERRIDE];
 static char argov_text0[2 * MAX_ARG_OVERRIDE][ARGOV_TEXT_LEN];
 static unsigned char argov_flag0[2 * MAX_ARG_OVERRIDE];
-int  *g_argov_node = argov_node0;
-char (*g_argov_text)[ARGOV_TEXT_LEN] = argov_text0;
-unsigned char *g_argov_flag = argov_flag0;   /* per slot flags (ARGOV_OINT: the bound text is an sp_oint / sp_ofloat, view_bind_o) */
+CgArgovState g_argov = { argov_node0, argov_text0, argov_flag0, 0 };
 static int g_argov_cap = 2 * MAX_ARG_OVERRIDE;
-int  g_n_argov = 0;
 /* See codegen_internal.h. */
 void argov_reserve(void) {
   if (g_n_argov + 1 + MAX_ARG_OVERRIDE <= g_argov_cap) return;
   int cap = 2 * (g_n_argov + 1 + MAX_ARG_OVERRIDE);
-  int *nodes = malloc(sizeof *nodes * (size_t)cap);
-  char (*texts)[ARGOV_TEXT_LEN] = malloc(sizeof *texts * (size_t)cap);
+  int *nodes = sp_xmalloc(sizeof *nodes * (size_t)cap);
+  char (*texts)[ARGOV_TEXT_LEN] = sp_xmalloc(sizeof *texts * (size_t)cap);
   if (!nodes || !texts) { fprintf(stderr, "spinel: out of memory\n"); exit(1); }
   memcpy(nodes, g_argov_node, sizeof *nodes * (size_t)g_n_argov);
   memcpy(texts, g_argov_text, sizeof *texts * (size_t)g_n_argov);
-  unsigned char *flags = calloc((size_t)cap, 1);
-  if (!flags) { fprintf(stderr, "spinel: out of memory\n"); exit(1); }
+  unsigned char *flags = sp_xcalloc((size_t)cap, 1);
   memcpy(flags, g_argov_flag, (size_t)g_n_argov);
   if (g_argov_node != argov_node0) { free(g_argov_node); free(g_argov_text); free(g_argov_flag); }
   g_argov_node = nodes; g_argov_text = texts; g_argov_flag = flags; g_argov_cap = cap;
@@ -168,7 +175,7 @@ int view_bind_park(Compiler *c, const Scope *m, int call) {
   for (int i = 0; i < g_n_argov; i++) {
     int node = g_argov_node[i], in = 0;
     const int *par = node >= 0 ? codegen_node_parents(c, node) : NULL;
-    for (int p = node; par && p >= 0 && p < c->cg_parent_n && p != call && !in; p = par[p])
+    for (int p = node; par && p >= 0 && p < c->nt->count && p != call && !in; p = par[p])
       in = p == m->def_node || p == m->body;
     if (!in) continue;
     view_open_mark(VK_BIND_PARKED, i, node, NULL);
@@ -207,35 +214,6 @@ void view_hold_handle(int slot) {
 }
 int view_held_handle(int node) { return view_held(node) && view_latest_has(node, ARGOV_HANDLE); }
 
-unsigned view_epoch(void) { return view_epoch_n; }
-
-/* the slot an entry of `kind` names for node `id` */
-static int view_read(Compiler *c, int kind, int id) {
-  switch (kind) {
-  case VK_TYPE:          return (int)c->ntype[id];
-  case VR_STRBUF_BOX:    return c->strbuf_box[id];
-  case VR_HANDLE_DEMAND: return c->strbuf_handle_demand[id];
-  case VR_POLY_LIFT:     return c->poly_strbuf_lift[id];
-  case VR_NIL_TESTED:    return c->nil_tested[id];
-  case VR_HEAD_HELD:     return c->head_held[id];
-  case VR_DISCARDED:     return c->value_discarded[id];
-  case VR_STR_SHADOW:    return c->str_shadow[id];
-  default:               return (int)c->nilnarrow[id];
-  }
-}
-static void view_write(Compiler *c, int kind, int id, int v) {
-  switch (kind) {
-  case VK_TYPE:          comp_set_ntype(c, id, (TyKind)v); break;
-  case VR_STRBUF_BOX:    comp_set_strbuf_box(c, id, (unsigned char)v); break;
-  case VR_HANDLE_DEMAND: ((unsigned char *)c->strbuf_handle_demand)[id] = (unsigned char)v; break;
-  case VR_POLY_LIFT:     ((unsigned char *)c->poly_strbuf_lift)[id] = (unsigned char)v; break;
-  case VR_NIL_TESTED:    ((unsigned char *)c->nil_tested)[id] = (unsigned char)v; break;
-  case VR_HEAD_HELD:     ((unsigned char *)c->head_held)[id] = (unsigned char)v; break;
-  case VR_DISCARDED:     ((unsigned char *)c->value_discarded)[id] = (unsigned char)v; break;
-  case VR_STR_SHADOW:    ((unsigned char *)c->str_shadow)[id] = (unsigned char)v; break;
-  default:               comp_set_nilnarrow(c, id, (TyKind)v); break;
-  }
-}
 
 /* The stack is full: the program nests more conditionals, rescue modifiers
    or blocks than it holds. A refusal at the innermost open view that names a
@@ -258,11 +236,10 @@ static int view_open(Compiler *c, int id, int kind, int v) {
   view_stack[tok].c = c;
   view_stack[tok].id = id;
   view_stack[tok].kind = kind;
-  view_stack[tok].saved = view_read(c, kind, id);
+  view_stack[tok].saved = (int)c->ntype[id];
   view_stack[tok].val = v;
-  view_write(c, kind, id, v);
+  comp_set_ntype(c, id, (TyKind)v);
   view_nodes++;
-  view_epoch_n++;
   return tok;
 }
 
@@ -298,6 +275,30 @@ int view_push_gap_watch(int id, int *hit) {
 int view_push_dsend(const DsendFrame *f) {
   int tok = view_save_arm();
   g_arm.dsend = f;
+  return tok;
+}
+
+int view_push_rt_switch(struct SwitchRtId *s) {
+  int tok = view_save_arm();
+  g_arm.rt_switch = s;
+  return tok;
+}
+
+int view_push_masgn_back(const MasgnBack *mb) {
+  int tok = view_save_arm();
+  g_arm.masgn_back = mb;
+  return tok;
+}
+
+int view_push_root_arm(int cid) {
+  int tok = view_save_arm();
+  g_arm.root_arm = cid;
+  return tok;
+}
+
+int view_push_native_handle(int node) {
+  int tok = view_save_arm();
+  g_arm.native_handle_node = node;
   return tok;
 }
 
@@ -374,7 +375,6 @@ int view_push_conversion(Compiler *c, int node, const void *plan) {
   int tok = view_open_mark(VK_CONVERSION, node, 0, plan);
   view_stack[tok].c = c;
   view_nodes++;
-  view_epoch_n++;
   return tok;
 }
 const void *view_conversion(Compiler *c, int *node) {
@@ -391,7 +391,6 @@ int view_push_target(Compiler *c, int node, const char *name) {
   int tok = view_open_mark(VK_TARGET, node, 0, name);
   view_stack[tok].c = c;
   view_nodes++;
-  view_epoch_n++;
   return tok;
 }
 const char *view_call_name(Compiler *c, int node) {
@@ -411,7 +410,6 @@ int view_push_class_is(Compiler *c, int node, int ci) {
   view_stack[tok].c = c;
   view_stack[tok].val = 0;
   view_nodes++;
-  view_epoch_n++;
   return tok;
 }
 int view_class_is(Compiler *c, int node, unsigned reads) {
@@ -430,7 +428,6 @@ int view_push_call_nil_tested(Compiler *c, int id) {
   int tok = view_open_mark(VK_CALL_NIL_TESTED, id, 0, NULL);
   view_stack[tok].c = c;
   view_nodes++;
-  view_epoch_n++;
   return tok;
 }
 
@@ -440,12 +437,110 @@ int view_call_nil_tested(Compiler *c, int id) {
   return 0;
 }
 
+/* An element write whose index the enclosing joint guard tested, and with
+   RANGE_TESTED_OPND its right-hand side's nil too. */
+int view_push_range_tested(Compiler *c, int id, int tested) {
+  int tok = view_open_mark(VK_RANGE_TESTED, id, tested | RANGE_TESTED_INDEX, NULL);
+  view_stack[tok].c = c;
+  view_nodes++;
+  return tok;
+}
+int view_range_tested(Compiler *c, int id) {
+  for (int i = view_sp - 1; i >= 0; i--)
+    if (view_stack[i].kind == VK_RANGE_TESTED && view_stack[i].c == c && view_stack[i].id == id)
+      return view_stack[i].saved;
+  return 0;
+}
+
+/* A node emitted where its value is thrown away (emit_expr_for_effect). */
+int view_push_discarded(Compiler *c, int id) {
+  int tok = view_open_mark(VK_DISCARDED, id, 1, NULL);
+  view_stack[tok].c = c;
+  view_nodes++;
+  return tok;
+}
+int view_discarded(const Compiler *c, int id) {
+  if (id < 0) return 0;
+  for (int i = view_sp - 1; i >= 0; i--)
+    if (view_stack[i].kind == VK_DISCARDED && view_stack[i].c == c && view_stack[i].id == id) return 1;
+  return 0;
+}
+
+/* A String receiver bound to a shadow copy of a handle's bytes. */
+int view_push_str_shadow(Compiler *c, int id, int mode) {
+  int tok = view_open_mark(VK_STR_SHADOW, id, mode, NULL);
+  view_stack[tok].c = c;
+  view_nodes++;
+  return tok;
+}
+int view_str_shadow(const Compiler *c, int id) {
+  if (id < 0) return 0;
+  for (int i = view_sp - 1; i >= 0; i--)
+    if (view_stack[i].kind == VK_STR_SHADOW && view_stack[i].c == c && view_stack[i].id == id)
+      return view_stack[i].saved;
+  return 0;
+}
+
+/* An operand the nil arm's head already evaluated into a temp ahead of the call. */
+int view_push_head_held(Compiler *c, int id) {
+  int tok = view_open_mark(VK_HEAD_HELD, id, 1, NULL);
+  view_stack[tok].c = c;
+  view_nodes++;
+  return tok;
+}
+int view_head_held(const Compiler *c, int id) {
+  if (id < 0) return 0;
+  for (int i = view_sp - 1; i >= 0; i--)
+    if (view_stack[i].kind == VK_HEAD_HELD && view_stack[i].c == c && view_stack[i].id == id) return 1;
+  return 0;
+}
+
+/* A call receiver whose nil its nil arm has already tested (1: tested,
+   2: cold out-of-range test, 3: own-guard pending, 4: own-guard written). */
+int view_push_nil_tested(Compiler *c, int id, int mode) {
+  int tok = view_open_mark(VK_NIL_TESTED, id, mode, NULL);
+  view_stack[tok].c = c;
+  view_nodes++;
+  return tok;
+}
+int view_nil_tested_mode(const Compiler *c, int id) {
+  if (id < 0) return 0;
+  for (int i = view_sp - 1; i >= 0; i--)
+    if (view_stack[i].kind == VK_NIL_TESTED && view_stack[i].c == c && view_stack[i].id == id)
+      return view_stack[i].saved;
+  return 0;
+}
+int view_nil_tested(const Compiler *c, int id) { return view_nil_tested_mode(c, id) != 0; }
+int view_nil_cold(const Compiler *c, int id) { return view_nil_tested_mode(c, id) == 2; }
+
 /* A nil arm that leaves the receiver's test to the call's own guard opens
-   VR_NIL_TESTED at 3 (emit_nil_target_own); the guard that writes the test
-   says so here, and the arm reads the 4 before it pops. A signal on the
-   open view: it counts no edit, like the push and the pop around it. */
+   VK_NIL_TESTED at 3 (emit_nil_target_own); the guard that writes the test
+   says so here, and the arm reads the 4 before it pops. */
 void view_nil_test_written(Compiler *c, int recv) {
-  if (comp_nil_tested_stored(c, recv) == 3) ((unsigned char *)c->nil_tested)[recv] = 4;
+  if (recv < 0) return;
+  for (int i = view_sp - 1; i >= 0; i--) {
+    if (view_stack[i].kind == VK_NIL_TESTED && view_stack[i].c == c && view_stack[i].id == recv) {
+      if (view_stack[i].saved == 3) view_stack[i].saved = 4;
+      return;
+    }
+  }
+}
+
+int view_push_nilnarrow(Compiler *c, int id, TyKind t) {
+  int tok = view_open_mark(VK_NILNARROW, id, (int)t, NULL);
+  view_stack[tok].c = c;
+  comp_touch_node(c, id);
+  view_nodes++;
+  return tok;
+}
+int view_nilnarrow_override(const Compiler *c, int id, TyKind *out) {
+  if (!view_nodes || id < 0) return 0;
+  for (int i = view_sp - 1; i >= 0; i--)
+    if (view_stack[i].kind == VK_NILNARROW && view_stack[i].c == c && view_stack[i].id == id) {
+      if (out) *out = (TyKind)view_stack[i].saved;
+      return 1;
+    }
+  return 0;
 }
 
 /* the entry on top, put back */
@@ -458,16 +553,14 @@ static void view_close(int tok) {
     if (g_argov_node[view_stack[tok].id] == BIND_PARKED(view_stack[tok].saved)) g_argov_node[view_stack[tok].id] = view_stack[tok].saved;
     return;
   }
-  if (view_stack[tok].kind != VK_TARGET && view_stack[tok].kind != VK_CONVERSION && view_stack[tok].kind != VK_CONST_READ &&
-      view_stack[tok].kind != VK_CLASS_IS && view_stack[tok].kind != VK_CALL_NIL_TESTED)
-    view_write(view_stack[tok].c, view_stack[tok].kind, view_stack[tok].id, view_stack[tok].saved);
+  if (view_stack[tok].kind == VK_TYPE)
+    comp_set_ntype(view_stack[tok].c, view_stack[tok].id, (TyKind)view_stack[tok].saved);
+  else if (view_stack[tok].kind == VK_NILNARROW)
+    comp_touch_node(view_stack[tok].c, view_stack[tok].id);
   view_nodes--;
-  view_epoch_n++;
 }
 
 int view_push(Compiler *c, int id, TyKind t) { return view_open(c, id, VK_TYPE, (int)t); }
-
-int view_push_repr(Compiler *c, int id, int flag, int v) { return view_open(c, id, flag, v); }
 
 void view_pop(Compiler *c, int tok) {
   if (tok != view_sp - 1) {
@@ -557,7 +650,6 @@ int view_push_const_slot(Compiler *c, int id, int temp) {
   int tok = view_open_mark(VK_CONST_READ, id, temp, NULL);
   view_stack[tok].c = c;
   view_nodes++;
-  view_epoch_n++;
   return tok;
 }
 

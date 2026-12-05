@@ -5,14 +5,15 @@
 # nothing. What is missing is missing the way a subset is missing things --
 # most of X509 is not here, and a program that uses it fails at COMPILE time
 # with an unresolved call rather than at run time somewhere deep. Digest,
-# HMAC, KDF, PKey::EC, Cipher and X509::Certificate are here; a certificate
-# is its DER, read from PEM or DER and written back, and its fields are not
-# read (openssl/x509.rb). PKey::EC and Cipher are subsets of
+# HMAC, KDF, PKey::EC, Cipher, X509::Certificate and X509::Name are here; a
+# certificate is its DER, read from PEM or DER or built and signed, and its
+# fields read back, without its extensions (openssl/x509.rb). PKey::EC and Cipher are subsets of
 # CRuby's in a second sense, each spelled out in its own file: EC keeps
 # its key material as bytes, with BN and EC::Point wrappers for group order
 # and public-point export, and Cipher keeps
 # CRuby's object while buffering rather than streaming, over aes-128-gcm and
-# aes-256-gcm only.
+# aes-256-gcm, and over AES-CTR (aes-128-ctr, aes-192-ctr, aes-256-ctr),
+# which streams.
 #
 # Spinel implements neither TLS nor any of the arithmetic below it.
 # sp_openssl.c is glue over the system libssl and libcrypto, and the trust
@@ -76,9 +77,18 @@ module OpenSSL
     native_func :discard,      [:int],                :int,    "sp_ssl_discard"
     native_func :last_error,   [],                    :string, "sp_ssl_last_error"
     native_func :peer_subject, [:int],                :string, "sp_ssl_peer_subject"
+    # The peer's leaf as its DER, "" for none; and the RFC 5705 exporter,
+    # 0x01 || the bytes, or "" with the reason in last_error.
+    native_func :peer_cert,    [:int],                :cbinstr, "sp_ssl_peer_cert"
+    native_func :export_keying_material, [:int, :string, :int, :string, :int], :string,
+                "sp_ssl_export_keying_material"
     native_func :version,      [:int],                :string, "sp_ssl_version"
     native_func :cipher,       [:int],                :string, "sp_ssl_cipher"
-    native_func :connect_nb,   [:int, :string, :int, :int, :any, :string, :string, :string], :int, "sp_ssl_connect_nb"
+    # The last two of connect_nb and accept_nb are the context's protocol
+    # bounds, 0 for none; proto_check is min_version= and max_version='s
+    # check, 0 or which bound OpenSSL refused.
+    native_func :connect_nb,   [:int, :string, :string, :int, :int, :any, :string, :string, :string, :int, :int], :int,
+                "sp_ssl_connect_nb"
     native_func :handshake_cont, [:int],              :int,    "sp_ssl_handshake_cont"
     native_func :read_nb,      [:int, :int],          :string, "sp_ssl_read_nb"
     native_func :want,         [],                    :int,    "sp_ssl_want"
@@ -86,8 +96,9 @@ module OpenSSL
     # A context's own certificates as x509_load lays them out, the leaf
     # first, and its key as its curve and scalar: a server's, and a client's
     # for a server that asks. See SSLContext below.
-    native_func :accept_nb,    [:int, :string, :string, :string, :int, :any], :int, "sp_ssl_accept_nb"
+    native_func :accept_nb,    [:int, :string, :string, :string, :int, :any, :int, :int], :int, "sp_ssl_accept_nb"
     native_func :server_check, [:string, :string, :string],       :int, "sp_ssl_server_check"
+    native_func :proto_check,  [:int, :int],                      :int, "sp_ssl_proto_check"
 
     # EC, over the same object. Bytes in, bytes out, and an empty answer
     # means the reason is in last_error -- see openssl/pkey.rb.
@@ -107,6 +118,10 @@ module OpenSSL
                 :string, "sp_aes_gcm_encrypt"
     native_func :aes_gcm_decrypt, [:string, :string, :string, :string, :string, :string],
                 :string, "sp_aes_gcm_decrypt"
+    # AES-CTR: name, key, the message's IV, the byte offset into the
+    # message, and the data; answers the transformed data, "" on failure.
+    native_func :aes_ctr, [:string, :string, :string, :int, :string],
+                :string, "sp_aes_ctr"
 
     # ECDSA's last argument selects raw r || s (0) or ASN.1 DER (1).
     native_func :ecdsa_sign,    [:string, :string, :string, :int],          :cbinstr, "sp_ecdsa_sign"
@@ -141,6 +156,18 @@ module OpenSSL
     native_func :x509_der,  [:string], :cbinstr, "sp_x509_der"
     native_func :x509_load, [:string], :cbinstr, "sp_x509_load"
     native_func :x509_pem,  [:string], :cbinstr, "sp_x509_pem"
+    # Building one: the DER (or "" for a new certificate), field records,
+    # and a key as SSLContext hands it to the C (curve and scalar, or "" and
+    # the RSA PKCS#1 DER; both "" to leave it unsigned) with a digest name.
+    native_func :x509_build,  [:string, :string, :string, :string, :string], :cbinstr, "sp_x509_build"
+    native_func :x509_field,  [:string, :int], :cbinstr, "sp_x509_field"
+    native_func :x509_verify, [:string, :string], :int, "sp_x509_verify"
+    # X509::Name, which is its DER.
+    native_func :x509_name_der,     [:string], :cbinstr, "sp_x509_name_der"
+    native_func :x509_name_add,     [:string, :string, :string, :int], :cbinstr, "sp_x509_name_add"
+    native_func :x509_name_oneline, [:string], :cbinstr, "sp_x509_name_oneline"
+    native_func :x509_name_entries, [:string], :cbinstr, "sp_x509_name_entries"
+    native_func :x509_name_cmp,     [:string, :string], :int, "sp_x509_name_cmp"
     # X509::Store#add_cert: the store, and the certificate's DER.
     native_func :x509_store_add, [:any, :string], :int, "sp_x509_store_add"
 
@@ -159,6 +186,15 @@ module OpenSSL
     VERIFY_PEER = 1
     VERIFY_FAIL_IF_NO_PEER_CERT = 2
     VERIFY_CLIENT_ONCE = 4
+
+    # The protocol versions SSLContext#min_version= and #max_version= take,
+    # numbered as OpenSSL numbers them, as CRuby's are.
+    SSL2_VERSION = 0x0002
+    SSL3_VERSION = 0x0300
+    TLS1_VERSION = 0x0301
+    TLS1_1_VERSION = 0x0302
+    TLS1_2_VERSION = 0x0303
+    TLS1_3_VERSION = 0x0304
 
     class SSLError < OpenSSLError
     end
@@ -214,6 +250,8 @@ module OpenSSL
         @added_chain = ""
         @added_key = nil
         @verify_mode_set = false
+        @min_proto = 0
+        @max_proto = 0
       end
 
       def verify_mode=(mode)
@@ -225,9 +263,12 @@ module OpenSSL
       # gives for those two, set through the writer as CRuby's set_params
       # sets them: Net::SMTP's tls_verify: false passes VERIFY_NONE here, and
       # a server context asks for a client certificate unless params says
-      # VERIFY_NONE. The other keys CRuby's takes name members this context
-      # does not have, and are not read. CRuby answers the merged params;
-      # this answers the context.
+      # VERIFY_NONE. min_version and max_version go to their writers too, in
+      # the order params gives them, as CRuby sends each key to its writer:
+      # an unknown version raises here, and a bound set before it stays. The
+      # other keys CRuby's takes name members this context does not have,
+      # and are not read. CRuby answers the merged params; this answers the
+      # context.
       def set_params(params = nil)
         mode = VERIFY_PEER
         hostname = true
@@ -237,7 +278,69 @@ module OpenSSL
         end
         self.verify_mode = mode
         @verify_hostname = hostname
+        unless params.nil?
+          params.each_key do |name|
+            if name == :min_version
+              self.min_version = params[:min_version]
+            elsif name == :max_version
+              self.max_version = params[:max_version]
+            end
+          end
+        end
         self
+      end
+
+      # CRuby's: the oldest and newest protocol version a connection made
+      # with this context may use, as an Integer constant (TLS1_2_VERSION), a
+      # Symbol or String naming one (:TLS1_2), or nil for no bound. Checked
+      # when it is called, as CRuby checks it, and a bound OpenSSL refuses
+      # leaves the one before it. Without a minimum the floor is TLS 1.2, as
+      # for a context that never set one; a program can set a lower one.
+      def min_version=(version)
+        v = SSLContext.proto_version(version)
+        SSLContext.check_proto(v, @max_proto)
+        @min_proto = v
+      end
+
+      def max_version=(version)
+        v = SSLContext.proto_version(version)
+        SSLContext.check_proto(@min_proto, v)
+        @max_proto = v
+      end
+
+      # Not CRuby's: the bounds SSLSocket#connect and #accept hand to the C,
+      # 0 where none was set.
+      def proto_min = @min_proto
+      def proto_max = @max_proto
+
+      # The names CRuby takes, matched as CRuby matches them: by the name's
+      # first letters, so :TLS is TLS1 and "" is SSL2, which OpenSSL then
+      # refuses.
+      PROTO_NAMES = ["SSL2", "SSL3", "TLS1", "TLS1_1", "TLS1_2", "TLS1_3"]
+      PROTO_NUMBERS = [SSL2_VERSION, SSL3_VERSION, TLS1_VERSION, TLS1_1_VERSION, TLS1_2_VERSION, TLS1_3_VERSION]
+
+      def self.proto_version(version)
+        return 0 if version.nil?
+        if version.is_a?(Integer)
+          raise RangeError, "integer #{version} too big to convert to 'int'" if version > 2_147_483_647
+          raise RangeError, "integer #{version} too small to convert to 'int'" if version < -2_147_483_648
+          return version
+        end
+        name = version.is_a?(Symbol) ? version.to_s : OpenSSL.send(:comparison_string, version)
+        i = 0
+        while i < PROTO_NAMES.size
+          return PROTO_NUMBERS[i] if PROTO_NAMES[i].start_with?(name)
+          i += 1
+        end
+        raise ArgumentError, "unrecognized version #{name.inspect}"
+      end
+
+      def self.check_proto(min, max)
+        case Native.proto_check(min, max)
+        when 1 then raise SSLError, "SSL_CTX_set_min_proto_version"
+        when 2 then raise SSLError, "SSL_CTX_set_max_proto_version"
+        end
+        nil
       end
 
       # Not CRuby's: the verify_mode SSLSocket#accept hands to the C, which is
@@ -307,7 +410,7 @@ module OpenSSL
       # the handle behind #to_io, exactly as CRuby has it.
       include OpenSSL::Buffering
 
-      attr_accessor :hostname
+      attr_reader :hostname
       # sysclose takes the socket with it when this is set, which is what
       # lets a caller hand the socket over and stop tracking it. CRuby's
       # unset default reads back nil where this one reads false: a statically
@@ -319,8 +422,26 @@ module OpenSSL
         @io = io
         @context = context.nil? ? SSLContext.new : context
         @handle = -1
-        @hostname = ""
+        @hostname = nil
+        @hostname_bytes = ""
         @sync_close = false
+      end
+
+      # CRuby's: set the SNI and hostname-verification name, or nil to clear it.
+      # Rejects embedded NUL bytes (ArgumentError) and empty or > 255-byte names
+      # (SSLError, RFC 6066 TLSEXT_MAXLEN_host_name) where CRuby's writer does.
+      def hostname=(host)
+        if host.nil?
+          @hostname = nil
+          @hostname_bytes = ""
+          return nil
+        end
+        s = OpenSSL.send(:comparison_string, host)
+        raise ArgumentError, "string contains null byte" if s.include?("\0")
+        raise SSLError, "ssl3 ext invalid servername" if s.empty? || s.bytesize > 255
+        @hostname = s
+        @hostname_bytes = s.dup
+        host
       end
 
       def context
@@ -538,6 +659,32 @@ module OpenSSL
         @handle < 0 ? "" : Native.peer_subject(@handle)
       end
 
+      # CRuby's: the peer's certificate, the server's to a client and the
+      # client's to a server that asked for one, or nil when the peer sent
+      # none or there has been no handshake.
+      def peer_cert
+        return nil if @handle < 0
+        der = Native.peer_cert(@handle)
+        der.empty? ? nil : OpenSSL::X509::Certificate.new(der)
+      end
+
+      # CRuby's: `length` bytes that both ends of the connection derive alike
+      # from `label` and `context`, the RFC 5705 exporter (RFC 8446 7.5 under
+      # TLS 1.3), which DTLS-SRTP and channel binding take their keys from. A
+      # nil context is no context, which TLS 1.2 tells apart from "", and
+      # TLS 1.3 does not. Before a handshake there is nothing to export from,
+      # and the SSLError is CRuby's.
+      def export_keying_material(label, length, context = nil)
+        label = OpenSSL.send(:comparison_string, label)
+        length = length.to_int
+        raise ArgumentError, "negative string size (or size too big)" if length < 0
+        bytes = context.nil? ? "" : OpenSSL.send(:comparison_string, context)
+        raise SSLError, "SSL_export_keying_material" if @handle < 0
+        out = Native.export_keying_material(@handle, label, length, bytes, context.nil? ? 0 : 1)
+        raise SSLError, Native.last_error if out.empty?
+        out.byteslice(1, out.bytesize - 1)
+      end
+
       def ssl_version
         @handle < 0 ? "" : Native.version(@handle)
       end
@@ -552,11 +699,27 @@ module OpenSSL
       # sends them only to a server that asks.
       def start_connect
         key = own_key
-        h = Native.connect_nb(@io.fileno, @hostname,
-                              @context.verify_mode == VERIFY_NONE ? 0 : 1,
-                              @context.verify_hostname ? 1 : 0,
+        verify = @context.verify_mode == VERIFY_NONE ? 0 : 1
+        verify_hostname = @context.verify_hostname ? 1 : 0
+        verify_host = ""
+        if @hostname
+          # One private copy, so the checks and the native call read the same
+          # bytes even if another thread changes @hostname in between.
+          live = @hostname.dup
+          if verify == 1 && verify_hostname == 1
+            # OpenSSL reads a leading "." as "any subdomain"; CRuby's
+            # verify_hostname matches no certificate for it.
+            if live.empty? || live.include?("\0") || live.start_with?(".")
+              raise SSLError, "SSL_connect returned an error: invalid hostname"
+            end
+            verify_host = live
+          end
+        end
+        h = Native.connect_nb(@io.fileno, @hostname_bytes, verify_host,
+                              verify, verify_hostname,
                               @context.cert_store, @context.own_chain,
-                              key ? SSLContext.key_curve(key) : "", key ? SSLContext.key_bytes(key) : "")
+                              key ? SSLContext.key_curve(key) : "", key ? SSLContext.key_bytes(key) : "",
+                              @context.proto_min, @context.proto_max)
         if h < 0
           raise SSLError, "SSL_connect returned an error: #{Native.last_error}"
         end
@@ -567,7 +730,8 @@ module OpenSSL
         key = own_key
         h = Native.accept_nb(@io.fileno, @context.own_chain,
                              key ? SSLContext.key_curve(key) : "", key ? SSLContext.key_bytes(key) : "",
-                             @context.accept_verify_mode, @context.cert_store)
+                             @context.accept_verify_mode, @context.cert_store,
+                             @context.proto_min, @context.proto_max)
         if h < 0
           raise SSLError, "SSL_accept returned an error: #{Native.last_error}"
         end

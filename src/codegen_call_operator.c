@@ -19,12 +19,10 @@
 /* A call the analysis typed nil or void (`:s <=> 3`) has no number to
    unwrap: its oint is left bare, discarded or boxed as nil by the consumer. */
 static int oint_unwrap_wanted(Compiler *c, int id) { return !node_is_oint(c, id) && oint_kind(repr_of(c, id).as_ty); }
-static void oint_open(Compiler *c, int id, TyKind t, Buf *b) { if (oint_unwrap_wanted(c, id)) buf_printf(b, "%s(", oint_arg(t)); }
-static void oint_close(Compiler *c, int id, Buf *b) { if (oint_unwrap_wanted(c, id)) buf_puts(b, ")"); }
+static void oint_unwrap_open(Compiler *c, int id, TyKind t, Buf *b) { if (oint_unwrap_wanted(c, id)) buf_printf(b, "%s(", oint_arg(t)); }
+static void oint_unwrap_close(Compiler *c, int id, Buf *b) { if (oint_unwrap_wanted(c, id)) buf_puts(b, ")"); }
 /* A plain answer where the call's consumer wants its oint form (the
    analysis marks the call nullable): wrapped as never nil. */
-static void oint_lift_open(Compiler *c, int id, TyKind t, Buf *b) { if (node_is_oint(c, id)) buf_printf(b, "%s(", oint_of(t)); }
-static void oint_lift_close(Compiler *c, int id, Buf *b) { if (node_is_oint(c, id)) buf_puts(b, ")"); }
 
 /* The receiver of an Integer bit operator. For a shift, an Integer slot
    that can hold nil (cmp_operand_may_be_nil) is tested first: nil has no
@@ -85,8 +83,7 @@ static void emit_guarded_cmp(Compiler *c, int recv, int arg, const char *name, T
                              int rawl, int rawr, int narl, int narr, Buf *b) {
   int tg = ++g_tmp;
   TyKind rht = (rt == TY_FLOAT || rt == TY_RATIONAL) ? TY_FLOAT : TY_INT;
-  Buf lnf; memset(&lnf, 0, sizeof lnf);
-  Buf rnf; memset(&rnf, 0, sizeof rnf);
+  Buf lnf = {0}, rnf = {0};
   int fl = 0, fr = 0;
   if (rt == TY_FLOAT && cat == TY_FLOAT) {
     if (rawl && !narl && cmp_operand_cannot_raise(c, arg) && emit_nilfree_cmp_operand(c, recv, name, 1, NULL, &lnf))
@@ -216,7 +213,7 @@ static int emit_nil_aware_num_eq(Compiler *c, int id, const char *name, int recv
     char hd[48], hl[48], hw[48];
     if (eav && ean == 1 && ert == rt &&
         (repr_of(c, eav[0]).as_ty == TY_INT || hc_promoted_int(c, eav[0])) && !node_has_oint_form(c, eav[0]) &&
-        !repr_of(c, er).nil_cold &&
+        !view_nil_cold(c, er) &&
         hc_array(c, er, rt == TY_FLOAT, hd, hl, hw, sizeof hd)) {
       char hr[48]; hc_read_len(hd, hr, sizeof hr);
       const char *eq = ne ? "!=" : "==";
@@ -267,8 +264,7 @@ static int emit_compare_lead_arms(Compiler *c, int id, const char *name, int rec
   if (recv >= 0 && argc == 1 && is_identity_query(name) && is_equality_name(name) &&
       comp_recv_type(c, recv) == TY_STRING && repr_of(c, recv).may_nil &&
       (repr_of(c, argv[0]).kind == RK_BOXED || repr_of(c, argv[0]).as_ty == TY_NIL ||
-       (repr_of(c, argv[0]).may_nil && repr_of(c, argv[0]).as_ty != TY_STRING &&
-        repr_of(c, argv[0]).as_ty != TY_STRBUF))) {
+       (repr_of(c, argv[0]).may_nil && repr_of(c, argv[0]).as_ty != TY_STRING))) {
     emit_value_identity(c, recv, argv[0], b);
     return 1;
   }
@@ -301,9 +297,9 @@ static int emit_cmp_reopen_arm(Compiler *c, int id, int recv, const int *argv, B
     int cmp_poly = repr_of(c, id).kind == RK_BOXED;
     buf_printf(b, "({ sp_RbVal %s = ", rv); emit_boxed(c, recv, b);
     buf_printf(b, "; SP_GC_ROOT_RBVAL(%s); (%s) ? (%s) : ", rv, rtest, db.p ? db.p : "0");
-    if (cmp_poly) buf_puts(b, "sp_box_oint("); else oint_open(c, id, TY_INT, b);
+    if (cmp_poly) buf_puts(b, "sp_box_oint("); else oint_unwrap_open(c, id, TY_INT, b);
     buf_printf(b, "sp_poly_spaceship(%s, ", rv); emit_boxed(c, argv[0], b); buf_puts(b, ")");
-    if (cmp_poly) buf_puts(b, ")"); else oint_close(c, id, b);
+    if (cmp_poly) buf_puts(b, ")"); else oint_unwrap_close(c, id, b);
     buf_puts(b, "; })");
     free(db.p); free(dpre.p);
     return 1;
@@ -319,12 +315,12 @@ static int emit_cmp_reopen_arm(Compiler *c, int id, int recv, const int *argv, B
    with its nil (oget). Answers 0, emitting nothing, for other operands. */
 static int emit_cmp_two_elem_reads(Compiler *c, int id, int recv, int arg, TyKind lrt, TyKind lat, int ta, int tb, Buf *b) {
   int la, li, ra, ri;
-  if (!(lrt == lat && (lrt == TY_INT || lrt == TY_FLOAT) &&
+  if (!(lrt == lat && (ty_is_int_or_float(lrt)) &&
         cmp_elem_read(c, recv, lrt, &la, &li) && cmp_elem_read(c, arg, lat, &ra, &ri)))
     return 0;
   const char *k = lrt == TY_FLOAT ? "Float" : "Int";
   const char *off = lrt == TY_FLOAT ? "" : "->start";
-  oint_open(c, id, TY_INT, b);
+  oint_unwrap_open(c, id, TY_INT, b);
   buf_printf(b, "({ sp_%sArray *_a%d = ", k, ta); emit_expr(c, la, b);
   buf_printf(b, "; sp_int _i%d = ", ta); emit_int_expr(c, li, b);
   buf_printf(b, "; sp_%sArray *_a%d = ", k, tb); emit_expr(c, ra, b);
@@ -361,7 +357,7 @@ static int emit_cmp_two_elem_reads(Compiler *c, int id, int recv, int arg, TyKin
                ta, tb, ta, tb, ta, tb);
   else
     buf_printf(b, "sp_oint_of((_o%d.v > _o%d.v) - (_o%d.v < _o%d.v)); }); })", ta, tb, ta, tb);
-  oint_close(c, id, b);
+  oint_unwrap_close(c, id, b);
   return 1;
 }
 
@@ -374,8 +370,13 @@ static int emit_isa_runtime_flag_class(Compiler *c, const NodeTable *nt, const c
   /* Queue and SizedQueue are one runtime object told apart by its bound, so
      these two cannot be answered statically from TY_QUEUE alone -- a
      SizedQueue reported false for its own class (#3466). */
-  { const char *qcn = key_name(c, argv[0]);
-    if (eff_rt == TY_QUEUE && qcn &&
+  { char qbuf[192]; int qci = -1;
+    const char *qcn = isa_match_class(c, argv[0], qbuf, sizeof qbuf, &qci);
+    if (!qcn) qcn = key_name(c, argv[0]);
+    if (qcn && (qci < 0 || class_is_builtin_class_reopen(c, qci)) &&
+        !strncmp(qcn, "Thread::", 8) && is_thread_class_name(qcn + 8))
+      qcn += 8;
+    if (eff_rt == TY_QUEUE && qcn && (qci < 0 || class_is_builtin_class_reopen(c, qci)) &&
         (is_queue_class_name(qcn))) {
       int tq3 = ++g_tmp;
       int want_sized = sp_streq(qcn, "SizedQueue");
@@ -393,16 +394,39 @@ static int emit_isa_runtime_flag_class(Compiler *c, const NodeTable *nt, const c
      and is_a?(Enumerator::Product) are asked at run time; from TY_ENUMERATOR
      alone they folded to false. Both classes are leaves under Enumerator,
      so instance_of? asks the same. */
-  if (eff_rt == TY_ENUMERATOR && nt_kind(nt, argv[0]) == NK_ConstantPathNode) {
-    int epar = nt_ref(nt, argv[0], "parent");
-    const char *ecn = nt_str(nt, argv[0], "name");
-    if (epar >= 0 && nt_kind(nt, epar) == NK_ConstantReadNode && ecn &&
-        nt_str(nt, epar, "name") && sp_streq(nt_str(nt, epar, "name"), "Enumerator") &&
-        (sp_streq(ecn, "Chain") || sp_streq(ecn, "Product"))) {
+  if (eff_rt == TY_ENUMERATOR) {
+    char eqbuf[192];
+    int eci = -1;
+    const char *eq = isa_match_class(c, argv[0], eqbuf, sizeof eqbuf, &eci);
+    const char *fld = NULL;
+    if (eq && (eci < 0 || class_is_builtin_class_reopen(c, eci)))
+      fld = builtin_enumerator_flag_field(eci >= 0 ? class_ruby_name(c, eci) : eq);
+    if (!fld && eci < 0 && nt_kind(nt, argv[0]) == NK_ConstantPathNode &&
+        const_node_class_ref(c, argv[0]) == CLASS_REF_NONE &&
+        !const_node_builtin_name(c, argv[0])) {
+      int epar = nt_ref(nt, argv[0], "parent");
+      const char *ecn = nt_str(nt, argv[0], "name");
+      const char *epbn = epar >= 0 ? const_node_builtin_name(c, epar) : NULL;
+      if (!epbn && epar >= 0 && nt_kind(nt, epar) == NK_ConstantReadNode &&
+          const_node_class_ref(c, epar) == CLASS_REF_NONE)
+        epbn = nt_str(nt, epar, "name");
+      if (epbn && ecn) {
+        char pbuf[192];
+        snprintf(pbuf, sizeof pbuf, "%s::%s", epbn, ecn);
+        fld = builtin_enumerator_flag_field(pbuf);
+      }
+    }
+    if (fld) {
       int te = ++g_tmp;
       buf_printf(b, "({ sp_Enumerator *_t%d = ", te); emit_expr(c, recv, b);
-      buf_printf(b, "; (sp_bool)(_t%d && _t%d->%s); })", te, te,
-                 sp_streq(ecn, "Chain") ? "is_chain" : "is_product");
+      buf_printf(b, "; (sp_bool)(_t%d && _t%d->%s); })", te, te, fld);
+      return 1;
+    }
+    if (is_instance_of_query(name) && eq && (eci < 0 || class_is_builtin_class_reopen(c, eci)) &&
+        builtin_core_class_slot(eq) == CORE_ENUMERATOR) {
+      int te = ++g_tmp;
+      buf_printf(b, "({ sp_Enumerator *_t%d = ", te); emit_expr(c, recv, b);
+      buf_printf(b, "; (sp_bool)(_t%d && !_t%d->is_chain && !_t%d->is_product); })", te, te, te);
       return 1;
     }
   }
@@ -579,6 +603,22 @@ int emit_call_compare_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, con
     /* a non-integer operand raises TypeError, as CRuby (#2421) -- except that
        the SHIFT operators accept a Float count and truncate it via to_int
        (`10 << 2.9` is 40); the bitwise &/|/^ still reject a Float. */
+    /* &, | and ^ with a program object (its #coerce answers the pair), a
+       Rational or a Complex (CRuby's TypeError), or a boxed operand that may
+       be one: the boxed operator, which asks the coercion as every other
+       Integer operator does */
+    if (is_bit_op(name) && (ty_is_object(at0) || at0 == TY_RATIONAL || at0 == TY_COMPLEX ||
+                            (a0r.kind == RK_BOXED && at0 == TY_POLY))) {
+      Buf ob; memset(&ob, 0, sizeof ob);
+      buf_puts(&ob, "sp_poly_bitop(");
+      emit_boxed(c, recv, &ob); buf_puts(&ob, ", ");
+      emit_boxed(c, argv[0], &ob);
+      buf_printf(&ob, ", %d)", name[0] == '&' ? 0 : name[0] == '|' ? 1 : 2);
+      if (repr_of(c, id).kind == RK_BOXED) buf_puts(b, ob.p);
+      else emit_unbox_text(c, repr_of(c, id).as_ty, ob.p, b);
+      free(ob.p);
+      return 1;
+    }
     if (emit_int_operand_fail(c, id, recv, argv[0], is_shift, b)) return 1;
     /* &, | and ^ with a Bignum operand promote (#2422). `&` too: a negative
        receiver is sign-extended forever, so `-1 & 0xFFFFFFFFFFFFFFFF` is that
@@ -673,7 +713,7 @@ int emit_call_compare_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, con
       /* (a shift count saturates instead: sp_bigint_shift_count) */
       buf_puts(b, is_shift ? "sp_bigint_shift_count(" : "sp_bigint_to_int("); emit_expr(c, argv[0], b); buf_puts(b, ")");
     }
-    else if (at0 == TY_UNKNOWN || at0 == TY_VOID) emit_int_expr(c, argv[0], b);
+    else if (ty_is_unknown_or_void(at0)) emit_int_expr(c, argv[0], b);
     /* an operand that may be nil: the coercion TypeError, or a shift
        count's conversion one */
     else if (emit_int_opnd_maybe_nil(c, argv[0], is_shift, b)) { }
@@ -712,7 +752,7 @@ int emit_call_compare_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, con
   if (recv >= 0 && ty_is_array(rt) && emit_builtin_op_stage(c, id, recv, rt, name, 5, b)) return 1;
   if (recv >= 0 && argc == 1 && sp_streq(name, "<=>")) {
     /* the receiver's own settled type where the dispatch type is poly */
-    TyKind lrt = (rt == TY_POLY || rt == TY_UNKNOWN) ? comp_ntype(c, recv) : rt;
+    TyKind lrt = (ty_is_untyped(rt)) ? repr_of(c, recv).as_ty : rt;
     Repr latr = repr_of(c, argv[0]);
     TyKind lat = latr.as_ty;
     /* NULL in a String slot is nil, including nil <=> nil == 0. */
@@ -720,7 +760,7 @@ int emit_call_compare_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, con
         !(nt_kind(nt, recv) == NK_StringNode && nt_kind(nt, argv[0]) == NK_StringNode)) {
       int tr = ++g_tmp, ta = ++g_tmp;
       int boxed = repr_of(c, id).kind == RK_BOXED;
-      if (boxed) buf_puts(b, "sp_box_oint("); else oint_open(c, id, TY_INT, b);
+      if (boxed) buf_puts(b, "sp_box_oint("); else oint_unwrap_open(c, id, TY_INT, b);
       /* (one representation: an operand of either face is held as it is and compared through its bytes) */
       buf_printf(b, "({ __auto_type _t%d = (", tr); emit_coerce(c, recv, TY_STRING, CO_HOLD, "a comparison operand", b);
       buf_puts(b, "); ");
@@ -729,28 +769,28 @@ int emit_call_compare_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, con
       emit_coerce(c, argv[0], TY_STRING, CO_HOLD, "a comparison operand", b);
       buf_printf(b, "); !_t%d || !_t%d ? ((const void *)_t%d == (const void *)_t%d ? sp_oint_of(0) : sp_oint_nil())"
                     " : sp_oint_of((sp_int)sp_str_cmp_bytes(SP_STR_B(_t%d), SP_STR_B(_t%d))); })", tr, ta, tr, ta, tr, ta);
-      if (boxed) buf_puts(b, ")"); else oint_close(c, id, b);
+      if (boxed) buf_puts(b, ")"); else oint_unwrap_close(c, id, b);
       return 1;
     }
     /* nil <=> nil is 0; nil <=> anything-else is nil (#2383) */
     if (lrt == TY_NIL) {
-      oint_open(c, id, TY_INT, b);
+      oint_unwrap_open(c, id, TY_INT, b);
       buf_puts(b, "((void)("); emit_expr_for_effect(c, recv, b);
       buf_puts(b, "), (void)("); emit_boxed(c, argv[0], b);
       buf_printf(b, "), %s)", lat == TY_NIL ? "sp_oint_of(0)" : "sp_oint_nil()");
-      oint_close(c, id, b);
+      oint_unwrap_close(c, id, b);
       return 1;
     }
     /* Float <=> Rational: compare by float value, agreeing with the operators
        (<, <=, ...) that already coerce (#2596). The reverse direction works. */
     if (lrt == TY_FLOAT && lat == TY_RATIONAL) {
       int ta = ++g_tmp, tb = ++g_tmp;
-      oint_open(c, id, TY_INT, b);
+      oint_unwrap_open(c, id, TY_INT, b);
       buf_printf(b, "({ double _t%d = ", ta); emit_expr(c, recv, b);
       buf_printf(b, "; double _t%d = sp_rational_to_f(", tb); emit_expr(c, argv[0], b);
       buf_printf(b, "); isnan(_t%d) ? sp_oint_nil() : sp_oint_of((sp_int)((_t%d > _t%d) - (_t%d < _t%d))); })",
                  ta, ta, tb, ta, tb);
-      oint_close(c, id, b);
+      oint_unwrap_close(c, id, b);
       return 1;
     }
     /* Float <=> Bignum (either side): compared by value, exactly
@@ -759,14 +799,35 @@ int emit_call_compare_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, con
        every Float within half an ulp of it. A NaN answers nil. */
     if ((lrt == TY_FLOAT && latr.big) || (lrt == TY_BIGINT && lat == TY_FLOAT)) {
       int tc = ++g_tmp;
-      oint_open(c, id, TY_INT, b);
+      oint_unwrap_open(c, id, TY_INT, b);
       buf_printf(b, "({ int _t%d = sp_bigint_cmp_f(", tc);
       emit_expr(c, lrt == TY_BIGINT ? recv : argv[0], b);
       buf_puts(b, ", ");
       emit_expr(c, lrt == TY_BIGINT ? argv[0] : recv, b);
       buf_printf(b, "); _t%d == 2 ? sp_oint_nil() : sp_oint_of((sp_int)(%s_t%d)); })", tc, lrt == TY_BIGINT ? "" : "-", tc);
-      oint_close(c, id, b);
+      oint_unwrap_close(c, id, b);
       return 1;
+    }
+    /* Bignum <=> Rational (either side), by value */
+    if ((lrt == TY_BIGINT || latr.big || lat == TY_BIGINT) && (lrt == TY_RATIONAL || lat == TY_RATIONAL)) {
+      Buf cb; memset(&cb, 0, sizeof cb);
+      if (emit_bigint_rational_cmp(c, recv, argv[0], NULL, &cb)) {
+        /* (a nil Bignum's 2 is nil) */
+        if (bigint_rational_cmp_may_nil(c, recv, argv[0])) {
+          int tr = ++g_tmp;
+          oint_unwrap_open(c, id, TY_INT, b);
+          buf_printf(b, "({ sp_int _t%d = %s; _t%d == 2 ? sp_oint_nil() : sp_oint_of(_t%d); })", tr, cb.p, tr, tr);
+          oint_unwrap_close(c, id, b);
+        }
+        else {
+          oint_lift_open(c, id, TY_INT, b);
+          buf_puts(b, cb.p);
+          oint_lift_close(c, id, b);
+        }
+        free(cb.p);
+        return 1;
+      }
+      free(cb.p);
     }
     /* Bignum <=> (either side): compare by value, not the pointer identity a
        raw `>`/`<` on the sp_Bigint* would give (always -1) (#2581) */
@@ -791,7 +852,7 @@ int emit_call_compare_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, con
          where its flag is clear. */
       int nl = cmp_operand_may_be_nil(c, recv), nr = cmp_operand_may_be_nil(c, argv[0]);
       if (nl && nr && emit_cmp_two_elem_reads(c, id, recv, argv[0], lrt, lat, ta, tb, b)) return 1;
-      oint_open(c, id, TY_INT, b);
+      oint_unwrap_open(c, id, TY_INT, b);
       buf_puts(b, "({ ");
       if (nl) { buf_printf(b, "%s _o%d = ", oint_ctype(lrt), ta); emit_oint_expr(c, recv, lrt, b); buf_puts(b, "; "); }
       if (nr) { buf_printf(b, "%s _o%d = ", oint_ctype(lat), tb); emit_oint_expr(c, argv[0], lat, b); buf_puts(b, "; "); }
@@ -817,20 +878,20 @@ int emit_call_compare_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, con
                       " : sp_oint_of((sp_int)((_t%d > _t%d) - (_t%d < _t%d))); })", ta, tb, ta, tb, ta, tb);
       else
         buf_printf(b, "sp_oint_of((_t%d > _t%d) - (_t%d < _t%d)); })", ta, tb, ta, tb);
-      oint_close(c, id, b);
+      oint_unwrap_close(c, id, b);
       return 1;
     }
     /* Symbol#<=> is defined only between Symbols; a String (or any other
        non-Symbol) operand is not comparable and answers nil (#3081). A Symbol
        receiver can reach here typed as a string (it prints as its name), so
        ask the receiver's own type rather than trusting lrt alone. */
-    if ((lrt == TY_SYMBOL || comp_ntype(c, recv) == TY_SYMBOL) &&
+    if ((lrt == TY_SYMBOL || repr_of(c, recv).as_ty == TY_SYMBOL) &&
         lat != TY_SYMBOL && lat != TY_POLY && !latr.untyped) {
-      oint_open(c, id, TY_INT, b);
+      oint_unwrap_open(c, id, TY_INT, b);
       buf_puts(b, "((void)("); emit_expr_for_effect(c, recv, b);
       buf_puts(b, "), (void)("); emit_expr_for_effect(c, argv[0], b);
       buf_puts(b, "), sp_oint_nil())");
-      oint_close(c, id, b);
+      oint_unwrap_close(c, id, b);
       return 1;
     }
     /* CRuby's String#<=> asks a non-String operand for #to_str
@@ -853,12 +914,12 @@ int emit_call_compare_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, con
       int tr, to, ts, tc = ++g_tmp;
       int boxed_out = repr_of(c, id).kind == RK_BOXED;
       Buf rb = expr_buf(c, recv);
-      if (boxed_out) buf_puts(b, "sp_box_oint("); else oint_open(c, id, TY_INT, b);
+      if (boxed_out) buf_puts(b, "sp_box_oint("); else oint_unwrap_open(c, id, TY_INT, b);
       emit_str_cmp_prologue(c, rb.p ? rb.p : "", argv[0], &tr, &to, &ts, b);
       buf_printf(b, "({ int _t%d = sp_str_cmp_bytes(_t%d, _t%d);"
                     " sp_oint_of((sp_int)((_t%d > 0) - (_t%d < 0))); }) : sp_oint_nil(); })",
                  tc, tr, ts, tc, tc);
-      if (boxed_out) buf_puts(b, ")"); else oint_close(c, id, b);
+      if (boxed_out) buf_puts(b, ")"); else oint_unwrap_close(c, id, b);
       free(rb.p);
       return 1;
     }
@@ -881,30 +942,38 @@ int emit_call_compare_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, con
        node kind nor the inferred type says Symbol on its own. All three
        spellings are asked. */
     { NodeKind rvt_s_k = nt_kind(nt, recv);
-      int recv_is_sym = (comp_ntype(c, recv) == TY_SYMBOL) ||
+      int recv_is_sym = (repr_of(c, recv).as_ty == TY_SYMBOL) ||
                         (rvt_s_k == NK_SymbolNode);
       if (!recv_is_sym && rvt_s_k == NK_CallNode) {
         const char *rcn = nt_str(nt, recv, "name");
         int rr = nt_ref(nt, recv, "receiver");
         NodeKind rrk = nt_kind(nt, rr);
         if (rcn && sp_streq(rcn, "to_s") &&
-            ((rrk == NK_SymbolNode) || (rr >= 0 && comp_ntype(c, rr) == TY_SYMBOL)))
+            ((rrk == NK_SymbolNode) || (rr >= 0 && repr_of(c, rr).as_ty == TY_SYMBOL)))
           recv_is_sym = 1;
       }
     if (lrt == TY_STRING && !recv_is_sym &&
         !str_cmp_conv_shape(c, argv[0]) &&
-        (ty_is_object(lat) || lat == TY_POLY || lat == TY_UNKNOWN)) {
+        (ty_is_object(lat) || ty_is_untyped(lat))) {
       int boxed_out = repr_of(c, id).kind == RK_BOXED;
-      if (boxed_out) buf_puts(b, "sp_box_oint("); else oint_open(c, id, TY_INT, b);
+      if (boxed_out) buf_puts(b, "sp_box_oint("); else oint_unwrap_open(c, id, TY_INT, b);
       buf_puts(b, "sp_str_cmp_obj("); emit_expr(c, recv, b);
       buf_puts(b, ", "); emit_boxed(c, argv[0], b); buf_puts(b, ")");
-      if (boxed_out) buf_puts(b, ")"); else oint_close(c, id, b);
+      if (boxed_out) buf_puts(b, ")"); else oint_unwrap_close(c, id, b);
       return 1;
     } }
     if (lrt == TY_STRING && lat == TY_STRING) {
       int tc = ++g_tmp;
       oint_lift_open(c, id, TY_INT, b);
-      buf_printf(b, "({ int _t%d = sp_str_cmp_bytes(", tc); emit_expr(c, recv, b); buf_puts(b, ", "); emit_expr(c, argv[0], b);
+      /* (the receiver held rooted across an operand that may allocate, as
+         the ordered operators hold it) */
+      int a0 = nt_paren_single(c->nt, argv[0]);
+      if (a0 >= 0 && nt_kind(c->nt, a0) == NK_CallNode) {
+        int tr = ++g_tmp;
+        buf_printf(b, "({ __auto_type _t%d = (", tr); emit_expr(c, recv, b);
+        buf_printf(b, "); SP_GC_ROOT(_t%d); int _t%d = sp_str_cmp_bytes(_t%d, ", tr, tc, tr); emit_expr(c, argv[0], b);
+      }
+      else { buf_printf(b, "({ int _t%d = sp_str_cmp_bytes(", tc); emit_expr(c, recv, b); buf_puts(b, ", "); emit_expr(c, argv[0], b); }
       buf_printf(b, "); (sp_int)((_t%d > 0) - (_t%d < 0)); })", tc, tc);
       oint_lift_close(c, id, b);
       return 1;
@@ -950,19 +1019,24 @@ int emit_call_compare_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, con
     if ((ty_is_array(lrt) || (rlit0 && lrt == TY_UNKNOWN)) &&
         (ty_is_array(lat) || (alit0 && latr.untyped))) {
       int ta = ++g_tmp, tb = ++g_tmp, tk = ++g_tmp, tr = ++g_tmp;
-      oint_open(c, id, TY_INT, b);
+      oint_unwrap_open(c, id, TY_INT, b);
       buf_printf(b, "({ sp_RbVal _t%d = ", ta); emit_boxed(c, recv, b);
       buf_printf(b, "; sp_RbVal _t%d = ", tb); emit_boxed(c, argv[0], b);
       buf_printf(b, "; sp_bool _t%d; sp_int _t%d = sp_poly_arr_cmp(_t%d, _t%d, &_t%d);"
                     " _t%d ? sp_oint_of(_t%d) : sp_oint_nil(); })", tk, tr, ta, tb, tk, tk, tr);
-      oint_close(c, id, b);
+      oint_unwrap_close(c, id, b);
       return 1;
     }
     /* Poly operands (`@n <=> other.n` with int ivars widened to poly in promote
        mode): tag-dispatch via sp_poly_cmp, not the object-receiver path, which
        would misread a boxed int as a user-class pointer and recurse here. */
     if (lrt == TY_POLY && emit_cmp_reopen_arm(c, id, recv, argv, b)) return 1;
-    if (lrt == TY_POLY || latr.kind == RK_BOXED) {
+    /* A real number against a Complex: the number's <=> coerces the Complex
+       and compares the real parts (sp_poly_complex_cmp), where the concrete
+       incomparable arm below answered nil. */
+    int real_vs_cx = lat == TY_COMPLEX && !latr.untyped &&
+                     (ty_is_numeric(lrt) || lrt == TY_RATIONAL);
+    if (lrt == TY_POLY || latr.kind == RK_BOXED || real_vs_cx) {
       /* sp_poly_spaceship answers nil for incomparable runtime operands (an
          oint with its nil flag set) but 0 for identical singletons --
          `nil <=> nil` is 0 even though the two are not "comparable" in the
@@ -977,23 +1051,23 @@ int emit_call_compare_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, con
         emit_poly_cmp_ordered(c, "sp_poly_spaceship_v", recv, argv[0], b);
         return 1;
       }
-      oint_open(c, id, TY_INT, b);
+      oint_unwrap_open(c, id, TY_INT, b);
       emit_poly_cmp_ordered(c, "sp_poly_spaceship", recv, argv[0], b);
-      oint_close(c, id, b);
+      oint_unwrap_close(c, id, b);
       return 1;
     }
     /* Statically incomparable concrete operands (1 <=> "a"): Ruby answers
        nil. User objects fall through to their own #<=> dispatch. A nullable
        Integer or Float receiver against nil is the exception: with its nil
        flag set it is nil, and nil <=> nil is 0. */
-    if ((lrt == TY_INT || lrt == TY_FLOAT) && lat == TY_NIL && call_returns_nullable_int(c, recv)) {
+    if ((ty_is_int_or_float(lrt)) && lat == TY_NIL && call_returns_nullable_int(c, recv)) {
       char ref[24];
-      oint_open(c, id, TY_INT, b);
+      oint_unwrap_open(c, id, TY_INT, b);
       buf_puts(b, "({ "); emit_sentinel_bind(c, lrt, recv, ref, sizeof ref, b);
       buf_puts(b, "(void)("); emit_expr_for_effect(c, argv[0], b); buf_puts(b, "); ");
       emit_slot_truthy(lrt, ref, b);
       buf_puts(b, " ? sp_oint_nil() : sp_oint_of(0); })");
-      oint_close(c, id, b);
+      oint_unwrap_close(c, id, b);
       return 1;
     }
     /* A Hash has no <=> of its own: Object#<=> answers 0 for the same object or
@@ -1004,9 +1078,9 @@ int emit_call_compare_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, con
       char *sv_nm = nt_node_swap_str((NodeTable *)nt, id, "name", "==");
       emit_expr(c, id, &eqb);
       nt_node_restore_str((NodeTable *)nt, id, "name", sv_nm);
-      oint_open(c, id, TY_INT, b);
+      oint_unwrap_open(c, id, TY_INT, b);
       buf_printf(b, "((%s) ? sp_oint_of(0) : sp_oint_nil())", eqb.p ? eqb.p : "0");
-      oint_close(c, id, b);
+      oint_unwrap_close(c, id, b);
       free(eqb.p);
       return 1;
     }
@@ -1021,16 +1095,16 @@ int emit_call_compare_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, con
         !(lrt == TY_EXCEPTION && exc_subclass_defines_cmp(c))) {
       int exc_inst = lrt == TY_EXCEPTION && latr.exc && lat != TY_EXCEPTION;
       if (lat != lrt && !exc_inst) {
-        oint_open(c, id, TY_INT, b);
+        oint_unwrap_open(c, id, TY_INT, b);
         buf_puts(b, "((void)("); emit_expr_for_effect(c, recv, b);
         buf_puts(b, "), (void)("); emit_expr_for_effect(c, argv[0], b);
         buf_puts(b, "), sp_oint_nil())");
-        oint_close(c, id, b);
+        oint_unwrap_close(c, id, b);
         return 1;
       }
       int ta = ++g_tmp, tb = ++g_tmp;
       const char *ct = c_type_name(lrt);
-      oint_open(c, id, TY_INT, b);
+      oint_unwrap_open(c, id, TY_INT, b);
       buf_printf(b, "({ %s_t%d = ", ct, ta); emit_expr(c, recv, b);
       buf_printf(b, "; SP_GC_ROOT(_t%d); ", ta);
       buf_printf(b, "%s_t%d = ", exc_inst ? "void *" : ct, tb);
@@ -1038,23 +1112,24 @@ int emit_call_compare_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, con
       emit_expr(c, argv[0], b);
       if (exc_inst) buf_puts(b, ")");
       buf_printf(b, "; (void *)_t%d == (void *)_t%d ? sp_oint_of(0) : sp_oint_nil(); })", ta, tb);
-      oint_close(c, id, b);
+      oint_unwrap_close(c, id, b);
       return 1;
     }
     if (lrt != TY_UNKNOWN && !latr.untyped &&
         !ty_is_object(lrt) && !ty_is_object(lat)) {
-      oint_open(c, id, TY_INT, b);
+      oint_unwrap_open(c, id, TY_INT, b);
       buf_puts(b, "((void)(");
       emit_expr_for_effect(c, recv, b);
       buf_puts(b, "), (void)(");
       emit_expr_for_effect(c, argv[0], b);
       buf_puts(b, "), sp_oint_nil())");
-      oint_close(c, id, b);
+      oint_unwrap_close(c, id, b);
       return 1;
     }
   }
   if (recv >= 0 && argc == 1 &&
       is_cmp_op(name)) {
+    if (emit_bigint_rational_cmp(c, recv, argv[0], name, b)) return 1;
     if ((rt == TY_BIGINT || repr_of(c, argv[0]).big) &&
         emit_float_bigint_cmp(c, recv, argv[0], name, b)) return 1;
     if ((rt == TY_BIGINT || repr_of(c, argv[0]).big) &&
@@ -1082,6 +1157,18 @@ int emit_call_compare_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, con
                    cn9, an9);
         return 1;
       }
+      /* ...and one typed a container or a program object (an Array, a Hash,
+         a Range, a String Array), which CRuby names by its class: compared
+         as C numbers, the pointer met the double and the C did not build */
+      if (ty_is_array(cat) || ty_is_hash(cat) || cat == TY_RANGE || cat == TY_FLOAT_RANGE || cat == TY_STR_RANGE ||
+          (ty_is_object(cat) && !comp_ty_value_obj(c, cat))) {
+        const char *cn9 = rt == TY_FLOAT ? "Float" : rt == TY_RATIONAL ? "Rational" : "Integer";
+        buf_puts(b, "((void)("); emit_expr_for_effect(c, recv, b);
+        buf_printf(b, "), sp_raise_cls(\"ArgumentError\", sp_sprintf(\"comparison of %s with %%s failed\", sp_cmperr_desc(", cn9);
+        emit_boxed(c, argv[0], b);
+        buf_puts(b, "))), 0)");
+        return 1;
+      }
       TyKind rht9 = (rt == TY_FLOAT || rt == TY_RATIONAL) ? TY_FLOAT : TY_INT;
       /* An Integer or Float slot can hold nil (an ivar written nil, a
          `--rbs` `Integer?`, a hash read). Every arithmetic helper tests for
@@ -1099,7 +1186,7 @@ int emit_call_compare_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, con
       int rawl9 = nullable_int_value_raw(c, recv), rawr9 = cat == rt && nullable_int_value_raw(c, argv[0]);
       int narl9 = rawl9 && !cmp_operand_may_be_nil(c, recv);
       int narr9 = rawr9 && !cmp_operand_may_be_nil(c, argv[0]);
-      int guard9 = rt == rht9 && (rt == TY_INT || rt == TY_FLOAT) &&
+      int guard9 = rt == rht9 && (ty_is_int_or_float(rt)) &&
                    (cat == rt || catr.kind == RK_BOXED) && (rawl9 || rawr9) &&
                    !((narl9 || nt_kind(c->nt, recv) == NK_IntegerNode || nt_kind(c->nt, recv) == NK_FloatNode) &&
                      (narr9 || nt_kind(c->nt, argv[0]) == NK_IntegerNode || nt_kind(c->nt, argv[0]) == NK_FloatNode));
@@ -1114,8 +1201,7 @@ int emit_call_compare_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, con
         char lv[32], rv[32];
         snprintf(lv, sizeof lv, "_t%d", tg);
         snprintf(rv, sizeof rv, "_t%d_r", tg);
-        Buf ap; memset(&ap, 0, sizeof ap);
-        Buf av; memset(&av, 0, sizeof av);
+        Buf ap = {0}, av = {0};
         emit_split_pre(c, argv[0], emit_expr, &ap, &av);
         /* a nil left side has no `<` (NoMethodError), a nil right side is
            Comparable's ArgumentError naming the left class */
@@ -1146,14 +1232,14 @@ int emit_call_compare_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, con
         buf_printf(b, "%s(", rht9 == TY_FLOAT ? "sp_poly_to_f" : "sp_poly_to_i");
         emit_expr(c, argv[0], b); buf_puts(b, ")");
       }
-      else if (cat == TY_UNKNOWN || cat == TY_VOID)
+      else if (ty_is_unknown_or_void(cat))
         emit_unresolved_coerced(c, argv[0], rht9, b);
       else emit_expr(c, argv[0], b);
       buf_puts(b, ")");
       return 1;
     }
     if (rt == TY_STRING) {
-      TyKind sat = comp_ntype(c, argv[0]);
+      TyKind sat = repr_of(c, argv[0]).as_ty;
       /* Comparable's relational operators are built on <=>, which answers nil
          against a non-String: that is an ArgumentError, not a comparison
          against the operand reinterpreted as a char pointer (#3592) */
@@ -1189,6 +1275,19 @@ int emit_call_compare_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, con
         free(rb.p);
         return 1;
       }
+      /* A receiver that is a fresh String (`"b".dup`) ahead of an operand
+         that may allocate (a call, `("abc".scan(/\\w/).join)`): the receiver
+         is held rooted while the operand runs, or a collection there freed
+         it before the compare. The operand-order wrapper holds both where
+         it takes the call; a parenthesized operand it leaves to here. */
+      int a0 = nt_paren_single(c->nt, argv[0]);
+      if (a0 >= 0 && nt_kind(c->nt, a0) == NK_CallNode) {
+        int tr = ++g_tmp;
+        buf_printf(b, "({ __auto_type _t%d = (", tr); emit_expr(c, recv, b);
+        buf_printf(b, "); SP_GC_ROOT(_t%d); (sp_str_cmp_bytes(_t%d, ", tr, tr); emit_expr(c, argv[0], b);
+        buf_printf(b, ") %s 0); })", name);
+        return 1;
+      }
       buf_puts(b, "(sp_str_cmp_bytes(");
       emit_expr(c, recv, b); buf_puts(b, ", "); emit_expr(c, argv[0], b);
       buf_printf(b, ") %s 0)", name);
@@ -1197,7 +1296,7 @@ int emit_call_compare_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, con
     /* Time comparison via sp_time_cmp; a relational against a non-Time operand
        raises ArgumentError (CRuby's Comparable, its <=> having returned nil). */
     if (rt == TY_TIME) {
-      if (comp_ntype(c, argv[0]) == TY_TIME) {
+      if (repr_of(c, argv[0]).as_ty == TY_TIME) {
         int tt = ++g_tmp, tu = ++g_tmp;
         buf_puts(b, "({ SP_TIME_TMP(_t"); buf_printf(b, "%d) = ", tt); emit_expr(c, recv, b);
         buf_printf(b, "; SP_TIME_TMP(_t%d) = ", tu); emit_expr(c, argv[0], b);
@@ -1272,10 +1371,10 @@ int emit_call_compare_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, con
     {
       TyKind h_rt = rt, h_a0 = repr_of(c, argv[0]).as_ty;
       if (h_rt == TY_UNKNOWN && nt_type(nt, recv) &&
-          (nt_kind(nt, recv) == NK_HashNode || nt_kind(nt, recv) == NK_KeywordHashNode) &&
+          (nt_is_hash_kind(nt_kind(nt, recv))) &&
           ({ int _n = 0; nt_arr(nt, recv, "elements", &_n); _n == 0; })) h_rt = TY_STR_POLY_HASH;
       if (h_a0 == TY_UNKNOWN && nt_type(nt, argv[0]) &&
-          (nt_kind(nt, argv[0]) == NK_HashNode || nt_kind(nt, argv[0]) == NK_KeywordHashNode) &&
+          (nt_is_hash_kind(nt_kind(nt, argv[0]))) &&
           ({ int _n = 0; nt_arr(nt, argv[0], "elements", &_n); _n == 0; })) h_a0 = TY_STR_POLY_HASH;
       if (ty_is_hash(h_rt) && argc == 1 && ty_is_hash(h_a0)) {
         int strict = sp_streq(name, "<") || sp_streq(name, ">");
@@ -1288,6 +1387,9 @@ int emit_call_compare_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, con
       }
     }
     if (rt == TY_UNKNOWN) return emit_untyped_recv_cmp(c, name, recv, argv[0], b);
+    /* a Symbol against an operand that is no Symbol: its builtin-op row
+       (the boxed compare, which raises CRuby's comparison error) */
+    if (rt == TY_SYMBOL && emit_builtin_op(c, id, recv, TY_SYMBOL, name, b)) return 1;
     /* a nil receiver whose call the plan proves raises (nil has no `<`):
        the general call's missing-method gate, as for arithmetic
        (emit_array_arith_call) */
@@ -1318,31 +1420,29 @@ int emit_call_compare_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, con
     }
     /* a bool receiver's class depends on its VALUE: true is a TrueClass,
        false a FalseClass (ty_matches_class carries only the type) */
-    {
-      const char *bcn = key_name(c, argv[0]);
-      if (rt == TY_BOOL && bcn &&
-          (is_boolean_class_name(bcn))) {
-        buf_puts(b, "(("); emit_expr(c, recv, b);
-        buf_printf(b, ") %s 0)", sp_streq(bcn, "TrueClass") ? "!=" : "==");
-        return 1;
-      }
+    char kbuf[192]; int kcls = -1;
+    const char *kcn = isa_match_class(c, argv[0], kbuf, sizeof kbuf, &kcls);
+    const char *bcn = kcn ? kcn : key_name(c, argv[0]);
+    if (rt == TY_BOOL && bcn && (kcls < 0 || class_is_builtin_class_reopen(c, kcls)) && is_boolean_class_name(bcn)) {
+      buf_puts(b, "(("); emit_expr(c, recv, b);
+      buf_printf(b, ") %s 0)", sp_streq(bcn, "TrueClass") ? "!=" : "==");
+      return 1;
     }
     if (emit_isa_runtime_flag_class(c, nt, name, eff_rt, recv, argv, b)) return 1;
     /* (the class the constant names: an alias's is the class it holds) */
-    int kcls = nt_kind(nt, argv[0]) == NK_ConstantReadNode || nt_kind(nt, argv[0]) == NK_ConstantPathNode ? const_node_class_index(c, argv[0]) : -1;
-    const char *kcn = kcls >= 0 && c->classes[kcls].name ? c->classes[kcls].name : nt_str(nt, argv[0], "name");
-    int yes = ty_matches_class(c, eff_rt, kcn, sp_streq(name, "instance_of?"));
+    if (!kcn) kcn = nt_str(nt, argv[0], "name");
+    int yes = ty_matches_class(c, eff_rt, kcn, kcls, sp_streq(name, "instance_of?"));
     /* an Integer or a Float reads its nil flag at run time, as nil?
        does: the nullable-value analysis does not see every way nil reaches
        one (a method's parameter only nil is passed to, a splat of a boxed
        Array), and folded, a nil answered true to is_a?(Integer). A nullable
        String slot holds nil as NULL and answers the same way. */
-    if (emit_scalar_class_test(c, recv, eff_rt, kcn,
+    if (emit_scalar_class_test(c, recv, eff_rt, kcn, kcls,
                                sp_streq(name, "instance_of?"), b)) return 1;
     if (yes >= 0 && oint_kind(eff_rt) && node_has_oint_form(c, recv)) {
       /* a number that can be nil: nil's own answer where it is one
          (`Integer === nil` false, `nil.is_a?(Object)` true) */
-      int nilyes = ty_matches_class(c, TY_NIL, kcn, sp_streq(name, "instance_of?"));
+      int nilyes = ty_matches_class(c, TY_NIL, kcn, kcls, sp_streq(name, "instance_of?"));
       if (nilyes < 0) nilyes = 0;
       int tq = ++g_tmp;
       buf_printf(b, "({ %s _t%d = ", oint_ctype(eff_rt), tq); emit_oint_expr(c, recv, eff_rt, b);
@@ -1395,9 +1495,8 @@ int emit_call_compare_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, con
      call is the general dispatch's (kind_query_to_dispatch) */
   if (recv >= 0 && rt == TY_POLY && argc == 1 &&
       is_kind_query(name) && !kind_query_to_dispatch(c, id, name, rt)) {
-    const char *cty = nt_type(nt, argv[0]);
-    char cnq[192];
-    const char *cn = isa_match_class_name(c, argv[0], cnq, sizeof cnq);
+    char cnq[192]; int cid = -1;
+    const char *cn = isa_match_class(c, argv[0], cnq, sizeof cnq, &cid);
     if (cn) {
       int t = ++g_tmp;
       /* the call typed as a box, as above (a program class's own `is_a?`
@@ -1408,7 +1507,7 @@ int emit_call_compare_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, con
       if (boxed_ans) buf_puts(b, "sp_box_bool(");
       buf_printf(b, "({ sp_RbVal _t%d = ", t); emit_expr(c, recv, b); buf_printf(b, "; ");
       char v[32]; snprintf(v, sizeof v, "_t%d", t);
-      emit_poly_isa_test(c, cn, v, sp_streq(name, "instance_of?"), b);
+      emit_poly_isa_test(c, cn, cid, v, sp_streq(name, "instance_of?"), b);
       buf_puts(b, boxed_ans ? "; }))" : "; })");
       return 1;
     }
@@ -1491,7 +1590,7 @@ int emit_call_compare_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, con
      operand's truthiness (an Integer operand included -- 0 is truthy) */
   if (recv >= 0 && rt == TY_BOOL && argc == 1 &&
       is_bit_op(name)) {
-    TyKind bat = comp_ntype(c, argv[0]);
+    TyKind bat = repr_of(c, argv[0]).as_ty;
     if (bat != TY_BOOL) {
       int tb3 = ++g_tmp;
       buf_printf(b, "({ sp_bool _t%d = ", tb3); emit_expr(c, recv, b);
@@ -1528,6 +1627,32 @@ int emit_call_compare_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, con
     buf_printf(b, "; (_tb%d.tag == SP_TAG_BOOL && _tb%d.v.b == (_t%d != 0)); })", tb2, tb2, tb2);
     return 1;
   }
+  /* a Bignum eql? an Integer (either side a Bignum): both are Integers, so
+     eql? is their value equality */
+  if (recv >= 0 && argc == 1 && sp_streq(name, "eql?")) {
+    Repr er = repr_of(c, recv), ea = repr_of(c, argv[0]);
+    int rbig = er.as_ty == TY_BIGINT || er.big, abig = ea.as_ty == TY_BIGINT || ea.big;
+    /* (an unboxed Bignum receiver eql? a boxed operand, a promote-mode
+       Rational: Integer#eql? at run time) */
+    if (rbig && er.kind != RK_BOXED && ea.kind == RK_BOXED) {
+      int tq = ++g_tmp;
+      buf_printf(b, "({ sp_RbVal _t%d = ", tq); emit_boxed(c, recv, b);
+      buf_printf(b, "; SP_GC_ROOT_RBVAL(_t%d); sp_poly_eql(_t%d, ", tq, tq);
+      emit_boxed(c, argv[0], b); buf_puts(b, "); })");
+      return 1;
+    }
+    if ((rbig || abig) && (rbig || er.as_ty == TY_INT) && (abig || ea.as_ty == TY_INT) &&
+        er.kind != RK_BOXED && ea.kind != RK_BOXED) {
+      /* (a nilable Integer's nil is a NULL operand: nil eql? a Bignum is
+         false, nil eql? nil true) */
+      int tq = ++g_tmp, tu = ++g_tmp;
+      buf_printf(b, "({ sp_Bigint *_t%d = ", tq); emit_bigint_operand(c, recv, b);
+      buf_printf(b, "; SP_GC_ROOT(_t%d); sp_Bigint *_t%d = ", tq, tu);
+      emit_bigint_operand(c, argv[0], b);
+      buf_printf(b, "; (_t%d && _t%d) ? sp_bigint_cmp(_t%d, _t%d) == 0 : _t%d == _t%d; })", tq, tu, tq, tu, tq, tu);
+      return 1;
+    }
+  }
   /* Symbol receiver: equal?/eql? compare the interned id */
   /* A statically-typed user object is_a? the universal ancestors */
   if (recv >= 0 && ty_is_object(rt) && argc == 1 &&
@@ -1547,6 +1672,12 @@ int emit_call_compare_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, con
    value of the reopened class calls the program's method, any other the
    runtime helper, which knows only the builtin operator. Answers 0 when no
    Integer / Float reopening defines the name. */
+/* The arithmetic operators whose boxed helper a subclass of String, Array
+   or Hash's own method goes ahead of (sp_poly_bsub_op) */
+static int is_bsub_arith_op(const char *name) {
+  return sp_streq(name, "+") || sp_streq(name, "-") || sp_streq(name, "*") ||
+         sp_streq(name, "/") || sp_streq(name, "%") || sp_streq(name, "**");
+}
 static int emit_poly_reopened_binop(Compiler *c, int id, const char *name, int recv, int arg, Buf *b) {
   const char *pfn = sp_streq(name, "+") ? "sp_poly_add" : sp_streq(name, "-") ? "sp_poly_sub" :
                     sp_streq(name, "*") ? "sp_poly_mul" : sp_streq(name, "/") ? "sp_poly_div" :
@@ -1576,10 +1707,11 @@ static int emit_poly_reopened_binop(Compiler *c, int id, const char *name, int r
     buf_printf(&cb, "(_t%d.v.%s, ", ta, i == 0 ? "i" : "f");
     LocalVar *pv = ks->pnames && ks->pnames[0] ? scope_local(ks, ks->pnames[0]) : NULL;
     TyKind pt = pv ? pv->type : TY_POLY;
+    int ph = pv && repr_slot_is_handle(c, pv);
     char tbn[24]; snprintf(tbn, sizeof tbn, "_t%d", tb);
-    if (pt == TY_POLY || pt == TY_UNKNOWN) buf_puts(&cb, tbn);
+    if (ty_is_untyped(pt)) buf_puts(&cb, tbn);
     else if (oint_kind(pt) && slot_is_oint(pv)) buf_printf(&cb, "%s(%s)", oint_unbox(pt), tbn);
-    else emit_unbox_text(c, pt, tbn, &cb);
+    else emit_unbox_text_h(c, pt, ph, tbn, &cb);
     buf_puts(&cb, ")");
     buf_printf(b, "_t%d = ", tr);
     if (method_is_void(ks)) buf_printf(b, "(%s, sp_box_nil())", cb.p ? cb.p : "");
@@ -1638,9 +1770,23 @@ static int mutator0_block_droppable(Compiler *c, int id) {
   if (ex < 0) return 0;
   NodeKind ek = nt_kind(nt, ex);
   if (ek == NK_NilNode || ek == NK_LambdaNode) return 1;
-  if (ek != NK_LocalVariableReadNode && ek != NK_InstanceVariableReadNode) return 0;
-  TyKind et = comp_ntype(c, ex);
+  if (!nt_is_lvar_or_ivar_read_kind(ek)) return 0;
+  TyKind et = repr_of(c, ex).as_ty;
   return et == TY_PROC || et == TY_NIL;
+}
+
+static void emit_poly_tilde_call(Compiler *c, int id, int recv, Buf *b) {
+  int tr = ++g_tmp;
+  Buf tb = {0};
+  buf_printf(&tb, "({ sp_RbVal _t%d = ", tr);
+  emit_boxed(c, recv, &tb);
+  buf_printf(&tb, "; SP_GC_ROOT_RBVAL(_t%d); sp_poly_tilde(_t%d, ", tr, tr);
+  emit_gvar_lastline_boxed(c, &tb);
+  buf_puts(&tb, "); })");
+  Repr wr = repr_of(c, id);
+  if (wr.kind == RK_BOXED) buf_puts(b, tb.p);
+  else emit_unbox_text(c, wr.as_ty, tb.p, b);
+  free(tb.p);
 }
 
 int emit_call_operator_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, const char *name, int recv, int argc, const int *argv, TyKind rt, TyKind a0) {
@@ -1651,22 +1797,9 @@ int emit_call_operator_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, co
   /* String#concat with no arguments returns the receiver unchanged (#2309):
      a stage-1 builtin-op row (builtin_ops.c); the shared handle's arm stays */
   if (recv >= 0 && rt == TY_STRING && emit_builtin_op_stage(c, id, recv, rt, name, 1, b)) return 1;
-  if (recv >= 0 && rt == TY_STRBUF && sp_streq(name, "concat") && argc == 0) {
-    /* zero-argument concat returns the receiver, but CRuby checks frozen
-       first -- the empty append is still a mutation attempt (#3339). The
-       receiver once: a call with effects must not run twice. */
-    int tcc = ++g_tmp;
-    buf_printf(b, "({ const char *_t%d = SP_STR_B(", tcc); emit_expr(c, recv, b);
-    buf_printf(b, "); sp_str_check_mutable(_t%d); _t%d; })", tcc, tcc);
-    return 1;
-  }
   /* String#clear consumed as a value: empty the assignable receiver in place
      and yield the now-empty string (#2332) */
-  /* TY_STRBUF too: a reader handing out the shared handle is still a String
-     receiver, and the strbuf_slot_text arm just below is the one written for
-     it. Gated on TY_STRING alone, the value form of `obj.buf.clear` matched
-     nothing, cleared nothing and answered nil. */
-  if (recv >= 0 && (rt == TY_STRING || rt == TY_STRBUF) && sp_streq(name, "clear") && argc == 0) {
+  if (recv >= 0 && (ty_is_string(rt)) && sp_streq(name, "clear") && argc == 0) {
     /* A shared-mutable receiver owns a buffer: empty it in place and answer
        the same string, as CRuby does. Its read is a copy out of the handle,
        not an lvalue, so the reassignment below did not even compile. */
@@ -1678,7 +1811,7 @@ int emit_call_operator_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, co
         buf_printf(b, "({ sp_String *_t%d = SP_STR_HDL(%s); sp_String_set_bin(_t%d, (&(\"\\xff\")[1]));",
                    tC2, srefC.p, tC2);
         free(srefC.p);
-        if (repr_of(c, id).handle) buf_printf(b, " _t%d; })", tC2);
+        if (repr_of(c, id).handle || native_handle_wanted(c, id)) buf_printf(b, " _t%d; })", tC2);
         else buf_printf(b, " sp_strbuf_read(_t%d); })", tC2);
         return 1;
       } }
@@ -1730,7 +1863,7 @@ int emit_call_operator_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, co
          expression: true/false and a Symbol keep the C `-x` their slot took
          before (a narrowed arm that never runs reads it as an Integer),
          anything else the call's own type */
-      int unset = ret == TY_VOID || ret == TY_NIL || ret == TY_UNKNOWN;
+      int unset = ty_is_nil_void_or_unknown(ret);
       if (rt == TY_BOOL || rt == TY_SYMBOL) {
         buf_printf(b, "), (%c", name[0]);
         emit_expr(c, recv, b);
@@ -1740,8 +1873,16 @@ int emit_call_operator_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, co
         buf_printf(b, "), %s)", unset ? "sp_box_nil()" : default_value_from_compiler(c, ret));
     }
     else if (rt == TY_BIGINT) {
-      /* -@ negates via 0 - b (no unary neg on a bigint pointer); +@ is self (#2304) */
-      if (name[0] == '-') { buf_puts(b, "sp_bigint_sub(sp_bigint_new_int(0), "); emit_expr(c, recv, b); buf_puts(b, ")"); }
+      /* -@ negates via 0 - b (no unary neg on a bigint pointer); +@ is self (#2304).
+         The operand is evaluated into a rooted temp first: the two arguments
+         of sp_bigint_sub are unsequenced, and a fresh 0 made before an
+         operand that allocates (a method call) was collected by that call. */
+      if (name[0] == '-') {
+        int t = ++g_tmp;
+        buf_printf(b, "({ sp_Bigint *_t%d = ", t);
+        emit_expr(c, recv, b);
+        buf_printf(b, "; SP_GC_ROOT(_t%d); sp_bigint_sub(sp_bigint_new_int(0), _t%d); })", t, t);
+      }
       else emit_expr(c, recv, b);
     }
     else {
@@ -1753,8 +1894,8 @@ int emit_call_operator_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, co
       /* +@ is the receiver itself: a value that can be nil passes through
          as its oint where the call's consumer takes one (unwrapped, nil's
          TypeError, otherwise) */
-      if (name[0] == '+' && (rt == TY_FLOAT || rt == TY_INT) && node_has_oint_form(c, recv)) {
-        oint_open(c, id, rt, b); emit_oint_expr(c, recv, rt, b); oint_close(c, id, b);
+      if (name[0] == '+' && (ty_is_int_or_float(rt)) && node_has_oint_form(c, recv)) {
+        oint_unwrap_open(c, id, rt, b); emit_oint_expr(c, recv, rt, b); oint_unwrap_close(c, id, b);
       }
       /* a nullable Integer or Float slot's nil has no -@ */
       /* an Integer's -@ is the mode's checked negation: -(-2**63) leaves
@@ -1778,7 +1919,7 @@ int emit_call_operator_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, co
   if (recv >= 0 && sp_streq(name, "default_proc=") && argc == 1 &&
       (repr_hash_is(hrr, TY_STRING, TY_POLY) || repr_hash_is(hrr, TY_SYMBOL, TY_POLY) ||
        repr_hash_is(hrr, TY_POLY, TY_POLY)) &&
-      comp_ntype(c, argv[0]) == TY_PROC) {
+      repr_of(c, argv[0]).as_ty == TY_PROC) {
     TyKind hrt = hrr.as_ty;
     const char *hn2 = ty_hash_cname(hrt);
     const char *keyct = hrr.key == TY_SYMBOL ? "sp_sym"
@@ -1806,21 +1947,27 @@ int emit_call_operator_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, co
     Repr vt2r = repr_of(c, id);
     TyKind vt2 = vt2r.as_ty;
     int ans = (vt2 == TY_PROC || vt2r.kind == RK_BOXED || vt2 == TY_UNKNOWN) ? tp2 : th2;
-    buf_printf(b, " _t%d->dproc = _sp_hash_dproc_%s; _t%d->dproc_self = (void *)_t%d;"
+    /* (the proc replaces a default value, as CRuby's does) */
+    buf_printf(b, " _t%d->dproc = _sp_hash_dproc_%s; _t%d->dproc_self = (void *)_t%d; _t%d->default_v = sp_box_nil();"
                   " sp_gc_wb((void *)_t%d); _t%d; })",
-               th2, dn2, th2, tp2, th2, ans);
+               th2, dn2, th2, tp2, th2, th2, ans);
     return 1;
   }
   /* String#[]= (and insert, clear, slice!) change the receiver's String in
      place through its handle; []= answers the right-hand object (the String
      rows of stage 7) */
-  if (recv >= 0 && (rt == TY_STRING || rt == TY_STRBUF) &&
+  if (recv >= 0 && (ty_is_string(rt)) &&
       emit_builtin_op_stage(c, id, recv, TY_STRING, name, 7, b)) return 1;
   /* poly `<<` in expression position: sp_poly_shl dispatches on the runtime tag
      (Integer#<< shift -> boxed int, Array#push append -> the array) and returns
      a poly either way, matching the statement-level path. */
   if (recv >= 0 && rt == TY_POLY && sp_streq(name, "<<") && argc == 1) {
-    buf_puts(b, "sp_poly_shl("); emit_expr(c, recv, b); buf_puts(b, ", ");
+    /* (a `<<` a subclass of String, Array or Hash defines: its method first;
+       a builtin-only call such as `super` into String#<< bypasses hooks) */
+    buf_puts(b, cplan_builtin_call(c, id) ? "sp_poly_shl_builtin("
+              : bsub_op_call(c, id, name) ? "sp_poly_bsub_op(\"<<\", sp_poly_shl, "
+                                          : "sp_poly_shl(");
+    emit_expr(c, recv, b); buf_puts(b, ", ");
     emit_boxed(c, argv[0], b); buf_puts(b, ")");
     c->args_in_call = recv;
     return 1;
@@ -1845,9 +1992,9 @@ int emit_call_operator_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, co
                   " if (_t%d.tag == SP_TAG_OBJ && sp_poly_is_array_kind(_t%d.cls_id) && sp_poly_frozen(_t%d)) sp_raise_frozen_array_v(_t%d); _t%d; })", t, t, name, t, t, t, t, t, t);
     return 1;
   }
-  /* unary bitwise complement: ~int -> (~x); ~poly -> coerce to int first */
+  /* unary ~: Integer bitwise complement, or boxed Integer/Bignum/Regexp#~ */
   if (sp_streq(name, "~") && recv >= 0 && argc == 0 && (rt == TY_INT || rt == TY_POLY)) {
-    if (rt == TY_POLY) { buf_puts(b, "(~sp_poly_recv_i(\"~\", "); emit_expr(c, recv, b); buf_puts(b, "))"); }
+    if (rt == TY_POLY) emit_poly_tilde_call(c, id, recv, b);
     /* an Integer that may be nil: nil has no `~` (NoMethodError), where the
        strict read raised the argument's TypeError (#7444) */
     else { buf_puts(b, "(~"); emit_scalar_operand_op(c, recv, "~", b); buf_puts(b, ")"); }
@@ -1865,10 +2012,9 @@ int emit_call_operator_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, co
      Integer arm views the call as bool and comes back here) */
   if (recv >= 0 && rt == TY_POLY && argc == 0 && repr_of(c, id).kind != RK_BOXED &&
       (sp_streq(name, "even?") || sp_streq(name, "odd?"))) {
-    int t = ++g_tmp;
-    buf_printf(b, "({ sp_int _t%d = sp_poly_recv_i(\"%s\", ", t, name); emit_expr(c, recv, b); buf_puts(b, "); ");
-    if (sp_streq(name, "even?")) buf_printf(b, "(_t%d %% 2 == 0); })", t);
-    else buf_printf(b, "(_t%d %% 2 != 0); })", t);
+    buf_printf(b, "sp_poly_parity_p(");
+    emit_expr(c, recv, b);
+    buf_printf(b, ", \"%s\", %d)", name, sp_streq(name, "odd?"));
     return 1;
   }
 
@@ -1890,9 +2036,26 @@ int emit_call_operator_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, co
     /* Ruby truthiness: only nil and false are falsy. `!x` negates the same
        per-type truthiness emit_cond uses -- a poly / nullable scalar / nullable
        pointer can be falsy, so the result is not unconditionally false. */
+    /* A yield's type is its first call site's block's, and another site's
+       block may answer another kind (nil at one, an Integer or false at the
+       next): the value is boxed by the site it runs at, and asked. */
+    int ry = nt_paren_single(c->nt, recv);
+    if (ry >= 0 && nt_kind(c->nt, ry) == NK_YieldNode && !ty_is_object(rt) &&
+        (g_poly_builtin_arm || !user_defines_or_reads(c, "!"))) {
+      buf_puts(b, "(!sp_poly_truthy("); emit_boxed(c, recv, b); buf_puts(b, "))");
+      return 1;
+    }
     if (rt == TY_BOOL) { buf_puts(b, "(!"); emit_expr(c, recv, b); buf_puts(b, ")"); }
-    else if (rt == TY_NIL) { buf_puts(b, "1"); }
-    else if (rt == TY_POLY) { buf_puts(b, "(!sp_poly_truthy("); emit_expr(c, recv, b); buf_puts(b, "))"); }
+    /* (nil is always falsy, but the receiver still runs: `!yield`,
+       `!puts(x)`) */
+    else if (rt == TY_NIL) {
+      if (nt_kind(c->nt, recv) == NK_NilNode) buf_puts(b, "1");
+      else { buf_puts(b, "(("); emit_expr_for_effect(c, recv, b); buf_puts(b, "), 1)"); }
+    }
+    else if (rt == TY_POLY) {
+      if (!g_poly_builtin_arm && user_defines_or_reads(c, "!")) return 0;
+      buf_puts(b, "(!sp_poly_truthy("); emit_expr(c, recv, b); buf_puts(b, "))");
+    }
     else if (oint_kind(rt)) { buf_puts(b, "(!"); emit_oint_truthy(c, recv, rt, b); buf_puts(b, ")"); }
     else if (rt == TY_CLASS) { buf_puts(b, "sp_class_nil_p("); emit_expr(c, recv, b); buf_puts(b, ")"); }
     /* a by-value object has no pointer to null-check and is never falsy (#2633) */
@@ -1916,15 +2079,17 @@ int emit_call_operator_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, co
     const ClassInfo *rci = &c->classes[ty_object_class(rt)];
     const char *cn = rci->c_name;
     /* a class whose == is not identity (its own, or a Struct's or a Data's
-       field-wise one): CRuby's rb_equal, the same object first, then == */
-    if (rci->is_struct || rci->is_data || call_target(c, id, ty_object_class(rt), "==", 0, NULL) >= 0) {
+       field-wise one): CRuby's rb_equal, the same object first, then ==;
+       and a boxed operand, which may be the object itself */
+    if (rci->is_struct || rci->is_data || call_target(c, id, ty_object_class(rt), "==", 0, NULL) >= 0 ||
+        repr_of(c, argv[0]).kind == RK_BOXED) {
       int ta = ++g_tmp, tb = ++g_tmp;
       buf_printf(b, "({ sp_RbVal _t%d = ", ta); emit_boxed(c, recv, b);
       buf_printf(b, "; SP_GC_ROOT_RBVAL(_t%d); sp_RbVal _t%d = ", ta, tb); emit_boxed(c, argv[0], b);
       buf_printf(b, "; SP_GC_ROOT_RBVAL(_t%d); sp_poly_rb_equal(_t%d, _t%d) ? sp_box_int(0) : sp_box_nil(); })",
                  tb, ta, tb);
     }
-    else if (comp_ntype(c, argv[0]) == rt) {
+    else if (repr_of(c, argv[0]).as_ty == rt) {
       int ta = ++g_tmp, tb = ++g_tmp;
       buf_printf(b, "({ sp_%s *_t%d = ", cn, ta); emit_expr(c, recv, b);
       buf_printf(b, "; sp_%s *_t%d = ", cn, tb); emit_expr(c, argv[0], b);
@@ -1938,10 +2103,12 @@ int emit_call_operator_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, co
     return 1;
   }
 
-  /* Numeric#fdiv on a boxed receiver: both operands as Floats, a Float out
-     (#3767). Ahead of the poly arithmetic below, whose ops all answer boxed. */
+  /* Numeric#fdiv on a boxed receiver when Complex cannot reach it: both
+     operands as Floats, a Float out (#3767). Ahead of the poly arithmetic
+     below, which answers boxed (and handles Complex#fdiv). */
   if (recv >= 0 && argc == 1 && rt == TY_POLY && sp_streq(name, "fdiv") &&
-      repr_of(c, id).as_ty == TY_FLOAT) {
+      repr_of(c, id).as_ty == TY_FLOAT &&
+      (!an_program_makes_complex(c, nt) || !cls_fact_may_hold_builtin(c, recv, CORE_COMPLEX))) {
     buf_puts(b, "sp_poly_fdiv("); emit_boxed(c, recv, b); buf_puts(b, ", ");
     emit_boxed(c, argv[0], b); buf_puts(b, ")");
     return 1;
@@ -1976,9 +2143,9 @@ int emit_call_operator_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, co
        unboxed argument), and routing it through the boxed dispatch instead
        would box the receiver, call the generic helper and unbox the result
        -- correct, and three operations worse, on a path that was fine. */
-    else if (rt != TY_INT && rt != TY_FLOAT && rt != TY_BIGINT && !user_defines_or_reads(c, name)) {
+    else if (!ty_is_numeric(rt) && !user_defines_or_reads(c, name)) {
       if (sp_streq(name, "quo")) pfn = "sp_poly_quo";
-      else if (sp_streq(name, "fdiv")) pfn = "sp_poly_fdiv";
+      else if (sp_streq(name, "fdiv")) pfn = "sp_poly_fdiv_v";
       else if (sp_streq(name, "div")) pfn = "sp_poly_div_m";
       else if (sp_streq(name, "divmod")) pfn = "sp_poly_divmod";
       else if (sp_streq(name, "modulo")) pfn = "sp_poly_modulo";
@@ -2013,12 +2180,22 @@ int emit_call_operator_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, co
           if (kmi >= 0 && ml.def_class == k) ucall_observe(c, id, kmi, k, 1);
         }
       Buf pcall; memset(&pcall, 0, sizeof pcall);
-      if (subtree_may_allocate(c, argv[0])) {
+      /* (an operator a subclass of String, Array or Hash defines: its
+         method first, sp_poly_bsub_op) */
+      char bfn[96];
+      if (is_bsub_arith_op(name) && bsub_op_call(c, id, name)) {
+        snprintf(bfn, sizeof bfn, "sp_poly_bsub_op(\"%s\", %s, ", name, pfn);
+        bfn[sizeof bfn - 1] = 0;
+      }
+      else snprintf(bfn, sizeof bfn, "%s(", pfn);
+      /* (and so does boxing a Rational, Complex, Range, or struct read into a new
+         cell: `half(3) * b`, with b a Rational, box_copies_struct / repr_box_allocates) */
+      if (subtree_may_allocate(c, argv[0]) || box_copies_struct(c, argv[0]) || repr_box_allocates(c, repr_of(c, argv[0]))) {
         int th = hold_operand_pre(c, recv, TY_POLY, 1, ++g_tmp, 1);
-        buf_printf(&pcall, "%s(_t%d, ", pfn, th); emit_boxed(c, argv[0], &pcall); buf_puts(&pcall, ")");
+        buf_printf(&pcall, "%s_t%d, ", bfn, th); emit_boxed(c, argv[0], &pcall); buf_puts(&pcall, ")");
       }
       else {
-        buf_printf(&pcall, "%s(", pfn); emit_boxed(c, recv, &pcall);
+        buf_puts(&pcall, bfn); emit_boxed(c, recv, &pcall);
         buf_puts(&pcall, ", "); emit_boxed(c, argv[0], &pcall); buf_puts(&pcall, ")");
       }
       if (ty_is_object(pres)) emit_unbox_text(c, pres, pcall.p ? pcall.p : "sp_box_nil()", b);
@@ -2030,15 +2207,19 @@ int emit_call_operator_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, co
          scalar belongs. The operators above never needed this: they are
          typed poly wherever they reach here. */
       else if (sp_streq(name, "div") || sp_streq(name, "divmod") ||
-               sp_streq(name, "modulo") || sp_streq(name, "remainder")) {
-        const char *unbox = pres == TY_INT ? "sp_poly_to_i("
-                          : pres == TY_FLOAT ? "sp_poly_to_f("
-                          : pres == TY_POLY_ARRAY ? "sp_poly_to_poly_array("
-                          : NULL;
-        if (unbox) {
-          buf_puts(b, unbox); buf_puts(b, pcall.p ? pcall.p : "sp_box_nil()"); buf_puts(b, ")");
+               sp_streq(name, "modulo") || sp_streq(name, "remainder") ||
+               sp_streq(name, "fdiv")) {
+        if (pres == TY_COMPLEX) emit_unbox_text(c, pres, pcall.p ? pcall.p : "sp_box_nil()", b);
+        else {
+          const char *unbox = pres == TY_INT ? "sp_poly_to_i("
+                            : pres == TY_FLOAT ? "sp_poly_to_f("
+                            : pres == TY_POLY_ARRAY ? "sp_poly_to_poly_array("
+                            : NULL;
+          if (unbox) {
+            buf_puts(b, unbox); buf_puts(b, pcall.p ? pcall.p : "sp_box_nil()"); buf_puts(b, ")");
+          }
+          else buf_puts(b, pcall.p ? pcall.p : "sp_box_nil()");
         }
-        else buf_puts(b, pcall.p ? pcall.p : "sp_box_nil()");
       }
       else buf_puts(b, pcall.p ? pcall.p : "sp_box_nil()");
       free(pcall.p);

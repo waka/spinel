@@ -4,7 +4,6 @@
 #include "holder.h"
 #include "codegen_internal.h"
 #include "analyze_internal.h"
-#include "share.h"
 
 HolderKind holder_kind_of(NodeKind k) {
   switch (k) {
@@ -101,13 +100,23 @@ int const_path_on_class_value(const Compiler *c, int id, TyKind prt) {
   if (nt_kind(nt, id) != NK_ConstantPathNode || !const_key_at(mc, id)) return 0;
   int par = nt_ref(nt, id, "parent");
   NodeKind pk = par >= 0 ? nt_kind(nt, par) : NK_NONE;
-  if (par < 0 || ((pk == NK_ConstantReadNode || pk == NK_ConstantPathNode) &&
+  if (par < 0 || ((nt_is_const_ref_kind(pk)) &&
                   !(pk == NK_ConstantReadNode && an_const_read_is_value(mc, par)))) return 0;
   return (prt == TY_CLASS || prt == TY_POLY) && !const_leaf_bound(mc, id);
 }
 
 int holder_of_node(const Compiler *c, int node, HolderRef *out) {
   return holder_of_node_in(c, node, holder_cbody(c, node), out);
+}
+int cvar_holder_unset(const Compiler *c, const HolderRef *h) {
+  return h->kind == HK_CVAR && h->idx < 0 && !c->cvar_set_unplaced;
+}
+int cvar_read_raises(const Compiler *c, int node) {
+  NodeKind k = node >= 0 ? nt_kind(c->nt, node) : NK_NONE;
+  HolderRef h;
+  return (k == NK_ClassVariableReadNode || k == NK_ClassVariableOperatorWriteNode ||
+          k == NK_ClassVariableAndWriteNode) &&
+         holder_of_node(c, node, &h) && cvar_holder_unset(c, &h);
 }
 /* The holder alone, its representation left zero: for a caller that wants
    the slot and not how it is stored (the alias widening asks it of every
@@ -123,7 +132,7 @@ int holder_of_node_slot(const Compiler *c, int node, HolderRef *out) {
 int holder_ivar_side(const Compiler *c, int node, int *cid) {
   Compiler *mc = (Compiler *)c;
   *cid = -1;
-  /* (--share-strings: an ivar in an instance_eval/exec splice is the
+  /* (an ivar in an instance_eval/exec splice is the
      rebound receiver's, whatever scope the block sits in: `K.new(s)
      .instance_exec { @name }` read the surrounding scope's slot facts for
      K's @name) */
@@ -275,7 +284,7 @@ int holder_slot_buf(Compiler *c, const HolderRef *h, Buf *b) {
 
 int holder_static_handle_buf(Compiler *c, int node, Buf *b) {
   HolderRef h;
-  if (!holder_static_node(nt_kind(c->nt, node)) || !holder_of_node(c, node, &h) || (!h.r.share && !(c->n_cext_extensions && h.r.handle)))
+  if (!holder_static_node(nt_kind(c->nt, node)) || !holder_of_node(c, node, &h) || !h.r.handle)
     return 0;
   return holder_slot_buf(c, &h, b);
 }

@@ -167,10 +167,22 @@ void rb_raise(VALUE klass, const char *fmt, ...) {
     SP_GC_ROOT_STR(message);
     rb_exc_raise(new_exception(name, message));
 }
+/* without CRuby's "file:line: " prefix: the Ruby frame that called the extension is not known here */
+void rb_warn(const char *fmt, ...) {
+    va_list args; va_start(args, fmt);
+    const char *message = format(fmt, args); va_end(args);
+    fprintf(stderr, "warning: %s\n", message);
+}
+void rb_warning(const char *fmt, ...) { (void)fmt; }
+void rb_error_arity(int argc, int min, int max) {
+    if (min == max) rb_raise(rb_eArgError, "wrong number of arguments (given %d, expected %d)", argc, min);
+    if (max == UNLIMITED_ARGUMENTS) rb_raise(rb_eArgError, "wrong number of arguments (given %d, expected %d+)", argc, min);
+    rb_raise(rb_eArgError, "wrong number of arguments (given %d, expected %d..%d)", argc, min, max);
+}
 void rb_exc_raise(VALUE value) {
     sp_Exception *e = exception(value);
     sp_cext_set_errinfo(value);
-    sp_fiber_reraise(e->cls_name, sp_exc_message(e), e);
+    sp_fiber_reraise(e->cls_name, sp_exc_raise_msg(e), e);
     abort();
 }
 VALUE rb_errinfo(void) { return errinfo; }

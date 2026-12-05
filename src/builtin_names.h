@@ -20,6 +20,7 @@ int is_class_ivar_accessor_name(const char *n);   /* __spinel_civget_x and its k
 int is_call_alias(const char *n);     /* call () []: a Proc/Method's invocation */
 int is_method_invoke(const char *n);  /* call () [] ===: Method invocation */
 int is_bind_call(const char *n);  /* bind_call: an UnboundMethod bound and called in one */
+int is_bind_name(const char *n);  /* bind: an UnboundMethod's Method bound to its argument */
 int is_kind_query(const char *n);     /* is_a? kind_of? instance_of? */
 int is_instance_of_query(const char *n);   /* instance_of? */
 int is_case_eq(const char *n);        /* === */
@@ -37,7 +38,10 @@ int is_inspect_name(const char *n);       /* inspect */
 int is_object_class_name(const char *n);   /* Object alone: the top level's constants */
 int is_object_root(const char *n);    /* Object Kernel BasicObject: the classes every object has */
 int is_send_family(const char *n);    /* send __send__ public_send */
+extern const char *const send_family_names[];   /* the names is_send_family answers, NULL-terminated */
 int is_public_send(const char *n);    /* public_send, which enforces visibility */
+extern const char *const dyn_ivar_set_names[]; /* send __send__ public_send instance_variable_set: may set an ivar by a name they are handed, NULL-terminated */
+int is_dyn_ivar_set_name(const char *n); /* a name in dyn_ivar_set_names */
 int builtin_name_takes_keywords(const char *n);   /* a builtin of the name takes keywords in CRuby (clone, round, lines ...) */
 /* Does a CRuby fact of a method of `feature` hold for this program: a core
    method's (feature NULL) always, a library's (io/console) where the
@@ -71,6 +75,7 @@ int is_method_name_reflection(const char *n); /* send family, method public_meth
 int is_code_eval_name(const char *n);  /* eval class_eval module_eval instance_eval: given its code as a String */
 int is_symbol_conversion(const char *n); /* to_sym intern: a Symbol made of a value */
 int is_builtin_helper_name(const char *n); /* __x but not __x__: a builtins/ file's own helper */
+int is_compiler_call_name(const char *n);  /* a desugar's own call: a helper's name or ORPHANED_CALL_NAME */
 int is_opaque_reaching_call(const char *n); /* send family, call, new, lambda/proc, freeze, eval, instance_/class_/module_*, *method* */
 int is_async_code_entry(const char *recv, const char *n); /* Thread.new/start/fork, Fiber.new, trap, Signal.trap */
 int is_at_exit_name(const char *n);   /* at_exit: its block runs once the load phase is over, when the program exits */
@@ -98,6 +103,7 @@ int is_each_walk(const char *n);      /* each each_entry reverse_each */
 int is_index_query(const char *n);    /* find_index index rindex */
 int is_itself_name(const char *n);    /* itself */
 int is_each_char_name(const char *n);  /* each_char */
+int adjacent_run_mode(const char *n);  /* 1 splits on false, 2 on true */
 int is_self_copy(const char *n);      /* freeze dup clone itself: the receiver, or a copy of it */
 int is_step_call(const char *n);       /* step: Numeric#step and Range#step */
 int is_int_step(const char *n);       /* times upto downto: Integer's counting iterators */
@@ -105,14 +111,12 @@ int is_equality_name(const char *n);  /* equal? eql? == */
 int is_bits_query(const char *n);     /* allbits? anybits? nobits? */
 int is_count_alias(const char *n);    /* length size count */
 int is_class_eval_family(const char *n);  /* class_eval module_eval class_exec module_exec */
+int is_class_exec_name(const char *n);    /* class_exec module_exec */
 int is_class_eval_text_name(const char *n);  /* class_eval module_eval: run a String as the body's code */
 int is_eval_frame_reader(const char *n);  /* eval and exec forms, binding, __dir__: read an eval's frame */
 int is_eval_exec_family(const char *n);   /* class/module/instance eval and exec */
 int is_key_query(const char *n);      /* key? has_key? include? member?: Hash/ENV membership aliases */
-int is_hash_key_lookup(const char *n); /* [] fetch delete and is_key_query: a Hash call that only compares its key */
 int is_receiver_conversion(const char *n); /* to_s to_str itself: conversions a String answers with itself */
-int is_string_conversion(const char *n);   /* to_s to_str +@: conversions that turn a nil receiver into a String */
-int is_string_self_answer(const char *n);   /* to_s to_str itself +@: names a String answers itself to */
 int is_rebinding_reach_call(const char *n); /* call () send instance_variable_set instance_eval yield...: code the walk cannot see */
 int is_to_s_name(const char *n);
 int is_message_name(const char *n);
@@ -138,6 +142,17 @@ int is_str_string_yield(const char *n); /* each_char each_line upto chars lines 
 int is_unpack_name(const char *n); /* unpack: a String decoded into values, which a block takes one by one */
 int is_catch_name(const char *n); /* catch: a tagged non-local jump target */
 int is_throw_name(const char *n); /* throw: a tagged non-local jump */
+int is_exit_name(const char *n); /* exit exit!: ends the program, by a SystemExit or at once */
+int is_abort_name(const char *n); /* abort: ends the program with a message, by a SystemExit */
+int is_fork_name(const char *n); /* fork: a child process */
+int is_sleep_name(const char *n); /* sleep: Kernel's pause, a Kernel module function */
+int is_select_name(const char *n); /* select: Kernel's private IO.select */
+int is_warn_name(const char *n); /* warn: a message to $stderr */
+int is_caller_name(const char *n); /* caller: the call stack as Strings */
+int is_caller_locations_name(const char *n); /* caller_locations: the call stack as locations */
+int is_system_name(const char *n); /* system: a command in a subshell */
+int is_trap_name(const char *n); /* trap: a signal handler */
+int is_kernel_conversion_name(const char *n); /* Integer Float String Array Hash Rational Complex: Kernel's conversion functions */
 int is_diverging_call(const char *n); /* raise fail throw exit exit! abort: a Kernel call that never returns */
 int is_block_loop_method(const char *n); /* times each upto downto step loop each_with_index: a block run an unbounded number of times */
 int is_block_value_dropped_iter(const char *n); /* the above, each_entry reverse_each each_slice each_cons each_char each_line each_byte each_codepoint each_key each_value each_pair each_with_object: a builtin iterator that answers its receiver, a memo or nil, never its block's value */
@@ -145,9 +160,13 @@ int is_block_value_dropped_iter(const char *n); /* the above, each_entry reverse
 int is_each_window(const char *n); /* each_cons each_slice: consecutive or disjoint element windows */
 int is_sum_name(const char *n);
 int is_reduce_alias(const char *n); /* inject reduce: Enumerable reduction aliases */
+/* priority stop? wakeup run (no argument), name= report_on_exception= abort_on_exception= priority= (one):
+   the Thread methods a boxed receiver calls through sp_poly_thread_*, the helper's name or NULL */
+const char *boxed_thread_method_fn(const char *n, int argc);
 int is_minmax_query(const char *n); /* min max: extrema queries */
 int is_minmax_pair(const char *n); /* minmax: both extrema in one answer */
 int is_endpoint_query(const char *n); /* first last: collection or Range endpoints */
+int is_endpoint_first(const char *n); /* first: the endpoint at the front (element 0) */
 int is_map_alias(const char *n); /* map collect: Enumerable transformation aliases */
 int is_instance_eval_family(const char *n); /* instance_eval instance_exec */
 int is_reflective_access(const char *n); /* instance_variable_get/set, class_variable_get/set, const_get/set, remove_* */
@@ -162,11 +181,12 @@ int is_text_conversion(const char *n); /* inspect to_s */
 int is_slice_alias(const char *n); /* [] slice */
 int is_seq_index_call(const char *n); /* [] []= slice slice! byteslice: an Array or String index */
 int is_shift_op(const char *n); /* << >> */
-int is_copy_alias(const char *n); /* clone dup */
 int is_hash_merge_bang(const char *n); /* merge! update */
 int is_membership_alias(const char *n); /* include? member? */
+int is_each_gen_reader(const char *n);  /* each_slice each_cons each_with_index find_index */
 int is_eql_or_equal(const char *n); /* eql? equal? */
 int is_equal_name(const char *n);   /* equal? */
+int is_eqeq_name(const char *n);    /* == */
 int is_substitution(const char *n); /* gsub sub */
 int is_substitution_bang(const char *n); /* gsub! sub! */
 int is_str_reassign_mutator(const char *n); /* prepend << concat replace delete_prefix! delete_suffix! */
@@ -211,6 +231,7 @@ int is_rindex_name(const char *n);  /* rindex */
 int is_modulo_alias(const char *n); /* % modulo */
 int is_append_concat(const char *n); /* << concat */
 int is_socket_address(const char *n); /* addr peeraddr */
+int is_socket_send_argc(int argc); /* send(mesg, flags[, dest_sockaddr | host, port]) */
 int is_attr_writer_family(const char *n); /* attr_accessor attr_writer */
 int is_take_drop(const char *n); /* drop take */
 int is_byte_codepoint_each(const char *n); /* each_byte each_codepoint */
@@ -224,6 +245,7 @@ int is_marshal_dump(const char *recv, const char *meth); /* Marshal.dump */
 int is_marshal_load(const char *recv, const char *meth); /* Marshal.load */
 int is_object_loader(const char *recv, const char *meth, int argc); /* Marshal.load/restore, YAML/Psych.load family, JSON.load, JSON.parse with options, ObjectSpace._id2ref */
 int is_method_bind_name(const char *n); /* bind bind_call */
+int is_source_location_name(const char *n); /* source_location */
 int is_timeout_call(const char *recv, const char *meth); /* Timeout.timeout(sec, klass) */
 int is_exception_ctor_name(const char *n); /* exception */
 int class_object_universal_method(const char *n); /* Class's public instance methods beyond Object's: new superclass ancestors attr ... */
@@ -262,6 +284,8 @@ int is_range_end_reader(const char *n); /* end last */
 int is_raise_alias(const char *n); /* fail raise */
 int is_unary_plus(const char *n); /* +@ */
 int is_loop_name(const char *n); /* loop */
+int is_kernel_open_name(const char *n); /* open */
+int is_kernel_eval_name(const char *n); /* eval */
 int is_first_or_take(const char *n); /* first take */
 int is_lazy_force(const char *n); /* force to_a */
 int is_lazy_first(const char *n); /* first */
@@ -282,6 +306,8 @@ int is_io_syswrite(const char *n);
 int is_io_write(const char *n); /* syswrite write */
 int is_to_integer(const char *n); /* to_i to_int */
 int is_match_operator(const char *n); /* !~ =~ */
+int is_identifier_method_name(const char *n); /* a method name written as an identifier: no setter, operator or `[]` */
+int is_binary_operator(const char *n); /* == != eql? equal? === =~ <=> < <= > >= + - * / % ** << >> & | ^ */
 int is_object_receiver_handoff(const char *n); /* to_enum enum_for instance_eval instance_exec method public_method */
 int is_div_or_mod(const char *n); /* % / */
 int is_div_or_modulo(const char *n); /* div modulo: the named floored quotient and remainder */
@@ -343,19 +369,28 @@ int is_mixin_call(const char *n); /* include extend prepend */
    inspect === == ... respond_to? attr_* visibility. Not include, extend,
    prepend, private_constant, private_class_method and public_class_method:
    those answer their receiver. */
-int is_class_compare(const char *n);  /* == != equal? eql? */
+int is_class_compare(const char *n);         /* == != equal? eql? */
+int is_eq_or_eqq_name(const char *n);        /* == != === eql? equal? */
+int is_print_display_name(const char *n);    /* p pp print puts */
+int is_socket_class_name(const char *n);     /* Socket TCPServer TCPSocket UDPSocket UNIXServer UNIXSocket */
+int is_time_ctor_name(const char *n);        /* at gm local mktime now utc */
+int is_exc_receiver_kw_class(const char *n); /* FrozenError KeyError NameError NoMethodError */
+int is_send_or_method(const char *n);        /* send __send__ public_send method */
 int is_class_plain_query(const char *n);
 int is_class_self_answer(const char *n); /* include extend prepend private_class_method public_class_method private_constant public_constant remove_method undef_method: answer their receiver */
 int is_self_rebinding_call(const char *n); /* instance_/class_/module_ eval and exec, define_singleton_method */
 int is_block_self_call(const char *recv, const char *n); /* those, define_method, a class builder: the block's self is another object */
 int is_class_relatives_query(const char *n); /* ancestors superclass subclasses descendants included_modules */
+int is_ancestry_list_name(const char *n);     /* ancestors included_modules: the lists a class's mixins are in */
 int is_class_query(const char *n); /* class */
 int is_method_owner_query(const char *n); /* owner */
 int is_instance_method_name(const char *n); /* instance_method public_instance_method */
+int is_method_relocating_call(const char *n); /* alias_method remove_method instance_method public_instance_method */
 int is_public_method_lookup(const char *n); /* public_instance_method public_method */
 int is_method_object_maker(const char *n); /* method public_method singleton_method instance_method public_instance_method */
 int is_bound_method_maker(const char *n);  /* method public_method: a Method of the receiver's own method */
 int is_super_method_name(const char *n);   /* super_method: the Method one step up its owner's chain */
+int is_unbind_name(const char *n);         /* unbind: the UnboundMethod of a Method */
 /* const_get const_source_location nesting attached_object each_object eval binding */
 int is_constant_or_object_reflection(const char *n);
 /* is_constant_or_object_reflection, constants, __const_get__ __const_defined__: a call that reaches a
@@ -375,11 +410,14 @@ int is_method_missing_name(const char *n); /* method_missing respond_to_missing?
 extern const char METHOD_MISSING_NAME[];   /* "method_missing", the name a lookup of that method asks */
 int is_method_missing_method(const char *n);   /* method_missing itself, not respond_to_missing? (is_method_missing_name) */
 extern const char RESPOND_TO_MISSING_NAME[];   /* "respond_to_missing?", what a Method capture asks of a name it finds no method by */
+int is_respond_to_missing_method(const char *n);   /* respond_to_missing? itself */
 int definition_form_hooks(const char *form, int sg, const char **out); /* the hooks a definition form fires: included and append_features for include, method_added for attr_accessor, ... (up to 2) */
 int is_const_missing_name(const char *n); /* const_missing */
 int is_const_table_def_name(const char *n); /* __const_get__ __const_defined__ */
 int is_string_position_mutator(const char *n); /* []= clear insert setbyte slice! */
 int is_array_push_family(const char *n); /* << append prepend push unshift */
+int is_array_row_read(const char *n);  /* [] first last fetch each each_with_index size length empty? inspect to_s: an Array read that adds no element */
+int array_answers_receiver_name(const char *n); /* << push concat sort! map! tap itself to_a to_ary ...: an Array method that answers its receiver itself */
 
 int is_io_class_name(const char *n); /* File IO */
 int is_immediate_class_name(const char *n); /* FalseClass NilClass TrueClass */
@@ -400,14 +438,18 @@ enum {
 #define X(k, n, id, flags) CORE_##k,
   SP_BUILTIN_CLASSES(X)
 #undef X
-  CORE_STRINGIO, CORE_SET, CORE_CLASS_REOPEN, CORE_FILETEST, CORE_ERRNO, CORE_WARNING,
+  CORE_STRINGIO, CORE_SET, CORE_CLASS_REOPEN,
   CORE_N
 };
 /* CORE_* for any builtin row or non-row slot above, -1 for any other name. */
 int builtin_core_class_slot(const char *n);
 int core_of_type(TyKind t);
 int builtin_core_is_a(int k, int anc);   /* CORE_k is CORE_anc or has it among its ancestors in CRuby's tables; 1 for a class the tables lack */
+int builtin_core_parent(int core);       /* direct builtin superclass CORE_* slot, or -1 (modules, BasicObject) */
+int builtin_core_enclosing(int core);    /* enclosing builtin namespace CORE_* slot (e.g. Enumerator::Lazy -> Enumerator), or -1 */
+int builtin_core_is_module(int core);    /* 1 if CORE_* is a builtin module (Kernel, Enumerable, Comparable, ...), else 0 */
 int is_runtime_gvar_name(const char *n);   /* a global the runtime sets (stdout, PROGRAM_NAME, ...), by its name without the $ */
+int is_numbered_param_name(const char *n);   /* `_1`..`_9`, the names a block's numbered parameters are written with */
 int is_runtime_const_name(const char *n);   /* a constant the runtime defines that is no class (STDERR, ARGV, ENV, RUBY_VERSION) */
 int core_reopen_calls_proc_form(int core);   /* a reopened builtin's yielding method goes through its proc form */
 const char *core_class_name(int k);
@@ -424,7 +466,6 @@ int is_queue_class_name(const char *n); /* Queue SizedQueue */
 int is_thread_class_name(const char *n); /* Queue SizedQueue Mutex ConditionVariable */
 int is_thread_const_name(const char *n); /* Thread */
 int is_threading_name(const char *n); /* Thread Monitor and is_thread_class_name's */
-int is_array_or_object_class(const char *n); /* Array Object */
 int is_array_hash_or_object_class(const char *n); /* Array Hash Object */
 
 int is_integer_class_name(const char *n); /* Fixnum Integer */
@@ -432,11 +473,9 @@ int is_rational_class_name(const char *n); /* Rational */
 
 int is_ivar_access(const char *n);   /* instance_variable_get instance_variable_set */
 int is_plus_op(const char *n);       /* +: the operator `+=` writes through */
-int is_ivar_set(const char *n);      /* instance_variable_set */
 
 int is_string_append_or_prepend(const char *n); /* << concat prepend */
 
-int is_string_append(const char *n); /* << concat: appends answering the receiver */
 int is_string_byte_mutator(const char *n); /* bytesplice append_as_bytes: byte-level mutators answering the receiver */
 int is_replace_name(const char *n); /* replace: a String's, Array's or Hash's contents swapped for another's, which ignores a block */
 
@@ -447,6 +486,9 @@ int is_string_read_only_method(const char *name);
 int str_mutator_str_args(const char *n, int argc, int *int_ok); /* the arguments a String mutator takes as Strings */
 
 int builtin_answers_ahead_of(const char *cls, const char *m, const char *root); /* an ancestor of cls ahead of root (NULL: any) owns instance method m, or undefines it (CRuby's tables) */
+int builtin_some_class_answers_ahead_of(const char *m, const char *root); /* builtin_answers_ahead_of for some class of CRuby's tables the program has */
+int builtin_answering_classes_under(const char *m, const char *root, const char *base); /* some class does, and every one that does is base or below it */
+int builtin_answers_first_ahead_of(const char *cls, const char *m, const char *root); /* ...and no superclass with a class row does: the topmost row of a subtree that does */
 const char *builtin_super_owner(const char *root, const char *m, int after_root);   /* the table name of the ancestor of root that a super's method m reaches, NULL for none */
 /* What an owner is, for the readers that ask: Kernel (the default inspect and to_s of a plain class), Struct or Data (the default
    #<struct ...> text), any other builtin. */
@@ -521,13 +563,10 @@ int array_unseen_add_kind(const char *n);
 
 int is_scan_name(const char *n); /* scan: a String's match iterator */
 int is_insert_name(const char *n); /* insert */
-int is_arguments_node_type(const char *t); /* ArgumentsNode */
-int is_when_node_type(const char *t);      /* WhenNode */
 int is_clear_name(const char *n); /* clear */
 int is_enumerator_with(const char *n); /* with_index with_object: an enumerator link */
-int is_lazy_name(const char *n);       /* lazy */
 int is_lazy_chain_name(const char *n);   /* a Lazy's call that answers a Lazy: map, select, take, ... */
-int is_lazy_forcing_name(const char *n, int block); /* a Lazy's call that forces it: first, to_a, each { }, ... */
+int is_lazy_forcing_name(const char *n, int block, int argc); /* a Lazy's call that forces it: first, to_a, find_index(v), each { }, ... */
 int is_concat_name(const char *n);     /* concat */
 int is_array_constructor(const char *recv, const char *meth); /* Array.new */
 int is_pow_name(const char *n); /* pow: Integer power, with an optional modulus */
@@ -540,13 +579,15 @@ int is_proc_new(const char *recv, const char *meth); /* Proc.new */
 int is_method_ref_name(const char *n);   /* method: Kernel#method */
 int is_method_handoff_name(const char *n); /* is_method_name_reflection less the define and ask names */
 int is_method_object_name(const char *n); /* method public_method instance_method: a Method of the name handed */
+int is_method_reader_name(const char *n); /* name arity owner parameters source_location inspect to_s == hash receiver class: reads a Method, runs it not */
 int is_marshal_const(const char *n);     /* Marshal, whose load makes objects with any ivars */
 int is_env_const(const char *n);         /* ENV */
 int is_argv_const(const char *n);        /* ARGV */
 int is_engine_string_const(const char *n); /* RUBY_DESCRIPTION RUBY_VERSION ...: a frozen String */
-int is_file_string_const(const char *n); /* File::SEPARATOR PATH_SEPARATOR NULL */
+int is_to_proc_name(const char *n); /* to_proc */
 int is_proc_conversion_name(const char *n); /* to_proc curry: makes a proc */
 int is_aref_name(const char *n);         /* []: an element read */
+int is_fetch_name(const char *n);        /* fetch: an element read with a fallback */
 int is_shovel_name(const char *n);       /* <<: an append, a chain's link */
 
 const char *dir_surface_alias(const char *n, int blockless_iter);
@@ -555,16 +596,45 @@ int is_dir_blockless_iter(const char *n);  /* foreach each_child: an Enumerator 
 int is_kernel_module_name(const char *n);
 int is_frame_reading_function(const char *n);   /* __method__ __callee__ __dir__ binding block_given? caller caller_locations local_variables: Kernel functions that read the calling frame */
 int builtin_method_takes_keywords(const char *owner, const char *m);   /* CRuby's parameters of owner's instance method m (BAP) list a keyword or a keyword rest */
+int builtin_method_hands_keywords(const char *owner, const char *m);   /* ...or m is a send, which hands the method it names the keywords it was given */
+/* CRuby's parameters of owner's instance method m (BAP) are required ones and a rest alone: their counts (*rest 0 or 1);
+   0 where the facts have no row for it, or list an optional, a keyword or a block parameter. A rest may stand for
+   optionals of a method whose counts are bounded (`respond_to?(name, all = false)`): a super of it switches on the
+   count the run gives, and the builtin raises its own ArgumentError */
+int builtin_method_plain_params(const char *owner, const char *m, int *req, int *rest);
 int is_kernel_module_function(const char *n);
 /* ...and one that never consults self (not `binding`). */
 int kernel_function_ignores_self(const char *n);
 int builtin_object_method_known(const char *m);   /* one of Object's own methods every object answers */
+int object_method_reads_block(const char *n);   /* one of Object's public methods that reads its block: tap then yield_self instance_eval instance_exec define_singleton_method send __send__ public_send to_enum enum_for */
+/* One of Object's public methods whose call on a program object's self the call layer does not answer as CRuby does
+   yet: extend and define_singleton_method (an object gets methods of its own only at a call site whose receiver and
+   module the compiler sees), method and public_method (a Method of a builtin's method), !~ (no route). */
+int object_self_call_unanswered(const char *n);
+/* The answer the super emission (emit_super_value) gives a `super` from a program class into BasicObject's, Object's or
+   Kernel's method n itself, rather than the builtin's own call the lowering of builtin supers makes: the default text
+   (to_s inspect), the method table's (respond_to?), the object frozen (freeze), its class against the argument (is_a?
+   kind_of?, instance_of?), the same object (== equal?; eql?, Kernel's), false (!; nil?, Kernel's), the frozen bit
+   (frozen?), the object (itself). OSA_NONE for any other name. */
+typedef enum {
+  OSA_NONE, OSA_TEXT, OSA_RESPOND_TO, OSA_FREEZE, OSA_IS_A, OSA_INSTANCE_OF, OSA_SAME, OSA_KERNEL_SAME, OSA_FALSE,
+  OSA_KERNEL_FALSE, OSA_FROZEN, OSA_SELF
+} ObjectSuperArm;
+ObjectSuperArm object_super_arm(const char *n);
+/* The same of a `super` in a class method: Class#subclasses, Class#superclass, Module#ancestors, Module#include?.
+   CSA_NONE for any other name. */
+typedef enum { CSA_NONE, CSA_SUBCLASSES, CSA_SUPERCLASS, CSA_ANCESTORS, CSA_INCLUDE_P } ClassSuperArm;
+ClassSuperArm class_super_arm(const char *n);
+int is_backtick_name(const char *n);   /* ` (Kernel#`) */
+int is_with_name(const char *n);   /* with (Data#with) */
 int builtin_module_method_known(const char *m);   /* one of Module's own methods a class answers, and no object's */
 int kernel_private_method(const char *name);   /* one of the methods Kernel defines private */
+const char *kernel_private_method_at(int i);   /* ...the i-th of them, NULL past the last */
 int is_object_method_name(const char *nm);   /* one of Object's public or private instance methods, Kernel's private ones too */
 const char *builtin_method_owner(const char *cls, const char *m);   /* the class or module defining builtin cls's m */
 const char *builtin_bool_method_owner(const char *cls, const char *m);   /* ...a true's or false's m, of class cls when known; NULL where it is not known */
 const char *builtin_function_owner(const char *m);   /* the module defining the function a receiverless method(:m) binds */
+extern const char INITIALIZE_NAME[];   /* "initialize" */
 extern const char RESPOND_TO_NAME[];   /* "respond_to?", the name a lookup of the calls that ask presence goes by */
 int is_respond_to_name(const char *n); /* respond_to?: does the receiver itself answer a name */
 extern const char *const struct_names[];   /* the names a Struct's instance answers from Struct (not a Data's), NULL-terminated */
@@ -573,6 +643,7 @@ int is_struct_core_name(const char *n, int kind);   /* a name a Struct (kind 1) 
 int is_method_presence_query(const char *n); /* 1: respond_to? *method_defined? (public_)instance_method (public_)method; 2: (public_)instance_methods (public_)methods, answered for the whole program; 3: private_/protected_instance_methods, private_/protected_methods, singleton_methods, answered by the receiver's chain */
 int is_instance_method_list(const char *n); /* (public_|private_|protected_)instance_methods */
 int method_list_vis_mask(const char *n); /* the visibilities a method list shows, 1 << SP_VIS_* each: public and protected for instance_methods, methods, singleton_methods; the prefixed forms one; 0 for no list */
+int is_chain_method_list(const char *n); /* methods, public_methods and the instance-method lists: lists of a chain's methods (not singleton_methods) */
 int is_instance_method_table_read(const char *n); /* is_instance_method_list names, instance_method */
 int is_class_value_reflection(const char *n); /* a listing, const_defined?, class_variable_get/set/defined?: from the receiver's class */
 extern const char SINGLETON_METHODS_NAME[];   /* "singleton_methods", the name a lookup of the class-side lists goes by */
@@ -582,6 +653,7 @@ int is_singleton_method_list(const char *n); /* singleton_methods */
 int builtin_every_object_answers(const char *m, int cmeth); /* Object's own, Kernel's, Object's; with cmeth Module's too */
 int builtin_class_id_answers(int id, const char *m, int cmeth); /* the builtin class of cls_id id, or one above it, has m (cmeth: a class method) */
 int core_class_value_answers(const char *cls, const char *m); /* CRuby's core class or module cls (or "Class#"/"Module#": every one) answers m as a value */
+int core_class_value_name_any(const char *m); /* some core class or module answers m as a value */
 /* One builtin class or module's row of CRuby's own method tables
    (builtin_method_tables.inc, generated): its own instance method names
    (public, private, protected), its own singleton method names and its
@@ -617,6 +689,10 @@ char *builtin_method_class_canon_map(const char *name, int (*skip)(void *, const
    where none holds it there, or an undefine ends the lookup first
    (Rational.allocate). */
 const char *builtin_singleton_owner(const char *cls, const char *name);
+/* Does builtin class cls (or a superclass) undefine class method `name`
+   ahead of Class's instance methods (Integer.new, Rational.allocate), so a
+   class object of it does not answer the Class method of the name? */
+int builtin_singleton_undefines(const char *cls, const char *name);
 /* Does a builtin answer `name` on a self of the kind: main (Kernel's,
    Object's and main's own methods), a module (also Module's) or a class
    (also Class's)? */
@@ -631,7 +707,11 @@ int is_builtin_module_const_name(const char *n);
 int is_untabled_native_class_name(const char *n);
 
 int is_define_method_name(const char *n); /* define_method */
+extern const char EXTEND_NAME[];   /* "extend", the name a lookup of an object's mixin asks */
 extern const char DEFINE_METHOD_NAME[];   /* "define_method", the name a lookup of Module's definer asks */
+extern const char RT_BODY_METHOD_NAME[];  /* the class method a run-time site's block statements move to (cn_rt_body) */
+extern const char ORPHANED_CALL_NAME[];   /* the name a desugar gives a call node it leaves out of the tree: one no pass
+                                            matches (is_compiler_call_name) */
 int is_define_singleton_method_name(const char *n); /* define_singleton_method */
 int is_singleton_class_name(const char *n); /* singleton_class */
 int is_reopen_self_name(const char *n);       /* __self: the receiver of a method a builtin's reopening defines */
@@ -660,7 +740,6 @@ typedef enum {
 int strh_op(const char *n, int argc, int block);
 /* the receiver kind a block-taking iterator name belongs to */
 enum { BITER_NONE, BITER_ARRAY, BITER_INTEGER, BITER_STRING };
-int is_pop_name(const char *n);               /* pop */
 
 
 const char *encoding_const_name(const char *nm);  /* Encoding::NM's encoding name, or NULL */
@@ -679,7 +758,14 @@ int is_clone_name(const char *n); /* clone */
 int is_cover_name(const char *n); /* cover? */
 int is_flatten_name(const char *n); /* flatten */
 int is_hash_name(const char *n); /* hash */
+int is_object_id_name(const char *n); /* object_id __id__ */
+/* Object's identity values of its receiver: hash object_id __id__. */
+int is_identity_value_name(const char *n);
+/* A builtin call that reads its receiver's identity: Object's comparisons (== != === equal? eql?, the address)
+   and its identity values (is_identity_value_name). A by-value layout has no identity to read. */
+int builtin_call_reads_identity(const char *n);
 int is_spaceship_name(const char *n); /* <=> */
+int is_object_hook_name(const char *n); /* hash eql? <=>: what the runtime's hash-key and sort hooks call on a program object, with no block */
 int is_puts_name(const char *n); /* puts */
 int is_to_f_name(const char *n); /* to_f */
 int is_to_i_name(const char *n); /* to_i */
@@ -760,8 +846,6 @@ typedef struct {
   const char *rides;     /* the require that makes the add-on available ("time"), or NULL */
 } PackageFact;
 const PackageFact *package_fact_at(int i);   /* the i-th row, NULL past the last */
-int boot_package_rank(const char *feature);          /* a require of a package CRuby has at boot: its place in their load order, else -1 */
-int boot_package_rank_of_path(const char *path, size_t len);   /* the same for such a package's file (`len` bytes of its path) */
 
 /* ---- Spinel's native classes, modules and exceptions (BUILTIN_CLASSES) ----
    One row per name: which predicate accepts it (BC_*) and its negative
@@ -817,10 +901,13 @@ int is_method_naming_call(const char *n);  /* define_method define_singleton_met
 int is_attr_name(const char *n);           /* attr attr_reader attr_writer attr_accessor: the Module methods that define accessors */
 int is_attr_decl_reader(const char *n);    /* attr attr_reader attr_accessor, and Spinel's class-body attribute attributes: declare a reader of each name */
 int is_attr_decl_writer(const char *n);    /* attr_writer attr_accessor attribute attributes: declare a writer of each name */
-int is_attr_may_write(const char *n);      /* is_attr_decl_writer's, and attr (`attr :x, true`) */
+int is_attr_may_write(const char *n);
+void attr_synonyms_set(int on);         /* whether attribute and attributes are is_attr_decl_reader and _writer names */      /* is_attr_decl_writer's, and attr (`attr :x, true`) */
 int class_method_vis_of_name(const char *n); /* private_class_method public_class_method: BVIS_PRIVATE / BVIS_PUBLIC, else 0 */
 int is_refine_name(const char *n);         /* refine */
-int is_enum_helper_name(const char *n);   /* __enum_pairs __enum_count_int: the compiler's helpers a receiverless call names */
+int is_enum_helper_name(const char *n);   /* __enum_pairs __enum_count_int __enum_named: the compiler's helpers a receiverless call names */
+int is_codegen_intrinsic_name(const char *n);   /* those, __exc_class, __rself_bound and __enum_chain(_of): a receiverless call the program never writes */
+int is_enum_item_helper(const char *n);
 int is_load_effect_call(const char *n);    /* a method body's call that defines, writes, loads or runs code the load record cannot follow */
 int is_using_name(const char *n);          /* using */
 int is_remove_const_name(const char *n);   /* remove_const */
@@ -829,6 +916,7 @@ int is_cvar_write_name(const char *n);     /* class_variable_set remove_class_va
 int is_cvar_set_name(const char *n);       /* class_variable_set */
 int is_cvar_get_name(const char *n);       /* class_variable_get */
 int is_cvar_defined_name(const char *n);   /* class_variable_defined? */
+int is_cvar_remove_name(const char *n);    /* remove_class_variable */
 int is_cvar_reflection_name(const char *n);   /* class_variable_get class_variable_set class_variable_defined? */
 int is_hook_protocol_name(const char *n);  /* append_features extend_object prepend_features: what include, extend and prepend send before their hooks */
 int is_errinfo_gvar_name(const char *n); /* $!, the exception being handled */
@@ -847,4 +935,7 @@ int is_method_list_call(const char *n);    /* attr attr_reader attr_writer attr_
    caller that emits one compare each. */
 int is_allocator_undefined_class(const char *n);
 const char *allocator_undefined_class_at(int i);
+const char *builtin_enumerator_flag_field(const char *cls);
+int is_forwardable_mod_name(const char *n);
+int is_forwardable_reserved_name(const char *n);
 #endif

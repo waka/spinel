@@ -6,31 +6,38 @@
  * ct_value.c runs (mv_call, mv_sub) that compile-time code uses. It walks
  * Prism's nodes where ct_eval.c walks the node table's, and computes with the
  * same values (ct_value.h): the parse needs it before the node table exists
- * (the macros it expands, the files a require names).
+ * (constant-branch folding, load-path writes, and computed require paths).
  *
- * A context holds the locals bound so far. What a caller knows that the
- * evaluator does not -- a macro's own state -- it answers through the
- * context's hooks: a call on no receiver, and the instance variables. A
- * context without hooks knows none of them, and those nodes are not known.
- * Answers 0 where the value is not known for certain. */
+ * A context holds the active Prism parser and the locals bound so far.
+ * Caller-specific nodes (compile-time constants, `defined?`, custom call
+ * evaluation) are supplied through optional hooks. Answers 0 where the value
+ * is not known for certain. */
 #include "ct_value.h"
+
+static long long pm_int_value(const pm_integer_t *integer);
+static int pm_int_overflows(const pm_integer_t *integer);
 
 typedef struct { char *name; Mv v; } PevVar;
 typedef struct PevCtx PevCtx;
 typedef struct {
-  /* a call on no receiver (or self), named `name`: its value, 1 when known */
-  int (*self_call)(PevCtx *c, pm_call_node_t *n, const char *name, Mv *out);
-  /* an instance variable read, or `defined?` of one */
+  /* caller-specific nodes: constants, `defined?` */
   int (*node)(PevCtx *c, pm_node_t *n, Mv *out);
+  /* optional full call override (NULL: use pev_eval_call) */
+  int (*call)(PevCtx *c, pm_call_node_t *n, Mv *out);
 } PevHooks;
 struct PevCtx {
-  PevVar loc[64]; int nloc;
+  const pm_parser_t *parser;
+  PevVar *loc; int nloc, loc_cap;
   int full;               /* a table was full: the evaluation cannot be trusted */
   const PevHooks *hooks;
   /* the directory of the file the expression is in, where it is asked what
      path it builds: `__dir__`, `File.dirname(__FILE__)`, `File.join`,
      `File.expand_path` and `freeze` are known only then (NULL: they are not) */
   const char *dir;
+  void *user;             /* caller state for hooks */
+  int depth;              /* recursion guard (max 64) */
+  int borrow_str;         /* borrow PM_STRING_NODE bytes (s + slen) without malloc */
+  int pre_mode;           /* restrict evaluation to constant-guard node subset */
 };
 
 static int pev_eval(PevCtx *c, pm_node_t *n, Mv *out);
@@ -56,7 +63,7 @@ static int pev_path_call(PevCtx *c, pm_call_node_t *n, const char *name, Mv *out
   pm_node_list_t *args = n->arguments ? &n->arguments->arguments : NULL;
   size_t argc = args ? args->size : 0;
   int file = n->receiver && PM_NODE_TYPE(n->receiver) == PM_CONSTANT_READ_NODE;
-  if (file) { char *rn = cstr(((pm_constant_read_node_t *)n->receiver)->name); file = strcmp(rn, "File") == 0; free(rn); }
+  if (file) file = sp_pm_name_is(c->parser, ((pm_constant_read_node_t *)n->receiver)->name, "File");
   if (!n->receiver && !argc && strcmp(name, "__dir__") == 0) { *out = mv_str(c->dir, strlen(c->dir), MV_STR); return 1; }
   if (n->receiver && !argc && strcmp(name, "freeze") == 0) return pev_eval(c, n->receiver, out);
   if (file && argc == 1 && strcmp(name, "dirname") == 0 && PM_NODE_TYPE(args->nodes[0]) == PM_SOURCE_FILE_NODE) {
@@ -112,7 +119,7 @@ static int pev_set(PevVar *vars, int *n, int cap, const char *name, Mv v) {
 }
 /* Bind local `name` in an evaluation: its table full makes the evaluation untrusted (`full`) */
 static void pev_bind(PevCtx *c, const char *name, Mv v) {
-  if (!pev_set(c->loc, &c->nloc, 64, name, v)) c->full = 1;
+  if (!c->loc || !pev_set(c->loc, &c->nloc, c->loc_cap, name, v)) c->full = 1;
 }
 
 
@@ -157,7 +164,8 @@ static int pev_pattern(pm_node_t *n, PevCtx *c, MvPat *pt) {
     pm_regular_expression_node_t *re = (pm_regular_expression_node_t *)n;
     if (n->flags & (PM_REGULAR_EXPRESSION_FLAGS_IGNORE_CASE | PM_REGULAR_EXPRESSION_FLAGS_EXTENDED |
                     PM_REGULAR_EXPRESSION_FLAGS_MULTI_LINE | PM_REGULAR_EXPRESSION_FLAGS_ONCE)) return 0;
-    return mv_pat_regexp((const char *)re->content_loc.start, (const char *)re->content_loc.end, pt);
+    const char *ps = (const char *)pm_string_source(&re->unescaped);
+    return mv_pat_regexp(ps, ps + pm_string_length(&re->unescaped), pt);
   }
   Mv v;
   if (!pev_eval(c, n, &v) || v.k != MV_STR || !mv_ascii(v.s) || !v.s[0]) return 0;
@@ -166,7 +174,7 @@ static int pev_pattern(pm_node_t *n, PevCtx *c, MvPat *pt) {
 }
 
 static int pev_eval_call(PevCtx *c, pm_call_node_t *n, Mv *out) {
-  char *name = cstr(n->name);
+  char *name = sp_pool_str(c->parser, n->name);
   int ok = 0;
   pm_node_list_t *args = n->arguments ? &n->arguments->arguments : NULL;
   size_t argc = args ? args->size : 0;
@@ -175,11 +183,7 @@ static int pev_eval_call(PevCtx *c, pm_call_node_t *n, Mv *out) {
     int r = pev_path_call(c, n, name, out);
     if (r >= 0) { ok = r; goto done; }
   }
-  if (!n->receiver || PM_NODE_TYPE(n->receiver) == PM_SELF_NODE) {
-    /* a call on no receiver reaches what the context's owner knows: a macro, the class's own name */
-    ok = c->hooks && c->hooks->self_call(c, n, name, out);
-    goto done;
-  }
+  if (!n->receiver || PM_NODE_TYPE(n->receiver) == PM_SELF_NODE) goto done;
   Mv r;
   if (!pev_eval(c, n->receiver, &r)) goto done;
   if (argc == 2 && (strcmp(name, "gsub") == 0 || strcmp(name, "sub") == 0) && r.k == MV_STR && mv_ascii(r.s)) {
@@ -197,37 +201,38 @@ done:
   return ok;
 }
 
-static int pev_eval(PevCtx *c, pm_node_t *n, Mv *out) {
+static int pev_eval_node(PevCtx *c, pm_node_t *n, Mv *out) {
   if (!n) { *out = mv_nil(); return 1; }
   switch (PM_NODE_TYPE(n)) {
   case PM_NIL_NODE: *out = mv_nil(); return 1;
   case PM_TRUE_NODE: *out = mv_nil(); out->k = MV_TRUE; return 1;
   case PM_FALSE_NODE: *out = mv_nil(); out->k = MV_FALSE; return 1;
   case PM_INTEGER_NODE: {
-    pm_integer_node_t *in = (pm_integer_node_t *)n;
-    unsigned long long uv;
-    if (in->value.values) {
-      if (in->value.length > 2) return 0;
-      uv = (unsigned long long)in->value.values[0] |
-           (in->value.length > 1 ? (unsigned long long)in->value.values[1] << 32 : 0);
-      if (uv > 0x7fffffffffffffffULL) return 0;
-    }
-    else uv = in->value.value;
+    pm_integer_t *iv = &((pm_integer_node_t *)n)->value;
+    if (pm_int_overflows(iv)) return 0;
     *out = mv_nil(); out->k = MV_INT;
-    out->i = in->value.negative ? -(long long)uv : (long long)uv;
+    out->i = pm_int_value(iv);
     return 1;
   }
   case PM_STRING_NODE: {
     pm_string_node_t *s = (pm_string_node_t *)n;
+    if (c->borrow_str) {
+      *out = mv_nil(); out->k = MV_STR;
+      out->s = (char *)pm_string_source(&s->unescaped);
+      out->slen = pm_string_length(&s->unescaped);
+      return 1;
+    }
     *out = mv_str((const char *)pm_string_source(&s->unescaped), pm_string_length(&s->unescaped), MV_STR);
     return 1;
   }
   case PM_SYMBOL_NODE: {
+    if (c->pre_mode) return 0;
     pm_symbol_node_t *s = (pm_symbol_node_t *)n;
     *out = mv_str((const char *)pm_string_source(&s->unescaped), pm_string_length(&s->unescaped), MV_SYM);
     return 1;
   }
   case PM_INTERPOLATED_STRING_NODE: case PM_INTERPOLATED_SYMBOL_NODE: {
+    if (c->pre_mode) return 0;
     pm_node_list_t *parts = PM_NODE_TYPE(n) == PM_INTERPOLATED_STRING_NODE
       ? &((pm_interpolated_string_node_t *)n)->parts : &((pm_interpolated_symbol_node_t *)n)->parts;
     MvBuf b = {0};
@@ -236,25 +241,32 @@ static int pev_eval(PevCtx *c, pm_node_t *n, Mv *out) {
     free(b.p);
     return 1;
   }
-  case PM_ARRAY_NODE: return pev_eval_list(c, &((pm_array_node_t *)n)->elements, out);
+  case PM_ARRAY_NODE: return c->pre_mode ? 0 : pev_eval_list(c, &((pm_array_node_t *)n)->elements, out);
   case PM_LOCAL_VARIABLE_READ_NODE: {
-    char *nm = cstr(((pm_local_variable_read_node_t *)n)->name);
+    if (c->pre_mode) return 0;
+    char *nm = sp_pool_str(c->parser, ((pm_local_variable_read_node_t *)n)->name);
     Mv *v = pev_lookup(c->loc, c->nloc, nm);
     free(nm);
     if (!v) return 0;
     *out = *v; return 1;
   }
-  /* the instance variables a macro keeps: the context's owner answers */
-  case PM_INSTANCE_VARIABLE_READ_NODE: case PM_DEFINED_NODE:
-    return c->hooks && c->hooks->node(c, n, out);
+  /* caller-specific reads: constants, `defined?` */
+  case PM_DEFINED_NODE:
+  case PM_CONSTANT_READ_NODE: case PM_CONSTANT_PATH_NODE:
+    return c->hooks && c->hooks->node && c->hooks->node(c, n, out);
   case PM_PARENTHESES_NODE: {
     pm_node_t *b = ((pm_parentheses_node_t *)n)->body;
-    if (b && PM_NODE_TYPE(b) == PM_STATEMENTS_NODE) {
+    if (!b) { *out = mv_nil(); return 1; }
+    if (PM_NODE_TYPE(b) == PM_STATEMENTS_NODE) {
       pm_statements_node_t *s = (pm_statements_node_t *)b;
       if (s->body.size != 1) return 0;
       b = s->body.nodes[0];
     }
     return pev_eval(c, b, out);
+  }
+  case PM_STATEMENTS_NODE: {
+    pm_statements_node_t *s = (pm_statements_node_t *)n;
+    return s->body.size == 1 ? pev_eval(c, s->body.nodes[0], out) : 0;
   }
   case PM_AND_NODE: case PM_OR_NODE: {
     pm_node_t *l = PM_NODE_TYPE(n) == PM_AND_NODE ? ((pm_and_node_t *)n)->left : ((pm_or_node_t *)n)->left;
@@ -266,8 +278,12 @@ static int pev_eval(PevCtx *c, pm_node_t *n, Mv *out) {
   }
   /* __LINE__ / __FILE__ are the macro source's: kept as written */
   case PM_SOURCE_LINE_NODE: case PM_SOURCE_FILE_NODE: return 0;
-  case PM_CALL_NODE: return pev_eval_call(c, (pm_call_node_t *)n, out);
+  case PM_CALL_NODE:
+    return (c->hooks && c->hooks->call)
+      ? c->hooks->call(c, (pm_call_node_t *)n, out)
+      : pev_eval_call(c, (pm_call_node_t *)n, out);
   case PM_IF_NODE: {
+    if (c->pre_mode) return 0;
     /* `c ? a : b`, and an if whose arms are one expression each */
     pm_if_node_t *in = (pm_if_node_t *)n;
     Mv pv;
@@ -285,5 +301,13 @@ static int pev_eval(PevCtx *c, pm_node_t *n, Mv *out) {
   }
   default: return 0;
   }
+}
+
+static int pev_eval(PevCtx *c, pm_node_t *n, Mv *out) {
+  if (c->depth > 64) return 0;
+  c->depth++;
+  int ok = pev_eval_node(c, n, out);
+  c->depth--;
+  return ok;
 }
 

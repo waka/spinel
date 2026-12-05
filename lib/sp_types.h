@@ -25,7 +25,9 @@
    <ucontext.h> include (sp_fiber_ctx.h's non-asm fallback) is never compiled
    there, and PR #1563 removed the stale unconditional include from
    spinel_rt.h. */
-#define _DARWIN_C_SOURCE
+#ifndef _DARWIN_C_SOURCE
+#define _DARWIN_C_SOURCE 1
+#endif
 #endif
 
 #include "sp_compat.h"   /* the GNU extensions behind macros; first, it sets them all */
@@ -200,10 +202,13 @@ typedef struct{sp_int cls_id;const char *name;}sp_Class;
 /* The singleton class of class id `id` (`Foo.singleton_class`, self in a
    `class << Foo` body): the id moved past every real one, a user class's up
    by SP_SCLASS_OFF and a builtin's down by it, so it stays clear of
-   SP_CLASS_NIL_ID and SP_CLASS_BY_NAME and fits a 32-bit sp_int. */
+   SP_CLASS_NIL_ID and SP_CLASS_BY_NAME and fits a 32-bit sp_int. A class
+   made at run time (sp_rtclass.h, ids 2..3 * SP_SCLASS_OFF) has its
+   singleton class up by the same offset, past every record. */
 #define SP_SCLASS_OFF ((sp_int)1 << 20)
 #define sp_sclass_id(id) ((id) >= 0 ? (id) + SP_SCLASS_OFF : (id) - SP_SCLASS_OFF)
 #define sp_sclass_id_p(id) (((id) >= SP_SCLASS_OFF && (id) < 2 * SP_SCLASS_OFF) || \
+                            ((id) >= 3 * SP_SCLASS_OFF && (id) < 4 * SP_SCLASS_OFF) || \
                             ((id) <= -SP_SCLASS_OFF && (id) > -2 * SP_SCLASS_OFF))
 #define sp_sclass_base_id(id) ((id) >= 0 ? (id) - SP_SCLASS_OFF : (id) + SP_SCLASS_OFF)
 #define sp_class_sclass_p(c) ((c).name == NULL && sp_sclass_id_p((c).cls_id))
@@ -263,6 +268,18 @@ typedef struct sp_str_hdr { struct sp_str_hdr *next; uint32_t size; uint32_t len
 
 /* ---- Typed arrays ---- */
 #define SP_STRARR_INLINE 4
+/* The table an empty Hash ({}, Hash.new) and the buffer an empty Integer or
+   Float Array starts with, before its first growth. A power of two, at
+   least 4 (the smallest table sp_hash_cap_for sizes). MCU presets set 4: an
+   empty {} was ~490 B on a 32-bit part. */
+#ifndef SP_HASH_INIT_CAP
+#define SP_HASH_INIT_CAP 16
+#endif
+#ifndef SP_ARRAY_INIT_CAP
+#define SP_ARRAY_INIT_CAP 16
+#endif
+_Static_assert(SP_HASH_INIT_CAP >= 4 && (SP_HASH_INIT_CAP & (SP_HASH_INIT_CAP - 1)) == 0, "SP_HASH_INIT_CAP: a power of two, at least 4");
+_Static_assert(SP_ARRAY_INIT_CAP >= 1, "SP_ARRAY_INIT_CAP: at least 1");
 /* nilbits: which elements are nil, one bit per PHYSICAL slot of `data` (bit
    start+i for element i of an IntArray, bit i of a FloatArray), NULL until
    the first nil is stored. When non-NULL it spans `cap` bits (the slot
@@ -407,10 +424,10 @@ extern volatile int sp_sig_async_ok;
 extern volatile int sp_sig_hold;
 /* A default signal recorded before the call, as during a Process.spawn, is
    raised as the call begins (sp_sig_blocking_raise, lib/sp_cold.c). */
-extern volatile int sp_sig_default_pending;
+extern volatile int sp_sig_default_pending[2];
 void sp_sig_blocking_raise(void);
 #define SP_SIG_BLOCKING(expr) \
-  __extension__ ({ sp_sig_async_ok++; if (sp_sig_default_pending) sp_sig_blocking_raise(); \
+  __extension__ ({ sp_sig_async_ok++; if (sp_sig_default_pending[0] | sp_sig_default_pending[1]) sp_sig_blocking_raise(); \
                    __typeof__(expr) _sp_sb_r = (expr); sp_sig_async_ok--; _sp_sb_r; })
 
 #endif

@@ -28,7 +28,7 @@ FROM=""
 if [ "${1-}" = "--from-results" ]; then FROM=${2-}; shift 2 || exit 2; fi
 SP=$ROOT/bin/spinel
 [ -x "$SP" ] || { echo "plan-check: build bin/spinel first" >&2; exit 2; }
-JOBS=${PLAN_CHECK_JOBS:-$(nproc)}
+JOBS=${PLAN_CHECK_JOBS:-$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)}
 OUT=$(mktemp "${TMPDIR:-/tmp}/spinel-plan-check.XXXXXX")
 PARTS=$(mktemp -d "${TMPDIR:-/tmp}/spinel-plan-check-parts.XXXXXX")
 # one file per program: the parallel jobs' lines must not interleave. The
@@ -83,6 +83,11 @@ grep ': plan-check: ucall-respecialized:' "$OUT" | head -20
 echo "plan-check: $nc conflicts, $nu unrecorded, $nr respecialized"
 echo "plan-check: resolver: $rsum"
 echo "plan-check: plan readers: $pc conflicts, $pf fallbacks, $pm cplan-missing"
+# bare calls whose emitter raises where the owner (cplan_bare_arm) sends a
+# self to a method_missing the split did not take, or to a builtin no route
+# lowers: counted, not failing (the split does not ask the owner yet)
+bd=$(grep -c ': plan-check: bare-differs:' "$OUT")
+echo "plan-check: bare calls an emitter answers otherwise: $bd"
 # per site: the calls each took from the plan, and the ones it fell back on
 for site in $(grep -E ': plan-check: cplan-(served|fallback|conflict|missing): ' "$OUT" | awk '{print $4}' | sort -u); do
   sv=$(grep ": plan-check: cplan-served: $site " "$OUT" | awk '{ s += $5 } END { print s + 0 }')

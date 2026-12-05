@@ -124,7 +124,25 @@ sp_Complex sp_complex_polar(sp_float m, sp_float a, int m_is_f) {
   return c;
 }
 sp_Complex sp_complex_add(sp_Complex a, sp_Complex b) { sp_Complex c; c.re = a.re + b.re; c.im = a.im + b.im; c.fl = a.fl | b.fl; return c; }
-sp_Complex sp_complex_mul(sp_Complex a, sp_Complex b) { sp_Complex c; c.re = (a.re * b.re) - (a.im * b.im); c.im = (a.re * b.im) + (a.im * b.re); c.fl = (a.fl | b.fl) ? (SP_CPLX_RE_F | SP_CPLX_IM_F) : 0; return c; }
+/* One product of Complex#*'s formula as CRuby's safe_mul takes it: a part
+   times a zero, where the part is a Float other than NaN, is that zero
+   signed by the part (the part read as 1.0 or -1.0), so an infinite part
+   times a zero is no NaN. af, bf: the part is a Float. */
+static double sp_complex_safe_mul(double a, int af, double b, int bf) {
+  int az = a == 0, bz = b == 0;
+  if (!az && bz && af && !isnan(a)) a = signbit(a) ? -1.0 : 1.0;
+  if (!bz && az && bf && !isnan(b)) b = signbit(b) ? -1.0 : 1.0;
+  return a * b;
+}
+sp_Complex sp_complex_mul(sp_Complex a, sp_Complex b) {
+  sp_Complex c;
+  int arf = (a.fl & SP_CPLX_RE_F) != 0, aif = (a.fl & SP_CPLX_IM_F) != 0;
+  int brf = (b.fl & SP_CPLX_RE_F) != 0, bif = (b.fl & SP_CPLX_IM_F) != 0;
+  c.re = sp_complex_safe_mul(a.re, arf, b.re, brf) - sp_complex_safe_mul(a.im, aif, b.im, bif);
+  c.im = sp_complex_safe_mul(a.re, arf, b.im, bif) + sp_complex_safe_mul(a.im, aif, b.re, brf);
+  c.fl = (a.fl | b.fl) ? (SP_CPLX_RE_F | SP_CPLX_IM_F) : 0;
+  return c;
+}
 /* Complex * a real number (Integer, Float or Rational): each part times the
    real, as CRuby's Complex#* does for a real argument, so each part keeps
    its own kind: Complex(1.0, 2) * 3 is (3.0+6i). The Complex * Complex
@@ -330,6 +348,57 @@ sp_Complex sp_complex_math_sqrt(sp_Complex a) {
   return c;
 }
 sp_bool sp_complex_eq(sp_Complex a, sp_Complex b) { return a.re == b.re && a.im == b.im; }
+/* Integer#fdiv of two Integers, as CRuby's rb_int_fdiv_double: the exact
+   quotient, not the receiver's double over the divisor's. Past 2**53 the
+   two are divided by their gcd first. A Fixnum (CRuby's, below 2**62) over
+   a divisor a double holds exactly, and a Bignum over a Fixnum, divide as
+   doubles; anything else is big_fdiv_int's quotient of the receiver scaled
+   to 128 bits by the divisor scaled to 64, made here one bit at a time and
+   rounded once: the top 54 bits are kept, the rest only tell whether any
+   is set. builtins/integer.rb's Integer#fdiv is the same for a typed
+   receiver. */
+static int sp_fdiv_accurate(uint64_t u) { return u < (UINT64_C(1) << 53); }
+static int sp_fdiv_fixnum(int64_t v) { return v >= -(INT64_C(1) << 62) && v < (INT64_C(1) << 62); }
+static int sp_fdiv_bits(uint64_t u) { return u ? 64 - __builtin_clzll(u) : 0; }
+double sp_int_fdiv(int64_t x, int64_t y) {
+  if (y == 0) return (double)x / (double)y;
+  uint64_t a = x < 0 ? -(uint64_t)x : (uint64_t)x, b = y < 0 ? -(uint64_t)y : (uint64_t)y;
+  int neg = (x < 0) != (y < 0);
+  if (!(sp_fdiv_accurate(a) && sp_fdiv_accurate(b))) {
+    uint64_t g0 = a, g1 = b;
+    while (g1) { uint64_t t = g0 % g1; g0 = g1; g1 = t; }
+    if (g0 > 1) { a /= g0; b /= g0; }
+  }
+  /* (the reduced operands keep their signs: a and b are at most 2**63) */
+  int xfix = x < 0 ? a <= (UINT64_C(1) << 62) : a < (UINT64_C(1) << 62);
+  int yfix = y < 0 ? b <= (UINT64_C(1) << 62) : b < (UINT64_C(1) << 62);
+  if (xfix && yfix && sp_fdiv_accurate(b)) {
+    double dx = (double)a, dy = (double)b;
+    return neg ? -(dx / dy) : dx / dy;
+  }
+  if (!xfix && yfix) {
+    double dx = (double)a, dy = (double)b;
+    return neg ? -(dx / dy) : dx / dy;
+  }
+  int k = 64 + sp_fdiv_bits(b) - sp_fdiv_bits(a);
+  uint64_t m = a / b, r = a % b;
+  int drop = 0, sticky = 0;
+  while (m >= (UINT64_C(1) << 54)) { sticky |= (int)(m & 1); m >>= 1; drop++; }
+  for (int i = 0; i < k; i++) {
+    int bit = r >= b - r;
+    r = bit ? r - (b - r) : r + r;
+    if (drop == 0 && m < (UINT64_C(1) << 53)) m = m + m + (uint64_t)bit;
+    else { drop++; sticky |= bit; }
+  }
+  if (m >= (UINT64_C(1) << 53)) {
+    int half = (int)(m & 1);
+    m >>= 1; drop++;
+    if (half && (sticky || (m & 1))) m++;
+  }
+  double v = ldexp((double)m, drop - k);
+  return neg ? -v : v;
+}
+
 /* Complex#fdiv by a Complex, as CRuby's f_divide with f_fdiv: Smith's method
    in Floats, whatever the classes of the parts */
 sp_Complex sp_complex_fdiv(sp_Complex a, sp_Complex b) {
@@ -448,7 +517,10 @@ sp_Rational sp_str_to_r_strict(const char *s) { return sp_str_to_r_strict_ex(s, 
    a big Rational (sp_str_to_r_strict_v) */
 sp_Rational sp_str_to_r_strict_ex(const char *s, int *ovf_out) {SP_GC_ROOT_STR(s);
   const char *p = s;
-  if (!p) sp_raise_cls("TypeError", "can't convert nil into Rational");
+  if (!p) {
+    if (sp_convert_soft) { sp_convert_failed = 1; return sp_rational_new(0, 1); }
+    sp_raise_cls("TypeError", "can't convert nil into Rational");
+  }
   while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' || *p == '\f' || *p == '\v') p++;
   sp_int sign = 1;
   if (*p == '+') p++;
@@ -471,7 +543,7 @@ sp_Rational sp_str_to_r_strict_ex(const char *s, int *ovf_out) {SP_GC_ROOT_STR(s
   }
   if (!any) {
     if (sp_convert_soft) { sp_convert_failed = 1; return sp_rational_new(0, 1); }
-    sp_raise_cls("ArgumentError", sp_sprintf("invalid value for Rational(): \"%s\"", s));
+    sp_raise_cls("ArgumentError", sp_sprintf("invalid value for convert(): \"%s\"", s));
   }
   if (*p == 'e' || *p == 'E') {
     const char *q = p + 1;
@@ -491,12 +563,21 @@ sp_Rational sp_str_to_r_strict_ex(const char *s, int *ovf_out) {SP_GC_ROOT_STR(s
       if (*p != '_') { ovf |= !ovf && sp_rstrict_mul_add(&d2, 10, *p - '0'); z &= *p == '0'; anyd = 1; }
       p++;
     }
-    if (!anyd) sp_raise_cls("ArgumentError", sp_sprintf("invalid value for Rational(): \"%s\"", s));
-    if (z) sp_raise_cls("ZeroDivisionError", "divided by 0");
+    if (!anyd) {
+      if (sp_convert_soft) { sp_convert_failed = 1; return sp_rational_new(0, 1); }
+      sp_raise_cls("ArgumentError", sp_sprintf("invalid value for convert(): \"%s\"", s));
+    }
+    if (z) {
+      if (sp_convert_soft) { sp_convert_failed = 1; return sp_rational_new(0, 1); }
+      sp_raise_cls("ZeroDivisionError", "divided by 0");
+    }
     if (!ovf && sp_rstrict_mul_add(&den, d2, 0)) ovf = 1;
   }
   while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' || *p == '\f' || *p == '\v') p++;
-  if (*p) sp_raise_cls("ArgumentError", sp_sprintf("invalid value for Rational(): \"%s\"", s));
+  if (*p) {
+    if (sp_convert_soft) { sp_convert_failed = 1; return sp_rational_new(0, 1); }
+    sp_raise_cls("ArgumentError", sp_sprintf("invalid value for convert(): \"%s\"", s));
+  }
   if (ovf && ovf_out) { *ovf_out = 1; return sp_rational_new(0, 1); }
   if (ovf) return sp_str_to_r_strict_wide(s);
   return sp_rational_new(sign * num, den);
@@ -783,44 +864,15 @@ static sp_rat_wide sp_rat_pow2(int e) {
   }
   return r;
 }
-/* The best rational approximation of |x| whose terms fit in sp_int: the last
-   convergent of x's continued fraction that fits, or the semiconvergent past
-   it when that is the closer one (the bounded best approximation). x is
-   positive and below INTPTR_MAX. */
-static sp_Rational sp_rat_best_bounded(long double x) {
-  const long double lim = (long double)INTPTR_MAX;
-  long double h0 = 0, h1 = 1, k0 = 1, k1 = 0;     /* convergents h1/k1 (current), h0/k0 (previous) */
-  long double v = x;
-  for (int i = 0; i < 128; i++) {
-    long double a = floorl(v);
-    long double h2 = a * h1 + h0, k2 = a * k1 + k0;
-    if (h2 > lim || k2 > lim) {
-      /* the largest t with t*h1+h0 and t*k1+k0 in range, a semiconvergent */
-      long double t = floorl((lim - h0) / (h1 > 0 ? h1 : 1));
-      long double tk = k1 > 0 ? floorl((lim - k0) / k1) : t;
-      if (tk < t) t = tk;
-      if (t >= 1) {
-        long double hs = t * h1 + h0, ks = t * k1 + k0;
-        if (fabsl(x - hs / ks) < fabsl(x - h1 / k1)) { h1 = hs; k1 = ks; }
-      }
-      break;
-    }
-    h0 = h1; k0 = k1; h1 = h2; k1 = k2;
-    long double fr = v - a;
-    if (fr == 0 || h1 / k1 == x) break;
-    v = 1 / fr;
-  }
-  sp_Rational r; r.num = (sp_int)h1; r.den = (sp_int)k1;
-  return r;
-}
 /* Float#to_r : the exact rational value of the double. A finite double equals
    m * 2^e for a 53-bit integer mantissa m, so the conversion is exact where its
    terms fit in sp_int. A denominator past sp_int (a fraction finer than
-   1/2^63, or than 1/2^31 on a 32-bit build, as 0.1 is) has no exact form here:
-   spinel's Rational does not promote to a Bignum outside --int-overflow=promote,
-   so it answers the closest rational whose terms fit (sp_rat_best_bounded:
-   0.1 is 1/10 there, a value below the finest step 0). A magnitude past sp_int
-   raises RangeError, as the Integer it would be does. */
+   1/2^63, or than 1/2^31 on a 32-bit build, as 1.0e-5 is) has no exact small
+   Rational, and a small Rational does not promote to a Bignum's outside
+   --int-overflow=promote (whose Float#to_r is sp_float_to_r_v): it raises
+   RangeError, as a small Rational's operation past sp_int does, where it
+   answered a nearby fraction (1.0e-23 read 0). A magnitude past sp_int raises
+   RangeError too, as the Integer it would be does. */
 sp_Rational sp_float_to_rational(sp_float f) {
   if (isnan(f) || isinf(f)) sp_raise_cls("FloatDomainError", isnan(f) ? "NaN" : "Infinity");
   if (f == 0.0) { sp_Rational z; z.num = 0; z.den = 1; return z; }
@@ -840,9 +892,8 @@ sp_Rational sp_float_to_rational(sp_float f) {
   /* the reduced exact form when it fits: num odd over 2^-e */
   while (e < 0 && (num & 1) == 0) { num /= 2; e++; }
   if (-e < (int)(sizeof(sp_int) * 8 - 1)) return sp_rational_new_wide(num, sp_rat_pow2(-e));
-  sp_Rational r = sp_rat_best_bounded(fabsl((long double)f));
-  if (f < 0) r.num = -r.num;
-  return r;
+  sp_raise_cls("RangeError", "Rational out of sp_int range");
+  sp_Rational z; z.num = 0; z.den = 1; return z;
 }
 /* Simplest p/q with lo <= p/q <= hi, for 0 < lo <= hi. Classic continued-fraction
    "simplest rational in an interval" recursion; the convergent depth is bounded by

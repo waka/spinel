@@ -104,6 +104,8 @@ static int ic_super_calls(Compiler *c, int id, IcSink *s) {
   if (!c->ic || !c->ic->typed || !sc || sc->class_id < 0 || !sc->name || cplan_user(c, id).mi >= 0) return 0;
   const char *name = comp_scope_def_name(c, sc);
   if (!name) return 0;
+  /* one that raises CRuby's NoMethodError asks the receiving class for its name and its inspect */
+  if (cplan_super_names_class(c, id)) { ic_push(s, "name", id, BCR_SELF, 0, NULL); ic_push(s, "inspect", id, BCR_SELF, 0, NULL); }
   if (!sc->is_cmethod && ic_plain_class(c, sc->class_id) && ic_class_rows(s, name, core_class_ancestors("Object"), id)) return s->n;
   if (bop_name_callbacks(name, NULL) < 0) return IC_ANY;
   ic_builtin_callbacks(s, name, NULL, id, BCR_ALL, 0);
@@ -124,8 +126,7 @@ static int ic_calls(Compiler *c, int id, IcSink *s, IcMode mode) {
   NtImplied *big = NULL;
   const NtImplied *row = rows;
   if (nr > 16) {   /* a `when` with many conditions */
-    big = malloc(sizeof *big * (size_t)nr);
-    if (!big) { fprintf(stderr, "spinel: out of memory\n"); exit(1); }
+    big = sp_xmalloc(sizeof *big * (size_t)nr);
     nt_implied_calls(nt, id, big, nr);
     row = big;
   }
@@ -166,6 +167,16 @@ static int ic_calls(Compiler *c, int id, IcSink *s, IcMode mode) {
        on) and sends names it computes: any callback name, as for a core name
        the table does not cover */
     if (c->ic && c->ic->has_cext && anh_has(&c->ic->cext, name)) return IC_ANY;
+    /* SizedQueue#max= converts its argument with to_int (rb_num2long). The
+       rows probe Queue, whose class has no max=, so the table has no row */
+    if (nk == NK_CallNode && sp_streq(name, "max=") && (s->roles & BCR_ARG)) {
+      int an; const int *av = nt_call_args(nt, id, &an);
+      /* (one argument, or a sole splat whose element is the argument) */
+      if (call_plain_argc(c, id) == 1 || (an == 1 && nt_argv_has_splat(nt, av, an))) {
+        const char *qc = ic_core_receiver(c, id);
+        if (qc ? sp_streq(qc, "Queue") : !ic_plain_receiver(c, id)) ic_push(s, "to_int", id, BCR_ARG, 0, NULL);
+      }
+    }
     const BopCallback *any = NULL;
     int nany = bop_name_callbacks(name, &any);   /* the union over every receiver: no callback in it, none in a class's */
     if (nany == 0) return s->n;
@@ -313,10 +324,15 @@ int ic_runs_program_method(Compiler *c, int id) {
 /* A value of a builtin type (cr_ty_builtin_value) calls a method of its
    builtin class, never one of a program's class: unless the program reopened a
    builtin class with a method of that name (the name is not one only plain
-   classes hold). */
+   classes hold). A value typed String may be an instance of a String
+   subclass that answers the name with a method of its own
+   (comp_strsub_own_classes), which the call plan's String arms reach
+   (cplan_to_ary_takes). */
 static int ic_builtin_only(Compiler *c, TyKind t, const char *name) {
   if (!c->ic || !anh_has(&c->ic->class_only, name)) return 0;
   if (t == TY_POLY) return 0;
+  int nown = 0;
+  if ((ty_is_string(t)) && c->has_arysub && (comp_strsub_own_classes(c, name, STROWN_ANY, &nown), nown > 0)) return 0;
   return cr_ty_builtin_value(c, t);
 }
 
@@ -417,8 +433,7 @@ int ic_node_may_call_program(Compiler *c, int id) {
   if (k == 0 || (nt_kind(c->nt, id) == NK_CallNode && ic_runs_program_method(c, id))) return 0;
   if (k == IC_ANY) return 1;
   if (k > 64) {
-    calls = malloc(sizeof *calls * (size_t)k);
-    if (!calls) { fprintf(stderr, "spinel: out of memory\n"); exit(1); }
+    calls = sp_xmalloc(sizeof *calls * (size_t)k);
     ic_node_calls(c, id, calls, k);
   }
   int r = 0;
@@ -466,13 +481,11 @@ void ic_free(Compiler *c) {
 
 void ic_begin(Compiler *c, int typed) {
   if (!c->ic) {
-    c->ic = calloc(1, sizeof *c->ic);
-    if (!c->ic) { fprintf(stderr, "spinel: out of memory\n"); exit(1); }
+    c->ic = sp_xcalloc(1, sizeof *c->ic);
   }
   ic_clear(c->ic);
   c->ic->typed = typed;
-  c->ic->plain = calloc((size_t)c->nclasses + 1, 1);
-  if (!c->ic->plain) { fprintf(stderr, "spinel: out of memory\n"); exit(1); }
+  c->ic->plain = sp_xcalloc((size_t)c->nclasses + 1, 1);
   for (int s = 0; s < c->nscopes; s++) {
     const char *nm = c->scopes[s].name;
     if (!nm) continue;
@@ -505,15 +518,10 @@ int ic_defined(const Compiler *c, const char *name) {
 void ic_record(Compiler *c, const char *name, const char *cause) {
   struct IcState *st = c->ic;
   if (!st || !g_dump_implicit) return;
-  if (st->nmarks >= st->capmarks) {
-    st->capmarks = st->capmarks ? st->capmarks * 2 : 64;
-    st->marks = realloc(st->marks, sizeof *st->marks * (size_t)st->capmarks);
-    if (!st->marks) { fprintf(stderr, "spinel: out of memory\n"); exit(1); }
-  }
+  SP_VEC_ENSURE(st->marks, st->capmarks, st->nmarks + 1, 64);
   IcMark *m = &st->marks[st->nmarks++];
-  m->name = strdup(name);
-  m->cause = strdup(cause);
-  if (!m->name || !m->cause) { fprintf(stderr, "spinel: out of memory\n"); exit(1); }
+  m->name = sp_xstrdup(name);
+  m->cause = sp_xstrdup(cause);
   m->scope = st->scope;
 }
 
@@ -524,15 +532,10 @@ void ic_end(Compiler *c) {
     const IcMark *m = &st->marks[i];
     if (m->scope < 0 || m->scope >= c->nscopes || !c->scopes[m->scope].reachable) continue;
     if (m->name[0] != '*' && anh_has(&st->live_set, m->name)) continue;
-    if (st->nlive >= st->caplive) {
-      st->caplive = st->caplive ? st->caplive * 2 : 64;
-      st->live = realloc(st->live, sizeof *st->live * (size_t)st->caplive);
-      if (!st->live) { fprintf(stderr, "spinel: out of memory\n"); exit(1); }
-    }
+    SP_VEC_ENSURE(st->live, st->caplive, st->nlive + 1, 64);
     IcLive *l = &st->live[st->nlive++];
-    l->name = strdup(m->name);
-    l->cause = strdup(m->cause);
-    if (!l->name || !l->cause) { fprintf(stderr, "spinel: out of memory\n"); exit(1); }
+    l->name = sp_xstrdup(m->name);
+    l->cause = sp_xstrdup(m->cause);
     if (m->name[0] != '*') anh_add(&st->live_set, l->name);
   }
 }

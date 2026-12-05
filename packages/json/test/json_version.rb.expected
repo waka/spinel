@@ -1,0 +1,4 @@
+true
+1
+coder
+TypeError: no implicit conversion of Integer into String

@@ -54,6 +54,7 @@
 #include <stdint.h>
 #include "csplit.h"
 #include "sha256.h"
+#include "sp_strtab.h"
 
 /* Every allocation here is checked: a failed one stops the build with
    "out of memory", as the analysis does. Read on, a NULL buffer crashed
@@ -550,8 +551,7 @@ static int unit_pragma(const char *t, size_t st, size_t en, UnitPragma *u) {
    with the line marker in effect at each, and each function's keep_inline
    resolved against the prototypes. Shared by c_split and the --incremental
    split, so both read the text the same way. 0, or -1 when the text holds
-   something this reader does not read (with SPINEL_SPLIT_DEBUG saying
-   where). *prags: the unit pragmas, which IT_UNIT items index. */
+   something this reader does not read. *prags: the unit pragmas, which IT_UNIT items index. */
 static int cs_lex(const char *t, size_t n, Item **items, int *nitems, UnitPragma **prags, int *nprags) {
   Item *it = NULL; int nit = 0, cap = 0;
   UnitPragma *up = NULL; int nup = 0, upcap = 0;
@@ -623,9 +623,11 @@ static int cs_lex(const char *t, size_t n, Item **items, int *nitems, UnitPragma
       size_t fp = first_paren(t, x->st, body);
       ident_before(t, x->st, fp, x->name, sizeof x->name);
       if (!x->name[0]) { ok = 0; break; }
-      int inl = has_word(t, x->st, fp, "inline") || has_word(t, x->st, fp, "__inline__") ||
-                has_word(t, x->st, fp, "__inline") || has_word(t, x->st, body, "always_inline") ||
-                has_word(t, x->st, body, "SP_ALWAYS_INLINE");
+      int force = has_word(t, x->st, body, "always_inline") ||
+                  has_word(t, x->st, body, "SP_ALWAYS_INLINE");
+      int inl = force ? 3 :
+                (has_word(t, x->st, fp, "inline") || has_word(t, x->st, fp, "__inline__") ||
+                 has_word(t, x->st, fp, "__inline"));
       /* a static local needs the single definition; 2 marks it */
       x->keep_inline = has_word(t, body, en, "static") ? 2 : inl;
     }
@@ -659,10 +661,12 @@ static int cs_lex(const char *t, size_t n, Item **items, int *nitems, UnitPragma
       size_t fp = first_paren(t, x->st, en);
       ident_before(t, x->st, fp, x->name, sizeof x->name);
       /* a prototype that says inline makes the function inline wherever it
-         is defined (keep_inline here: "declared inline") */
-      x->keep_inline = has_word(t, x->st, en, "inline") || has_word(t, x->st, en, "__inline__") ||
-                       has_word(t, x->st, en, "__inline") || has_word(t, x->st, en, "always_inline") ||
-                       has_word(t, x->st, en, "SP_ALWAYS_INLINE");
+         is defined (keep_inline here: 1 inline, 3 always_inline) */
+      int pforce = has_word(t, x->st, en, "always_inline") ||
+                   has_word(t, x->st, en, "SP_ALWAYS_INLINE");
+      x->keep_inline = pforce ? 3 :
+                       (has_word(t, x->st, en, "inline") || has_word(t, x->st, en, "__inline__") ||
+                        has_word(t, x->st, en, "__inline"));
     }
     if (x->kind == IT_VAR && !x->name[0]) {
       long cut = decl_cut(t, x->st, en);
@@ -719,20 +723,37 @@ static int cs_lex(const char *t, size_t n, Item **items, int *nitems, UnitPragma
   /* A function is inline when its definition or any prototype says so,
      unless a static local needs its one definition. */
   {
-    int np2 = 0;
+    int np2 = 0, npf = 0;
     const char **pin = cs_malloc(sizeof(char *) * (size_t)(nit + 1));
-    for (int k = 0; k < nit; k++) if (it[k].kind == IT_PROTO && it[k].keep_inline) pin[np2++] = it[k].name;
+    const char **pfi = cs_malloc(sizeof(char *) * (size_t)(nit + 1));
+    for (int k = 0; k < nit; k++) {
+      if (it[k].kind != IT_PROTO) continue;
+      if (it[k].keep_inline) pin[np2++] = it[k].name;
+      if (it[k].keep_inline == 3) pfi[npf++] = it[k].name;
+    }
     qsort(pin, (size_t)np2, sizeof *pin, cmpstr);
+    qsort(pfi, (size_t)npf, sizeof *pfi, cmpstr);
     for (int k = 0; k < nit; k++) {
       if (it[k].kind != IT_FN) continue;
       if (it[k].keep_inline == 2) { it[k].keep_inline = 0; continue; }
       const char *key = it[k].name;
-      if (!it[k].keep_inline && bsearch(&key, pin, (size_t)np2, sizeof *pin, cmpstr)) it[k].keep_inline = 1;
+      if (it[k].keep_inline != 3 && npf && bsearch(&key, pfi, (size_t)npf, sizeof *pfi, cmpstr))
+        it[k].keep_inline = 3;
+      else if (!it[k].keep_inline && np2 && bsearch(&key, pin, (size_t)np2, sizeof *pin, cmpstr))
+        it[k].keep_inline = 1;
     }
     free(pin);
+    free(pfi);
   }
   *items = it; *nitems = nit; *prags = up; *nprags = nup;
   return 0;
+}
+
+typedef struct { size_t w; int idx; } FnWeight;
+static int cmp_fn_weight_desc(const void *a, const void *b) {
+  const FnWeight *x = (const FnWeight *)a, *y = (const FnWeight *)b;
+  if (x->w != y->w) return x->w > y->w ? -1 : 1;
+  return (x->idx > y->idx) - (x->idx < y->idx);
 }
 
 int c_split(const char *pre_path, const char *out_dir, int nparts,
@@ -753,11 +774,52 @@ int c_split(const char *pre_path, const char *out_dir, int nparts,
   if (cs_lex(t, n, &it, &nit, &up, &nup) != 0) { free(t); return -1; }
   free(up);   /* the parts are cut by size, not at the unit pragmas */
   int ok = 1;
+  /* Large plain `static inline` functions (keep_inline == 1, NOT always_inline)
+     in the generated C are advisory hints that the C compiler will not inline
+     across calls; keeping them in sp_split.h duplicates their parsing and
+     codegen across every part. Demote non-header plain inline functions over
+     4 KB to a single definition in one part; all always_inline (keep_inline == 3),
+     all header functions, and all small inline helpers stay in sp_split.h. */
+  for (int k = 0; k < nit; k++) {
+    Item *x = &it[k];
+    int from_hdr = x->msys || (x->mflen >= 3 && memcmp(t + x->mfile + x->mflen - 3, ".h\"", 3) == 0);
+    if (x->kind == IT_FN && x->keep_inline == 1 && !from_hdr &&
+        fn_weight(t, x->st, x->en) > 4096)
+      x->keep_inline = 0;
+  }
   /* A name kept static inline keeps its prototypes as written; every other
      function's prototypes lose `static` and any inline word. */
-  int nfn = 0; size_t fn_bytes = 0;
-  for (int k = 0; k < nit; k++)
-    if (it[k].kind == IT_FN && !it[k].keep_inline) { nfn++; fn_bytes += fn_weight(t, it[k].st, it[k].en); }
+  int nfn = 0; size_t var_bytes = 0;
+  for (int k = 0; k < nit; k++) {
+    if (it[k].kind == IT_FN && !it[k].keep_inline) nfn++;
+    else if (it[k].kind == IT_VAR) var_bytes += it[k].en - it[k].st;
+  }
+  /* LPT bin-packing: assign non-inline functions largest-first to the lightest
+     part so heavy functions spread across cores instead of clumping together
+     in source order. Each part still emits its items in original text order. */
+  int *fn_part = cs_malloc(sizeof(int) * (size_t)(nit + 1));
+  FnWeight *fw = cs_malloc(sizeof(FnWeight) * (size_t)(nfn + 1));
+  int fi = 0;
+  for (int k = 0; k < nit; k++) {
+    fn_part[k] = 0;
+    if (it[k].kind == IT_FN && !it[k].keep_inline) {
+      fw[fi].w = fn_weight(t, it[k].st, it[k].en);
+      fw[fi].idx = k;
+      fi++;
+    }
+  }
+  if (nfn > 1) qsort(fw, (size_t)nfn, sizeof *fw, cmp_fn_weight_desc);
+  size_t *part_w = cs_calloc((size_t)nparts, sizeof(size_t));
+  /* part 0 also holds file-scope variable definitions (lighter per byte than code) */
+  part_w[0] = var_bytes / 4;
+  for (int i = 0; i < nfn; i++) {
+    int best = 0;
+    for (int p = 1; p < nparts; p++) if (part_w[p] < part_w[best]) best = p;
+    fn_part[fw[i].idx] = best;
+    part_w[best] += fw[i].w;
+  }
+  free(part_w);
+  free(fw);
   /* sorted names of the inline-kept functions, for the prototype rule */
   int ninl = 0;
   const char **inl = cs_malloc(sizeof(char *) * (size_t)(nit + 1));
@@ -766,7 +828,7 @@ int c_split(const char *pre_path, const char *out_dir, int nparts,
 
   snprintf(hdr_path, hdr_sz, "%s/sp_split.h", out_dir);
   FILE *h = fopen(hdr_path, "wb");
-  if (!h) { free(t); free(it); free(inl); return -1; }
+  if (!h) { free(t); free(it); free(inl); free(fn_part); return -1; }
   FILE **pf = cs_calloc((size_t)nparts, sizeof(FILE *));
   for (int p = 0; p < nparts; p++) {
     snprintf(part_paths[p], 4096, "%s/sp_part%d.c", out_dir, p);
@@ -777,11 +839,9 @@ int c_split(const char *pre_path, const char *out_dir, int nparts,
   if (!ok) {
     fclose(h);
     for (int p = 0; p < nparts; p++) if (pf[p]) fclose(pf[p]);
-    free(pf); free(t); free(it); free(inl);
+    free(pf); free(t); free(it); free(inl); free(fn_part);
     return -1;
   }
-  size_t per = fn_bytes / (size_t)nparts + 1, acc = 0;
-  int cur = 0;
   Out oh;
   out_init(&oh, h, out_dir, "h");
   Out *op = cs_calloc((size_t)nparts, sizeof(Out));
@@ -825,19 +885,18 @@ int c_split(const char *pre_path, const char *out_dir, int nparts,
           out_advance(&oh, t, x->st, x->en, 1);
         }
         else {
+          int dst = fn_part[k];
           out_sync(&oh, t, x);
           put_stripped(oh.f, t, x->st, x->body, 1);
           fputs(";\n", oh.f);
           out_advance(&oh, t, x->st, x->body, 1);
           /* the storage words go from the declaration only: the body's own
              `static` locals stay static */
-          out_sync(&op[cur], t, x);
-          put_stripped(op[cur].f, t, x->st, x->body, 1);
-          fwrite(t + x->body, 1, x->en - x->body, op[cur].f);
-          fputc('\n', op[cur].f);
-          out_advance(&op[cur], t, x->st, x->en, 1);
-          acc += fn_weight(t, x->st, x->en);
-          if (acc >= per * (size_t)(cur + 1) && cur < nparts - 1) cur++;
+          out_sync(&op[dst], t, x);
+          put_stripped(op[dst].f, t, x->st, x->body, 1);
+          fwrite(t + x->body, 1, x->en - x->body, op[dst].f);
+          fputc('\n', op[dst].f);
+          out_advance(&op[dst], t, x->st, x->en, 1);
         }
         break;
     }
@@ -852,7 +911,7 @@ int c_split(const char *pre_path, const char *out_dir, int nparts,
     out_side_end(&op[p]);
     if ((op[p].bad | ferror(pf[p]) | (fclose(pf[p]) != 0)) && !bad_path) bad_path = part_paths[p];
   }
-  free(op); free(ptag); free(pf); free(t); free(it); free(inl);
+  free(op); free(ptag); free(pf); free(t); free(it); free(inl); free(fn_part);
   if (bad_path) {
     fprintf(stderr, "spinel: writing %s failed (%s); compiling the C as one unit instead\n", bad_path, strerror(errno));
     return -1;
@@ -918,42 +977,10 @@ static int jump_hash(uint64_t key, int nb) {
 
 /* A name -> index map. The keys are not copied: they are item names,
    pragma words and the declaration table's own copies, which outlive it. */
-typedef struct {
-  const char **key;
-  size_t *klen;
-  int *val;
-  size_t cap, n;
-} NameMap;
-
-static int nm_find(const NameMap *m, const char *s, size_t l) {
-  if (!m->cap) return -1;
-  size_t i = (size_t)fnv1a64_n(s, l) & (m->cap - 1);
-  for (; m->key[i]; i = (i + 1) & (m->cap - 1))
-    if (m->klen[i] == l && memcmp(m->key[i], s, l) == 0) return m->val[i];
-  return -1;
-}
-
-static void nm_put(NameMap *m, const char *s, int v) {
-  if ((m->n + 1) * 2 > m->cap) {
-    NameMap g = { NULL, NULL, NULL, m->cap ? m->cap * 2 : 1024, 0 };
-    g.key = cs_calloc(g.cap, sizeof *g.key);
-    g.klen = cs_calloc(g.cap, sizeof *g.klen);
-    g.val = cs_calloc(g.cap, sizeof *g.val);
-    for (size_t i = 0; i < m->cap; i++) if (m->key[i]) nm_put(&g, m->key[i], m->val[i]);
-    free(m->key); free(m->klen); free(m->val);
-    *m = g;
-  }
-  size_t l = strlen(s);
-  size_t i = (size_t)fnv1a64_n(s, l) & (m->cap - 1);
-  for (; m->key[i]; i = (i + 1) & (m->cap - 1))
-    if (m->klen[i] == l && memcmp(m->key[i], s, l) == 0) { m->val[i] = v; return; }
-  m->key[i] = s; m->klen[i] = l; m->val[i] = v; m->n++;
-}
-
-static void nm_free(NameMap *m) {
-  free(m->key); free(m->klen); free(m->val);
-  memset(m, 0, sizeof *m);
-}
+typedef SpStrIntMap NameMap;
+static int nm_find(const NameMap *m, const char *s, size_t l) { return sp_strint_get_n(m, s, l, -1); }
+static void nm_put(NameMap *m, const char *s, int v) { sp_strint_put_ref(m, s, v, 1024); }
+static void nm_free(NameMap *m) { sp_strint_free_refs(m); }
 
 /* A declaration-table entry: what a unit that names `name` but does not
    hold its first declaration needs to compile. Entries are added in text
@@ -1420,6 +1447,7 @@ static const char *cs_program_family(const char *name) {
   if (strncmp(name, "_sym_", 5) == 0 || strncmp(name, "sp_dsym_", 8) == 0) return "sym";
   for (size_t k = 0; k < sizeof sym / sizeof sym[0]; k++) if (strcmp(name, sym[k]) == 0) return "sym";
   if (strncmp(name, "sp_re_pat_", 10) == 0) return "re";
+  if (strncmp(name, "sp_dtab_", 8) == 0) return "dtab";   /* the run-time method table (codegen_dsend.c) */
   if (strcmp(name, "sp_bigl") == 0 || strcmp(name, "sp_bigl_s") == 0) return "bigl";
   return name;
 }
@@ -1672,6 +1700,8 @@ static int cs_write_headers(Split *S, CSplitResult *res) {
   }
   free(pins);
   int nrt = orr.nside, npg = opp.nside;
+  out_side_end(&orr);
+  out_side_end(&opp);
   int bad = cs_out_close(&orr) | cs_out_close(&opp);
   if (bad) return -1;
   int keep = S->opts->keep_markers;
@@ -1740,7 +1770,6 @@ static int cs_write_unit(Split *S, int ui, CSplitUnit *cu, const CSplitUnit *don
      would compile one object for two units */
   for (int k = 0; k < ndone; k++)
     if (strcmp(done[k].path, cu->path) == 0) {
-      if (getenv("SPINEL_SPLIT_DEBUG")) fprintf(stderr, "c_split_units: declined: %s and %s are both %s\n", done[k].label, cu->label, cu->path);
       remove(tmp); return -1;
     }
   if (rename(tmp, cu->path) != 0) { remove(tmp); return -1; }
@@ -1830,7 +1859,6 @@ int c_split_units(const char *pre_path, const char *out_dir, const CSplitOpts *o
   S.t = t; S.n = tn; S.opts = opts; S.dir = out_dir;
   int rc = cs_lex(t, tn, &S.it, &S.nit, &S.up, &S.nup);
   if (rc == 0 && cs_regions(S.it, S.nit, t) != 0) {
-    if (getenv("SPINEL_SPLIT_DEBUG")) fprintf(stderr, "c_split_units: declined: no return from the runtime header\n");
     rc = -1;
   }
   if (rc == 0) {

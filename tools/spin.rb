@@ -70,11 +70,15 @@ usage: spin <command> [args]
   search [term]        find packages in the index (name, latest, repo)
   remove <name>        drop a dependency + relock
   lock | fetch | vendor  resolve deps / warm the cache / copy into vendor/
-  build [target..]     build bin/ executables into build/bin/
+  build [target..] [-- flags]
+                       build bin/ executables into build/bin/
                        (--debug / -g: debuggable -O0 build for lldb/gdb;
                         also SPIN_DEBUG=1; applies to build/run/test)
   run [target] [-- a]  build, then run one executable
-  test [file..]        build and run test/*.rb against expectations
+  test [file..] [-- flags]
+                       build and run test/*.rb against expectations
+                       (build and test pass the flags after `--` to the
+                        compiler, such as --int-overflow=wrap)
   trust <name>         always allow <name>'s declared native build steps
                        (one run: --allow-native-build on build/run/test/flags,
                         or SPIN_ALLOW_NATIVE_BUILD=1)
@@ -398,8 +402,9 @@ end
 # had no way to keep it out (#4105).
 #
 # The globs are expanded here rather than matched at each candidate, so
-# path_excluded? stays an exact compare, and naming a directory prunes its
-# whole subtree (collect_c consults it before it recurses).
+# path_excluded? compares a path with each entry and the paths under it, and
+# naming a directory prunes its whole subtree (collect_c consults it before it
+# recurses, native_sources for each declared file).
 def native_excludes(dir)
   mf = File.join(dir, "spin.toml")
   return "" unless File.exist?(mf)
@@ -418,14 +423,15 @@ def native_excludes(dir)
     next if g == ""
     Dir.glob(File.join(dir, g)).each do |hit|
       out += "\n" unless out == ""
-      out += hit
+      out += File.expand_path(hit)
     end
   end
   out
 end
 
 def path_excluded?(p2, excl)
-  excl.split("\n").each { |x| return true if x != "" && p2 == x }
+  full = File.expand_path(p2)
+  excl.split("\n").each { |x| return true if x != "" && (full == x || full.start_with?(x + "/")) }
   false
 end
 
@@ -484,8 +490,9 @@ end
 # halves of a package are declared: `.rb` by being required, `.c` by being
 # listed. No `sources` key means the package carries no C.
 #
-# Globs are allowed and expanded here, so `path_excluded?` and the undeclared
-# census below stay exact compares. `*.c` is deliberately expressible: it is the
+# Globs are allowed and expanded here, so `path_excluded?` compares a path with
+# each entry and the paths under it, and the undeclared census below is an exact
+# compare. `*.c` is deliberately expressible: it is the
 # old behaviour, minus spinel's own output, which the banner check still removes
 # whether or not a glob matched it -- an allow-list cannot recognise a generated
 # file that landed under a name the author declared.
@@ -500,8 +507,8 @@ def native_sources(dir, excl)
     Dir.glob(File.join(dir, g)).each do |p2|
       next if File.directory?(p2)
       next unless p2.end_with?(".c")
-      next if path_excluded?(p2, excl)
       hits += 1
+      next if path_excluded?(p2, excl)
       if spinel_emitted_c?(p2)
         $spin_emitted_c += p2 + "\n"
       else
@@ -1128,8 +1135,29 @@ def resolve_deps(root, offline)
         queue.push(d2)
       elsif url != ""
         want = lock.get("lock." + dep, "ref")
+        # The pin is the commit the manifest asked for when it was locked. A
+        # manifest whose git URL or ref has changed since asks for another,
+        # so the pin is dropped and the dependency resolved again, as an index
+        # pin outside its constraint is reselected below: bumping `ref` from
+        # one tag to the next used to keep the old tag's commit until
+        # spin.lock was deleted. A lock written before `requested` was
+        # recorded keeps its pin unless the URL changed.
+        moved = false
+        if want != ""
+          lt = "lock." + dep
+          moved = lock.get(lt, "git") != url
+          moved = true if lock.table_keys(lt).include?("requested") && lock.get(lt, "requested") != ref
+          if moved
+            $stderr.puts "spin: spin.lock pins " + dep + " for another git source or ref; resolving it again"
+            want = ""
+          end
+        end
         rec = ""
         if offline
+          # Offline nothing can say which commit the new ref names, and the
+          # vendored copy is the old pin's: resolving it there would lock
+          # that copy under the new ref. So a moved pin is refused offline.
+          spin_die("--offline: " + dep + "'s git source or ref changed since spin.lock; resolve it online first (spin lock)") if moved
           hit = ""
           Dir.glob(cache_packages_dir + "/" + dep + "-*").each do |h|
             st = File.join(h, ".spin-sha")
@@ -1147,7 +1175,7 @@ def resolve_deps(root, offline)
         # want may be "" (no spin.lock yet): split drops the trailing empty
         # field, so read the SHA defensively rather than trusting parts[2].
         sha = parts.length > 2 ? parts[2] : ""
-        out += dep + "\t" + parts[0] + "\t" + parts[1] + "\tgit\t" + url + "\x01" + sha + "\n"
+        out += dep + "\t" + parts[0] + "\t" + parts[1] + "\tgit\t" + url + "\x01" + sha + "\x01" + ref + "\n"
         queue.push(parts[0])
       else
         # a plain string value is an index constraint: foo = "~> 1.2" / "*";
@@ -1196,12 +1224,46 @@ end
 
 # --- manifest ----------------------------------------------------------------
 
+# True for "build.<i>", the table of a [[build]] entry
+def build_entry_table?(table)
+  table.start_with?("build.") && table[6..-1].to_i.to_s == table[6..-1]
+end
+
+# The keys spin and its tools (tools/cext-build.rb, tools/gen_package_facts.rb)
+# read in a spin.toml table, newline-packed: "*" for [dependencies], whose
+# keys are package names, and "" for a table read for none
+def manifest_keys_read(table)
+  return "*" if table == "dependencies"
+  return "name\nversion\nsources\nexclude\nallocator\nboot\nrides" if table == "package"
+  return "default" if table == "features"
+  return "libs\npkg_config" if table == "native"
+  return "module\nentries" if table == "ext"
+  return "init\nsources\ncflags\nlibs\ninit_imports\nrequire" if table.start_with?("cext.")
+  return "workdir\ncommand\nartifacts\nfeatures\nexclude\npatches" if build_entry_table?(table)
+  ""
+end
+
+# A line on stderr for each key of the manifest that is read in none of
+# these tables, such as `[build] spinel-flags`
+def warn_unread_manifest_keys(toml)
+  toml.table_names.each do |table|
+    known = manifest_keys_read(table)
+    next if known == "*"
+    names = known.split("\n")
+    shown = build_entry_table?(table) ? "[[build]] " : (table == "" ? "" : "[#{table}] ")
+    toml.table_keys(table).each do |key|
+      $stderr.puts "spin: spin.toml: #{shown}#{key} is ignored (spin reads no such setting)" unless names.include?(key)
+    end
+  end
+end
+
 class Project
   attr_reader :root, :name, :dep_paths, :allocator
 
   def initialize(root)
     @root = root
     toml = TomlDoc.parse(File.read(File.join(root, "spin.toml")))
+    warn_unread_manifest_keys(toml)
     nm = toml.get("package", "name")
     if nm == ""
       base = File.basename(root)
@@ -1430,12 +1492,14 @@ end
 # --- staleness (newest input mtime vs output mtime) --------------------------
 
 # Return the newest source/configuration mtime, excluding generated, vendored,
-# and hidden directories from the recursive project scan.
-def newest_mtime(dir, newest)
+# and hidden directories from the recursive project scan. `skip` names a
+# child of dir left out: the project's test/ for an executable, which no
+# bin/*.rb requires (a test edit rebuilt every executable).
+def newest_mtime(dir, newest, skip = nil)
   Dir.children(dir).each do |e|
     next if e.start_with?(".")   # .git and friends
     p2 = File.join(dir, e)
-    next if e == "build" || e == "vendor"
+    next if e == "build" || e == "vendor" || e == skip
     if File.directory?(p2)
       newest = newest_mtime(p2, newest)
     elsif e.end_with?(".rb") || e.end_with?(".rbs") || e.end_with?(".c") || e.end_with?(".h") || e == "spin.toml"
@@ -1468,8 +1532,10 @@ end
 
 # Return the newest project, dependency, compiler, or runtime archive mtime
 # so build and test caches invalidate after runtime-only toolchain updates.
-def inputs_mtime(prj)
-  newest = newest_mtime(prj.root, 0)
+# The executables' inputs leave the project's test/ out (tests: false); the
+# test binaries' take it.
+def inputs_mtime(prj, tests: true)
+  newest = newest_mtime(prj.root, 0, tests ? nil : "test")
   prj.dep_paths.each { |d| newest = newest_mtime(d, newest) }
   # Runtime-only changes relink the archives without changing the compiler.
   # Use the same prerequisites we hand external builds through flags --deps.
@@ -1638,6 +1704,24 @@ end
 # while the build reports success (#4098).
 EMIT_ONLY_FLAGS = ["-c", "-S", "--emit-rbs", "--emit-types",
                    "--emit-symbol-map", "--dump-ast"]
+
+# The words after `--` of `spin build` and `spin test`, each one shell word
+# (sh_word), for the compile command's /bin/sh: `-- -I 'inc dir'` is one
+# directory
+def compiler_words(args)
+  args.map { |a| sh_word(a) }.join(" ")
+end
+
+# Dies on an emit-only flag among the words after `--` of `spin <cmd>`,
+# which writes its executables under dest.
+def refuse_emit_only(words, cmd, dest)
+  words.each do |a|
+    if EMIT_ONLY_FLAGS.include?(a)
+      spin_die("`#{a}` produces no executable, and `spin #{cmd}` writes one to " \
+               "#{dest} -- run the compiler directly for that")
+    end
+  end
+end
 
 def pack_copy(src, dst)
   File.write(dst, File.read(src))
@@ -1903,16 +1987,10 @@ def cmd_pack(prj, targets, outdir)
 end
 
 def cmd_build(prj, targets, extra)
-  extra.split(" ").each do |a|
-    if EMIT_ONLY_FLAGS.include?(a)
-      spin_die("`#{a}` produces no executable, and `spin build` writes one to " \
-               "build/bin/ -- run the compiler directly for that")
-    end
-  end
   bins = prj.bins
   spin_die("no bin/*.rb executables to build (a library is exercised via `spin test`)") if bins.empty?
   targets = bins if targets.empty?
-  need = inputs_mtime(prj)
+  need = inputs_mtime(prj, tests: false)
   # Declared native builds run first (vendor/ is excluded from the mtime
   # sweep, so a rebuilt artifact's own mtime is what re-triggers the link).
   prj.native_build_libs.split("\n").each do |l|
@@ -1973,11 +2051,14 @@ end
 
 # --- test --------------------------------------------------------------------
 
-def cmd_test(prj, files, regen)
+def cmd_test(prj, files, regen, extra)
   tests = prj.tests
   spin_die("no test/*.rb files") if tests.empty?
   tests = files.map { |f| File.basename(f) } unless files.empty?
-  tdir = File.join(prj.root, "build/test")
+  # A run with compiler flags after `--` builds into build/test-flags/ and
+  # compiles each test on each run, as `spin build` does with them: the
+  # binaries build/test/ reuses stay the default build's.
+  tdir = File.join(prj.root, extra == "" ? "build/test" : "build/test-flags")
   Dir.mkdir(File.join(prj.root, "build")) unless Dir.exist?(File.join(prj.root, "build"))
   Dir.mkdir(tdir) unless Dir.exist?(tdir)
   inc = ""
@@ -2007,7 +2088,7 @@ def cmd_test(prj, files, regen)
   bins = tests.map { |t| File.join(tdir, t[0..-4]) }
   # A binary newer than the freshness bound is still valid -- reuse it (marked
   # "(cached)") and skip the dominant recompile cost.
-  cached = tests.map { |t| b = File.join(tdir, t[0..-4]); File.exist?(b) && File.mtime(b).to_i > need }
+  cached = tests.map { |t| b = File.join(tdir, t[0..-4]); extra == "" && File.exist?(b) && File.mtime(b).to_i > need }
   # Phase 1: compile every stale test in PARALLEL. cc is the whole cost (the
   # spinel frontend is ~1ms) and the files are independent, so hand the compile
   # commands to `xargs -P` and let it saturate the cores -- ~ncores faster than
@@ -2025,20 +2106,22 @@ def cmd_test(prj, files, regen)
     # answered ok with exit 0 (#4085). What exists after this phase is now
     # what this phase produced.
     File.delete(bins[i]) if File.exist?(bins[i])
-    cmds.push(compile_cmd(prj, File.join(prj.root, "test", tests[i]), bins[i], "-O 1"))
+    cmds.push(compile_cmd(prj, File.join(prj.root, "test", tests[i]), bins[i], extra == "" ? "-O 1" : "-O 1 " + extra))
   end
   unless cmds.empty?
     # `nproc` is GNU coreutils; BSD/macOS answers via sysctl.
     nproc = `nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null`.to_i
     nproc = 1 if nproc < 1
     cf = File.join(tdir, ".compile-cmds")
-    File.write(cf, cmds.join("\n") + "\n")
-    # One compile command per input line. GNU xargs takes the delimiter
-    # explicitly (-d); BSD xargs has no -d, but -I already reads one
-    # line per command -- it just caps the substituted command at 255
-    # bytes unless -S raises the limit (65522 is the documented max),
-    # and GNU rejects -S. Pick the flag set by flavor.
-    flavor = `xargs --version 2>/dev/null`.include?("GNU") ? "-d '\\n'" : "-S 65522"
+    File.write(cf, cmds.join("\0") + "\0")
+    # One compile command per NUL-terminated item: under -0 both GNU and
+    # BSD xargs take quotes and backslashes as plain characters, so a
+    # quoted word (`-- -I 'inc dir'`) reaches `sh -c` as written. BSD
+    # xargs read a newline-separated line with its quotes removed. BSD -I
+    # caps the substituted command at 255 bytes unless -S raises the
+    # limit (65522 is the documented max), and GNU rejects -S. Pick the
+    # flag set by flavor.
+    flavor = `xargs --version 2>/dev/null`.include?("GNU") ? "-0" : "-0 -S 65522"
     system("xargs -P #{nproc} #{flavor} -I CMD sh -c CMD < #{cf}")
     File.delete(cf) if File.exist?(cf)
   end
@@ -2092,6 +2175,9 @@ def lock_from_records(prj)
     if f[3] == "git" || f[3] == "index"
       us = f[4].split("\x01")
       lines.push("git = \"" + us[0] + "\"\nref = \"" + us[1] + "\"\n")
+      # the manifest's ref the pin answers, "" for the default branch; split
+      # drops a trailing empty field, so it is read defensively
+      lines.push("requested = \"" + (us.length > 2 ? us[2] : "") + "\"\n") if f[3] == "git"
     else
       lines.push("path = \"" + f[4] + "\"\n")
     end
@@ -2340,7 +2426,7 @@ def cmd_publish(root, repo_override, ref_override, direct)
   # hard test gate (R8): a package publishes with passing tests or not at all
   prj = Project.new(root)
   spin_die("publish requires tests: add test/*.rb (spin test)") if prj.tests.empty?
-  cmd_test(prj, [], false)   # exits non-zero on any failure
+  cmd_test(prj, [], false, "")   # exits non-zero on any failure
 
   # write the index entry
   index_refresh(false)
@@ -2857,7 +2943,8 @@ when "build", "run", "test", "clean"
     extra = ""
     if rest.include?("--")
       di = rest.index("--").to_i
-      extra = rest[(di + 1)..-1].join(" ")
+      refuse_emit_only(rest[(di + 1)..-1], "build", "build/bin/")
+      extra = compiler_words(rest[(di + 1)..-1])
       # `rest[0, di]`, not `rest[0..(di - 1)]`: with `--` first (`spin build --
       # --profile`, no target named) di is 0 and `rest[0..-1]` is the WHOLE
       # array, so `--` survives as a build target and the run dies with
@@ -2869,9 +2956,17 @@ when "build", "run", "test", "clean"
   when "run"
     cmd_run(prj, rest)
   when "test"
+    # as for build: the words after `--` are compiler flags
+    extra = ""
+    if rest.include?("--")
+      di = rest.index("--").to_i
+      refuse_emit_only(rest[(di + 1)..-1], "test", "build/test-flags/")
+      extra = compiler_words(rest[(di + 1)..-1])
+      rest = rest[0, di]
+    end
     regen = rest.include?("--regen")
     files = rest.reject { |a| a.start_with?("--") }
-    cmd_test(prj, files, regen)
+    cmd_test(prj, files, regen, extra)
   when "clean"
     run_command("rm -rf #{File.join(prj.root, 'build')}")
     puts "cleaned"

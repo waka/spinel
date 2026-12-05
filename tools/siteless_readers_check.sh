@@ -19,16 +19,24 @@ cd "$ROOT" || exit 2
 # Entries added by the S2-ASKS PR, in three groups. The program-level dispatchers, each emitted once per program for
 # every class (a switch on the class id): emit_user_coerce_dispatch and emit_obj_succ_dispatch (the numeric hooks),
 # hash_reader_ivar (the key hash of a class whose `hash` is a reader), emit_cls_answers_dispatch (Struct's members and
-# keyword_init?), emit_exc_text_tail (the exception text hooks), emit_display_overrides
-# (the object display hooks), emit_obj_to_str_bridge (implicit String conversion), and
-# emit_exc_reinit_dispatch (the initializer for errors the runtime raises). No call
+# keyword_init?) and cls_record_obj_fallback (whether Object has a method of either name the other class values
+# answer), emit_exc_text_tail (the exception text hooks), emit_display_overrides
+# (the object display hooks), emit_obj_to_str_bridge (implicit String conversion),
+# emit_exc_reinit_dispatch (the initializer for errors the runtime raises), and user_aset_absent (the `[]=` hook's
+# NoMethodError arm for a class with neither `[]=` nor method_missing). No call
 # stands behind an arm: the switch is the class's, so its question is the table's with no site, asked for every class
-# of the program, as the others of this list are. The readers of the compiler's own synthesized helper: obj_each_elems_text
+# of the program, as the others of this list are. The readers of the compiler's own synthesized helpers: obj_each_elems_text,
+# obj_each_gen_text (its `__to_enum_each`)
 # and an_phase_procs, for every class an `__enum_to_a` call may reach (its `each` and `__enum_to_a`), whose call is a
 # synthesized node that names no method of the program's. The singleton-override readers (sg_delegate_scope,
 # sg_override_ret and emit_method's early-call arm): the delegate they build answers a call that runs on an object
 # without the override (a dup, or the object before its def ran), after any later redefinition of the parent's method, so
 # no point of the load is that call's own; the table's method is the answer until the entries of step 4.
+# The stream writer's readers (user_write_scope and widen_stream_writer_params): the write of an object stored into
+# $stdout or $stderr is reached by every bare puts or print, through the stream, at run time (sp_poly_puts_to and its
+# sp_user_write_hook), so its dispatch is one switch for every class, as emit_user_to_io_dispatch's is, and no call
+# names `write`; the widening of its parameters takes the same no-site answer, so the arm the switch emits finds the
+# slots it hands its boxed arguments to.
 FUNCS="
 src/analyze_infer.c:class_any_cmethod_eqq
 src/analyze_util.c:class_coerce_emittable
@@ -42,10 +50,12 @@ src/codegen.c:user_deconstruct_scope
 src/compiler.c:prog_has_cls_user_display
 src/analyze.c:pdn_lookup
 src/analyze.c:synth_enum_to_a
+src/analyze.c:synth_enum_stream
 src/analyze.c:synth_struct_each
 src/analyze.c:synth_to_enum_generators
 src/analyze.c:bsu_own_method
 src/analyze.c:desugar_builtin_method_obj
+src/analyze.c:bam_make_kernel_wrapper
 src/analyze_desugar.c:desugar_array_at
 src/analyze_desugar.c:desugar_array_first_last
 src/analyze_desugar.c:desugar_enum_walk_calls
@@ -65,10 +75,15 @@ src/codegen.c:exc_text_method
 src/codegen.c:range_rat_walk_own_def
 src/codegen.c:user_aset_scope
 src/codegen.c:obj_to_ary_method
+src/codegen.c:obj_to_ary_needs
+src/codegen.c:obj_dig_method
 src/codegen.c:obj_to_a_method
+src/codegen.c:obj_to_a_needs
 src/codegen.c:class_is_hashkey
 src/codegen.c:class_to_io_dispatched
 src/codegen.c:emit_user_to_io_dispatch
+src/codegen.c:user_write_scope
+src/analyze_pass.c:widen_stream_writer_params
 src/codegen.c:class_is_hashonly_key
 src/codegen.c:class_is_valuekey
 src/codegen.c:emit_user_op_dispatch
@@ -90,24 +105,29 @@ src/codegen.c:emit_user_coerce_dispatch
 src/codegen.c:emit_obj_succ_dispatch
 src/codegen.c:hash_reader_ivar
 src/codegen.c:emit_cls_answers_dispatch
+src/codegen.c:cls_record_obj_fallback
+src/codegen.c:user_aset_absent
 src/codegen.c:emit_exc_text_tail
 src/codegen.c:sg_delegate_scope
 src/codegen.c:emit_method
 src/analyze_pass.c:sg_override_ret
 src/codegen.c:obj_each_elems_text
+src/codegen.c:obj_each_gen_text
 src/analyze.c:oa_copy_name
-src/codegen_stmt.c:exc_message_boxed_call
 src/codegen.c:obj_to_json_method
 src/codegen.c:obj_to_json_guarded
+src/codegen.c:obj_to_json_root
+src/codegen.c:obj_to_json_in_chain
 src/codegen.c:array_user_inspect_mi
 src/codegen_call_class.c:emit_refl_im_params
 src/analyze_util.c:class_value_bind_call_target
 src/call_plan.c:cplan_to_ary_entries
-src/analyze_pass.c:bs_object_to_ary
+src/call_plan.c:cplan_value_to_ary
 src/codegen.c:emit_kconv_bridge
 src/codegen_call.c:emit_poly_enum_for
 src/analyze.c:an_phase_procs
 src/analyze_desugar.c:send_split_by_owner
+src/analyze_desugar.c:reduce_sym_split_by_owner
 src/analyze_pass.c:bare_call_on_class
 src/analyze_desugar.c:dsend_class_names
 "

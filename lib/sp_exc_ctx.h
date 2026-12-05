@@ -20,10 +20,10 @@
    SP_CATCH_STACK_MAX) goes to the archive's build, and a program compiled
    with another value fails to link (sp_exc_stacks_<exc>_<catch>). */
 #ifndef SP_EXC_STACK_MAX
-#define SP_EXC_STACK_MAX 64
+#define SP_EXC_STACK_MAX 1024
 #endif
 #ifndef SP_CATCH_STACK_MAX
-#define SP_CATCH_STACK_MAX 64
+#define SP_CATCH_STACK_MAX 1024
 #endif
 #define SP_EXC_DEPTHS_SYM_(e, c) sp_exc_stacks_##e##_##c
 #define SP_EXC_DEPTHS_SYM(e, c) SP_EXC_DEPTHS_SYM_(e, c)
@@ -73,6 +73,7 @@ typedef struct {
   int hooked;                        /* sp_at_exit_inherited */
   void *pcause;                      /* sp_pending_cause */
   void *icause;                      /* sp_inflight_cause: the exception an ensure body runs for */
+  int mmw;                           /* sp_exc_mm_why */
   sp_poly_recur_frame *rrf; int rrn, rrcap;  /* sp_poly_recur_stack prefix [0..sp_poly_recur_top) */
   int *rrem, *rrcm, *rrbm;           /* the walk-path marks of the exception, catch and break arms */
   int *erm, *ersm, *crm;             /* the GC-root and rescue-stack watermarks of the exception
@@ -97,6 +98,7 @@ typedef struct {
 
 void *sp_exc_ctx_new(void);
 void sp_exc_ctx_free(void *p);
+void sp_exc_ctx_free_loaded(void *p);
 void sp_exc_ctx_mark(void *p);   /* GC: a suspended fiber's carried exc objects */
 
 /* The stacks the two helpers below read, declared (and documented) with the
@@ -106,6 +108,15 @@ extern SP_TLS int sp_poly_recur_mark[SP_EXC_STACK_MAX];
 extern SP_TLS void *sp_exc_handling[SP_EXC_STACK_MAX];
 extern SP_TLS int sp_rescue_sp;
 extern SP_TLS int sp_at_exit_inherited;
+/* Why the running code last called a method_missing for a call that found
+   no method, as CRuby's execution context keeps it (method_missing_reason):
+   0 none was found, 1 a variable-like call's (`f`), 2 a super's, with 4
+   set until the hook it is for starts. The compiled code sets it where it
+   makes that call, each hook takes it at its start (0 where no call set it
+   for that hook), and the error a method_missing's super into
+   BasicObject's raises reads it (NameError for 1). Per fiber, as the
+   handlers are: it travels with the context. */
+extern SP_TLS int sp_exc_mm_why;
 #ifdef SP_CEXT
 extern SP_TLS sp_cext_arena_mark sp_exc_cextmark[SP_EXC_STACK_MAX];
 #endif
@@ -125,12 +136,19 @@ SP_NORETURN SP_COLD void sp_stack_too_deep(void);   /* lib/sp_exc.c */
    the check must precede is that first indexed store, not the ++; it opens the
    frame-arming sequence at every arm the codegen emits. The depth is not a
    lexical property: a method whose body is a begin/rescue keeps its frame armed
-   across the calls that body makes, so ordinary recursion 65 deep reaches the
-   end of the array just as 65 nested begins do. Inside a fiber body, and inside
+   across the calls that body makes, so ordinary recursion as deep as the array
+   reaches its end just as that many nested begins do, and raises
+   SystemStackError there (sp_stack_too_deep). Inside a fiber body, and inside
    a thread's, one slot is already spent on the frame the runtime arms around it
-   (sp_exc_arm below), so 63 of the body's own is the last that fits. */
-static inline void sp_exc_check_depth(void) {
+   (sp_exc_arm below). */
+/* The bound alone, for an arm that changes state the raise would leave
+   behind (a mutex taken, a flag set) before its check: the raise comes
+   first, and the arm's own check follows the change with the marks. */
+static inline void sp_exc_check_room(void) {
   if (SP_UNLIKELY(sp_exc_top >= SP_EXC_STACK_MAX)) sp_stack_too_deep();
+}
+static inline void sp_exc_check_depth(void) {
+  sp_exc_check_room();
 #ifdef SP_CEXT
   sp_exc_cextmark[sp_exc_top] = sp_cext_arena_snapshot();
 #endif

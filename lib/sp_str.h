@@ -93,6 +93,7 @@ sp_bool sp_str_valid_encoding(const char*s);
 const char*sp_str_field(const char*s,const char*sep,sp_int n);
 sp_int sp_str_field_count(const char*s,const char*sep);
 const char*sp_str_concat(const char*a,const char*b);
+const char *sp_str_prepend_concat(const char *a, const char *b);   /* String#prepend: b is the receiver */
 const char*sp_str_concat3(const char*a,const char*b,const char*c);
 const char*sp_str_concat4(const char*a,const char*b,const char*c,const char*d);
 const char*sp_str_concat_arr(const char *const *parts,int n);
@@ -144,6 +145,9 @@ sp_StrArray*sp_str_lines(const char*s);
 const char*sp_str_byteslice(const char*s,sp_int start,sp_int len);
 const char*sp_str_byteslice1(const char*s,sp_int i);
 const char*sp_str_byteslice_range(const char*s,sp_int lo,sp_int hi,int excl,int lo_none,int hi_none);
+/* ...resolving the Range against a length taken earlier (bl): CRuby reads the
+   receiver's length before it converts the ends, whose to_int may grow it */
+const char*sp_str_byteslice_range_len(const char*s,sp_int bl,sp_int lo,sp_int hi,int excl,int lo_none,int hi_none);
 const char*sp_str_bytesplice(const char*s,sp_int start,sp_int len,const char*val);
 const char*sp_str_bytesplice5(const char*s,sp_int start,sp_int len,const char*val,sp_int vstart,sp_int vlen);
 int sp_str_splice_encoding(const char *s, const char *val);
@@ -206,6 +210,8 @@ uint32_t*sp_utf8_decode_all(const char*s,size_t*out_n);
 uint32_t*sp_utf8_decode_charset(const char*s,size_t*out_n);
 uint32_t*sp_utf8_decode_charset_n(const char*s,size_t bl,size_t*out_n);
 void sp_str_check_valid(const char*s);
+void sp_str_lstrip_check(const char*s,size_t a,size_t len);
+void sp_str_rstrip_check(const char*s);
 void sp_str_split_into(sp_StrArray*a,const char*s,const char*sep);
 const char*sp_str_undump(const char*s);
 const char*sp_str_succ_impl(const char*s);

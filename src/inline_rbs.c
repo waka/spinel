@@ -4,9 +4,8 @@
  * build without it.
  *
  * The parser calls sp_inline_rbs_run between pm_parse and flatten, when a
- * parse's tree and its comment list are alive together: under
- * --load-model=graph each file's own parse (sp_graph_file), under the inline
- * model the whole spliced program (sp_parse_emit). The pass groups the
+ * parse's tree and its comment list are alive together: each file's own
+ * parse (sp_graph_file). The pass groups the
  * comments into blocks, attaches each annotation to the node it describes,
  * parses it with the rbs C parser and maps its types with the extractor's own
  * map_type (rbs_map.c). The result is a fact on that node, written by flatten
@@ -14,12 +13,13 @@
  *
  *   S <def> rbs_ret <tag>        S <def> rbs_params <tag>,<tag>,...
  *   S <attr_* call> rbs_ivar <tag>
- *   S <class body> rbs_ivars @x=<tag>@<line>@<file>@<col>,...
+ *   S <class/module> rbs_ivars @x=<tag>@<line>@<file>@<col>,...
  *   I <node> rbs_line <line>     I <node> rbs_file <file id>
  *   I <node> rbs_col <col>       S <node> rbs_names <tag>=<type as written>...
  *
  * The analyzer (apply_inline_rbs) finds the method's Scope by its def node
- * and the class through the node's class body, so no class name is matched.
+ * and the class through the class/module node or the attr_* node's class body,
+ * so no class name is matched.
  *
  * Nothing is applied in part. An annotation is applied whole, refused with a
  * located error (a syntax error, two signatures for one method), or ignored
@@ -39,66 +39,43 @@ static ir_held *g_held = NULL;
 static int g_nheld = 0;
 static int g_hold = 0;
 
-/* The file one run of the pass reads: under --load-model=graph each file of
- * the program by itself, with its own parse; under the inline model the
- * spliced program, whose lines the multi-file map takes back to the files
- * they came from. */
+/* The file one run of the pass reads: each file of the program by itself,
+ * with its own parse. */
 typedef struct {
     const char *path;
     int fid;               /* its id in the node table's file list */
     const uint8_t *src;
-    size_t len;
-    size_t *line_starts;   /* byte offset of each line, index 0 = line 1 */
-    int nlines;
     pm_parser_t *pm;
 } ir_file;
 
 static void ir_diag(const ir_file *f, int line, int col, int is_error,
                     const char *fmt, ...) RBS_ATTRIBUTE_FORMAT(5, 6);
-/* Line `bline` of `f` as the file, line and file id it is reported and
- * stamped with: a line of a file's own parse is that already, and a line of
- * the spliced program is mapped back to the file it came from. */
-static void ir_orig(const ir_file *f, int bline, const char **file, int *line, int *fid) {
-    *file = f->path;
-    *line = bline;
-    *fid = sp_line_map_n > 0 && bline <= sp_line_map_n ? sp_line_file[bline] : f->fid;
-    if (sp_line_map_n > 0 && bline >= 1 && bline <= sp_line_map_n && sp_line_orig[bline] > 0) {
-        *file = sp_file_table[sp_line_file[bline]];
-        *line = sp_line_orig[bline];
-    }
-}
 
 /* "file:line" of a line of `f`, for naming a second position in a message */
-static const char *ir_where(const ir_file *f, int bline) {
+static const char *ir_where(const ir_file *f, int line) {
     static char bufs[4][4200];
     static int k = 0;
-    const char *file;
-    int line, fid;
-    ir_orig(f, bline, &file, &line, &fid);
     k = (k + 1) % 4;
-    snprintf(bufs[k], sizeof bufs[k], "%s:%d", file, line);
+    snprintf(bufs[k], sizeof bufs[k], "%s:%d", f->path, line);
     return bufs[k];
 }
 
 static void ir_diag(const ir_file *f, int line, int col, int is_error,
                     const char *fmt, ...) {
     char head[4200], body[2048];
-    const char *file;
-    int bline = line, fid;
-    ir_orig(f, bline, &file, &line, &fid);
-    if (col > 0) snprintf(head, sizeof head, "spinel: %s:%d:%d: %s", file, line, col, is_error ? "" : "warning: ");
-    else snprintf(head, sizeof head, "spinel: %s:%d: %s", file, line, is_error ? "" : "warning: ");
+    if (col > 0) snprintf(head, sizeof head, "spinel: %s:%d:%d: %s", f->path, line, col, is_error ? "" : "warning: ");
+    else snprintf(head, sizeof head, "spinel: %s:%d: %s", f->path, line, is_error ? "" : "warning: ");
     if (is_error) g_inline_errors++;
     va_list ap;
     va_start(ap, fmt);
     vsnprintf(body, sizeof body, fmt, ap);
     va_end(ap);
     if (!g_hold) { fprintf(stderr, "%s%s\n", head, body); return; }
-    g_held = (ir_held *) realloc(g_held, sizeof(ir_held) * (size_t) (g_nheld + 1));
+    g_held = (ir_held *) sp_xrealloc(g_held, sizeof(ir_held) * (size_t) (g_nheld + 1));
     size_t n = strlen(head) + strlen(body) + 1;
-    g_held[g_nheld].text = (char *) malloc(n);
+    g_held[g_nheld].text = (char *) sp_xmalloc(n);
     snprintf(g_held[g_nheld].text, n, "%s%s", head, body);
-    g_held[g_nheld].line = bline;
+    g_held[g_nheld].line = line;
     g_held[g_nheld].col = col;
     g_nheld++;
 }
@@ -175,13 +152,7 @@ static ir_nfact *ir_nfact_for(const ir_file *f, const pm_node_t *node) {
 /* ---- source positions --------------------------------------------------- */
 
 static int ir_line_of(const ir_file *f, size_t off) {
-    int lo = 0, hi = f->nlines - 1;
-    while (lo < hi) {
-        int mid = (lo + hi + 1) / 2;
-        if (f->line_starts[mid] <= off) lo = mid;
-        else hi = mid - 1;
-    }
-    return lo + 1;
+    return (int) pm_newline_list_line(&f->pm->newline_list, f->src + off, f->pm->start_line);
 }
 
 static size_t ir_off(const ir_file *f, const uint8_t *p) { return (size_t) (p - f->src); }
@@ -206,6 +177,7 @@ typedef struct {
     char *owner;           /* the class the declaration belongs to */
     char *lookup;          /* the namespace a bare type name is looked up in first */
     int is_cmethod;
+    int at_top;            /* a def at the top level, a method of Object */
     int in_def;            /* writes: 0 class body / top level, 1 instance method, 2 class method */
     const char *self_class;   /* a def or attribute of a class's instances: owner, which `self` names; else NULL */
     ir_ann **anns;
@@ -218,7 +190,7 @@ typedef struct {
     int is_def;            /* 0 class/module body, 1 method, 2 singleton class, 3 block */
     char *owner;           /* for a class body: its qualified name */
     char *lookup;
-    const pm_node_t *body; /* a class body: its statements, which carry its `# @rbs @x:` facts */
+    const pm_node_t *node; /* a class/module node, which carries its `# @rbs @x:` facts */
 } ir_container;
 
 typedef struct {
@@ -237,10 +209,11 @@ typedef struct {
     int in_def;            /* 0, 1 instance method, 2 class method */
     int in_class;          /* directly in a class body, not a module's or a block's */
     int in_sclass;         /* a def directly in owner's `class << self`: one of owner's class methods */
+    int in_block;          /* in a block or lambda body */
 } ir_ctx;
 
 static void ir_name_into(const ir_file *f, pm_constant_id_t id, sbuf_t *out) {
-    pm_constant_t *c = pm_constant_pool_id_to_constant(&f->pm->constant_pool, id);
+    const pm_constant_t *c = sp_pm_constant(f->pm, id);
     if (c != NULL) sbuf_append(out, (const char *) c->start, c->length);
 }
 
@@ -277,7 +250,7 @@ static ir_target *ir_target_new(ir_walk *w, ir_target_kind kind, const pm_node_t
                                 const ir_ctx *cx) {
     if (w->ntargets >= w->ctargets) {
         w->ctargets = w->ctargets ? w->ctargets * 2 : 64;
-        w->targets = (ir_target *) realloc(w->targets, sizeof(ir_target) * (size_t) w->ctargets);
+        w->targets = (ir_target *) sp_xrealloc(w->targets, sizeof(ir_target) * (size_t) w->ctargets);
     }
     ir_target *t = &w->targets[w->ntargets++];
     memset(t, 0, sizeof *t);
@@ -299,7 +272,7 @@ static void ir_container_add(ir_walk *w, const pm_node_t *n, int is_def,
                              const char *owner, const char *lookup) {
     if (w->nconts >= w->cconts) {
         w->cconts = w->cconts ? w->cconts * 2 : 32;
-        w->conts = (ir_container *) realloc(w->conts, sizeof(ir_container) * (size_t) w->cconts);
+        w->conts = (ir_container *) sp_xrealloc(w->conts, sizeof(ir_container) * (size_t) w->cconts);
     }
     ir_container *c = &w->conts[w->nconts++];
     c->start = ir_off(w->f, n->location.start);
@@ -307,12 +280,12 @@ static void ir_container_add(ir_walk *w, const pm_node_t *n, int is_def,
     c->is_def = is_def;
     c->owner = ir_strdup(owner);
     c->lookup = ir_strdup(lookup);
-    c->body = NULL;
+    c->node = NULL;
 }
 
 static bool ir_is_attr_call(const ir_file *f, const pm_call_node_t *call) {
     if (call->receiver != NULL) return false;
-    pm_constant_t *c = pm_constant_pool_id_to_constant(&f->pm->constant_pool, call->name);
+    const pm_constant_t *c = sp_pm_constant(f->pm, call->name);
     if (c == NULL) return false;
     return (c->length == 11 && memcmp(c->start, "attr_reader", 11) == 0)
         || (c->length == 11 && memcmp(c->start, "attr_writer", 11) == 0)
@@ -332,9 +305,9 @@ static bool ir_makes_class(const ir_file *f, const pm_node_t *v) {
     if (v == NULL || !PM_NODE_TYPE_P(v, PM_CALL_NODE)) return false;
     const pm_call_node_t *call = (const pm_call_node_t *) v;
     if (call->receiver == NULL || !PM_NODE_TYPE_P(call->receiver, PM_CONSTANT_READ_NODE)) return false;
-    pm_constant_t *r = pm_constant_pool_id_to_constant(
-        &f->pm->constant_pool, ((const pm_constant_read_node_t *) call->receiver)->name);
-    pm_constant_t *m = pm_constant_pool_id_to_constant(&f->pm->constant_pool, call->name);
+    const pm_constant_t *r = sp_pm_constant(
+        f->pm, ((const pm_constant_read_node_t *) call->receiver)->name);
+    const pm_constant_t *m = sp_pm_constant(f->pm, call->name);
     return (ir_tok_is(r, "Data") && ir_tok_is(m, "define")) || (ir_tok_is(r, "Struct") && ir_tok_is(m, "new")) ||
            (ir_tok_is(r, "Class") && ir_tok_is(m, "new")) || (ir_tok_is(r, "Module") && ir_tok_is(m, "new"));
 }
@@ -343,7 +316,7 @@ static void ir_class_body(ir_ctx *cx, const pm_node_t *container, const pm_node_
                           const char *leaf_path, int is_class) {
     char *owner = ir_join(cx->owner, leaf_path);
     ir_container_add(cx->w, container, 0, owner, cx->owner);
-    cx->w->conts[cx->w->nconts - 1].body = body;
+    cx->w->conts[cx->w->nconts - 1].node = container;
     known_names_add(owner, strlen(owner));
     ir_ctx sub = { cx->w, owner, cx->owner, 0, is_class, 0 };
     if (body != NULL) pm_visit_node(body, ir_visit, &sub);
@@ -422,11 +395,12 @@ static bool ir_visit(const pm_node_t *n, void *data) {
             /* Generic receiverless calls and lambdas preserve the lexical
                class for declarations, but do not declare class-body ivars. */
             ir_container_add(w, n, 3, cx->owner, cx->lookup);
-            if (!cx->in_def && cx->in_class) {
+            if (!cx->in_def && (cx->in_class || !cx->in_block)) {
                 /* a def in `Struct.new do ... end` or `class_eval do` is not
                    necessarily one of the class's own instance methods */
                 ir_ctx sub = *cx;
                 sub.in_class = 0;
+                sub.in_block = 1;
                 pm_visit_child_nodes(n, ir_visit, &sub);
                 return false;
             }
@@ -435,8 +409,8 @@ static bool ir_visit(const pm_node_t *n, void *data) {
             /* `CType = Data.define(...)` makes a class as `class CType` does:
                a relative type name finds it by its scope (#10370) */
             if (!cx->in_def && ir_makes_class(f, ((const pm_constant_write_node_t *) n)->value)) {
-                pm_constant_t *cn = pm_constant_pool_id_to_constant(
-                    &f->pm->constant_pool, ((const pm_constant_write_node_t *) n)->name);
+                const pm_constant_t *cn = sp_pm_constant(
+                    f->pm, ((const pm_constant_write_node_t *) n)->name);
                 if (cn) {
                     char *leaf = ir_strndup((const char *) cn->start, cn->length);
                     char *qn = ir_join(cx->owner, leaf);
@@ -451,10 +425,14 @@ static bool ir_visit(const pm_node_t *n, void *data) {
         case PM_DEF_NODE: {
             const pm_def_node_t *d = (const pm_def_node_t *) n;
             ir_container_add(w, n, 1, cx->owner, cx->lookup);
-            if (!cx->owner[0] || cx->in_def ||
+            /* a def at the top level is a method of Object; `def self.m` there
+               is the main object's own, which no signature describes, and a
+               def in a block or lambda there runs when the block does */
+            if (cx->in_def || (!cx->owner[0] && (d->receiver || cx->in_block)) ||
                 (d->receiver && !PM_NODE_TYPE_P(d->receiver, PM_SELF_NODE))) return false;
             ir_target *t = ir_target_new(w, IT_DEF, n, cx);
             t->is_cmethod = d->receiver != NULL || cx->in_sclass;
+            t->at_top = !cx->owner[0];
             if (cx->in_class && !t->is_cmethod) t->self_class = t->owner;
             /* the line a trailing return annotation is written on: after `)`,
                or after the name of a def with no parentheses */
@@ -477,7 +455,7 @@ static bool ir_visit(const pm_node_t *n, void *data) {
                 if (cx->in_class) t->self_class = t->owner;
                 return false;
             }
-            pm_constant_t *name = pm_constant_pool_id_to_constant(&f->pm->constant_pool, call->name);
+            const pm_constant_t *name = sp_pm_constant(f->pm, call->name);
             if (name && ((name->length == 7 && memcmp(name->start, "include", 7) == 0) ||
                          (name->length == 6 && memcmp(name->start, "extend", 6) == 0) ||
                          (name->length == 7 && memcmp(name->start, "prepend", 7) == 0))) return false;
@@ -514,7 +492,7 @@ struct ir_ann {
 };
 
 static ir_ann *ir_ann_new(ir_ann_shape shape) {
-    ir_ann *a = (ir_ann *) calloc(1, sizeof *a);
+    ir_ann *a = (ir_ann *) sp_xcalloc(1, sizeof *a);
     a->shape = shape;
     return a;
 }
@@ -528,11 +506,11 @@ static void ir_ann_free(ir_ann *a) {
 }
 
 static void ir_ann_add_line(ir_ann *a, const char *s, size_t n, int line, int col) {
-    a->line = (int *) realloc(a->line, sizeof(int) * (size_t) (a->nlines + 1));
-    a->col = (int *) realloc(a->col, sizeof(int) * (size_t) (a->nlines + 1));
-    a->joff = (size_t *) realloc(a->joff, sizeof(size_t) * (size_t) (a->nlines + 1));
+    a->line = (int *) sp_xrealloc(a->line, sizeof(int) * (size_t) (a->nlines + 1));
+    a->col = (int *) sp_xrealloc(a->col, sizeof(int) * (size_t) (a->nlines + 1));
+    a->joff = (size_t *) sp_xrealloc(a->joff, sizeof(size_t) * (size_t) (a->nlines + 1));
     size_t at = a->len + (a->nlines ? 1 : 0);
-    a->text = (char *) realloc(a->text, at + n + 1);
+    a->text = (char *) sp_xrealloc(a->text, at + n + 1);
     if (a->nlines) a->text[a->len] = '\n';
     memcpy(a->text + at, s, n);
     a->text[at + n] = '\0';
@@ -586,7 +564,7 @@ static int ir_find_container(const ir_walk *w, size_t off) {
 }
 
 static void ir_attach(ir_target *t, ir_ann *a) {
-    t->anns = (ir_ann **) realloc(t->anns, sizeof(ir_ann *) * (size_t) (t->nanns + 1));
+    t->anns = (ir_ann **) sp_xrealloc(t->anns, sizeof(ir_ann *) * (size_t) (t->nanns + 1));
     t->anns[t->nanns++] = a;
 }
 
@@ -761,10 +739,14 @@ static bool ir_map(rbs_parser_t *p, rbs_node_t *type, const ir_target *t, sbuf_t
     const char *sv = g_self_scope, *st = g_self_type;
     g_self_scope = strcmp(t->owner, "Object") == 0 ? "" : t->owner;
     g_self_type = t->self_class;
+    g_alias_unresolved = false;
     bool ok = map_type(p, type, t->lookup, out);
+    bool unresolved = g_alias_unresolved;
+    g_alias_unresolved = false;
     g_self_scope = sv;
     g_self_type = st;
-    if (!ok && ir_says_nothing(p, type)) { sbuf_set(out, "-", 1); return true; }
+    if (unresolved) ok = false;
+    if (!ok && !unresolved && ir_says_nothing(p, type)) { sbuf_set(out, "-", 1); return true; }
     if (ok && out->buf && type->location.end_byte > type->location.start_byte)
         ir_names_add(&g_ir_names, out->buf, p->lexer->string.start + type->location.start_byte,
                      (size_t) (type->location.end_byte - type->location.start_byte));
@@ -782,7 +764,7 @@ static int ir_def_params(const ir_file *f, const pm_def_node_t *d, ir_param **ou
     ir_param *ps = NULL;
     const pm_parameters_node_t *pn = d->parameters;
     if (pn == NULL) { *out = NULL; return 0; }
-#define IR_PUSH(nm, k) do { ps = (ir_param *) realloc(ps, sizeof(ir_param) * (size_t) (n + 1)); \
+#define IR_PUSH(nm, k) do { ps = (ir_param *) sp_xrealloc(ps, sizeof(ir_param) * (size_t) (n + 1)); \
         ps[n].name = (nm); ps[n].kind = (k); n++; } while (0)
     for (size_t i = 0; i < pn->requireds.size; i++) {
         const pm_node_t *r = pn->requireds.nodes[i];
@@ -792,9 +774,21 @@ static int ir_def_params(const ir_file *f, const pm_def_node_t *d, ir_param **ou
         IR_PUSH(ir_strdup(s.buf ? s.buf : ""), PM_NODE_TYPE_P(r, PM_REQUIRED_PARAMETER_NODE) ? 'r' : 'x');
         sbuf_free(&s);
     }
-    for (size_t i = 0; i < pn->optionals.size; i++) IR_PUSH(ir_strdup(""), 'o');
+    for (size_t i = 0; i < pn->optionals.size; i++) {
+        sbuf_t s; sbuf_init(&s);
+        ir_name_into(f, ((const pm_optional_parameter_node_t *) pn->optionals.nodes[i])->name, &s);
+        IR_PUSH(ir_strdup(s.buf ? s.buf : ""), 'o');
+        sbuf_free(&s);
+    }
     if (pn->rest) IR_PUSH(ir_strdup(""), '*');
-    for (size_t i = 0; i < pn->posts.size; i++) IR_PUSH(ir_strdup(""), 'p');
+    for (size_t i = 0; i < pn->posts.size; i++) {
+        const pm_node_t *r = pn->posts.nodes[i];
+        sbuf_t s; sbuf_init(&s);
+        if (PM_NODE_TYPE_P(r, PM_REQUIRED_PARAMETER_NODE))
+            ir_name_into(f, ((const pm_required_parameter_node_t *) r)->name, &s);
+        IR_PUSH(ir_strdup(s.buf ? s.buf : ""), 'p');
+        sbuf_free(&s);
+    }
     for (size_t i = 0; i < pn->keywords.size; i++) {
         const pm_node_t *k = pn->keywords.nodes[i];
         sbuf_t s; sbuf_init(&s);
@@ -973,7 +967,9 @@ static void ir_emit_method_fact(const ir_file *f, const ir_target *t, const ir_a
     sbuf_free(&ps);
     for (int k = 0; k < np; k++) free(ptypes[k]);
     free(ptypes);
-    ir_orig(f, a->first_line, &fa->file, &fa->line, &fa->fid);
+    fa->file = f->path;
+    fa->line = a->first_line;
+    fa->fid = f->fid;
     fa->col = a->first_col + 1;
     ir_names_merge(&fa->names, &g_ir_names);
 }
@@ -982,7 +978,9 @@ static void ir_emit_method_fact(const ir_file *f, const ir_target *t, const ir_a
 static void ir_emit_ivar_fact(const ir_file *f, const ir_target *t, const char *tag, const ir_ann *a) {
     ir_nfact *fa = ir_nfact_for(f, t->node);
     fa->ivar = ir_strdup(tag);
-    ir_orig(f, a->first_line, &fa->file, &fa->line, &fa->fid);
+    fa->file = f->path;
+    fa->line = a->first_line;
+    fa->fid = f->fid;
     fa->col = a->first_col + 1;
     ir_names_merge(&fa->names, &g_ir_names);
 }
@@ -1009,8 +1007,8 @@ static void ir_apply_def(const ir_file *f, ir_target *t) {
     ir_param *ps = NULL;
     int np = ir_def_params(f, d, &ps);
     int na = t->nanns;
-    rbs_parser_t **parsers = (rbs_parser_t **) calloc((size_t) na + 1, sizeof(rbs_parser_t *));
-    rbs_node_t **parsed = (rbs_node_t **) calloc((size_t) na + 1, sizeof(rbs_node_t *));
+    rbs_parser_t **parsers = (rbs_parser_t **) sp_xcalloc((size_t) na + 1, sizeof(rbs_parser_t *));
+    rbs_node_t **parsed = (rbs_node_t **) sp_xcalloc((size_t) na + 1, sizeof(rbs_node_t *));
     int bad = 0, skip = 0;
 
     /* parse every annotation first: a syntax error anywhere stops the compile */
@@ -1051,7 +1049,8 @@ static void ir_apply_def(const ir_file *f, ir_target *t) {
                 break;
             case RBS_AST_RUBY_ANNOTATIONS_INSTANCE_VARIABLE_ANNOTATION:
                 ir_warn(f, t->anns[i], "this instance variable declaration",
-                        "it belongs to the method's leading comment block; separate it from the declaration with a blank line");
+                        t->at_top ? "it is not inside a class body"
+                                  : "it belongs to the method's leading comment block; separate it from the declaration with a blank line");
                 break;
             default:
                 ir_warn(f, t->anns[i], "this annotation", "it does not describe a method");
@@ -1108,7 +1107,7 @@ static void ir_apply_def(const ir_file *f, ir_target *t) {
     }
     else if (!bad && !skip && first_doc >= 0) {
         /* doc-style: each line names one slot */
-        ir_ann **param_by = (ir_ann **) calloc((size_t) (np ? np : 1), sizeof(ir_ann *));
+        ir_ann **param_by = (ir_ann **) sp_xcalloc((size_t) (np ? np : 1), sizeof(ir_ann *));
         ir_ann *ret_by = NULL;
         by = t->anns[first_doc];
         for (int i = 0; i < na && !bad && !skip; i++) {
@@ -1125,11 +1124,11 @@ static void ir_apply_def(const ir_file *f, ir_target *t) {
                                              (size_t) (pa->name_location.end_byte - pa->name_location.start_byte));
                     int idx = -1;
                     for (int k = 0; k < np; k++)
-                        if ((ps[k].kind == 'r' || ps[k].kind == 'k') && strcmp(ps[k].name, pname) == 0) idx = k;
+                        if (strchr("rokp", ps[k].kind) && strcmp(ps[k].name, pname) == 0) idx = k;
                     if (idx < 0) {
                         char what[300];
                         snprintf(what, sizeof what, "the annotation of parameter `%s`", pname);
-                        ir_warn(f, a, what, "the method has no required or keyword parameter of that name, so none of its annotations are applied");
+                        ir_warn(f, a, what, "the method has no required, optional, trailing or keyword parameter of that name, so none of its annotations are applied");
                         skip = 1;
                     }
                     else if (param_by[idx]) {
@@ -1247,14 +1246,10 @@ static void ir_apply_attr(const ir_file *f, ir_target *t) {
     rbs_parser_free(p);
 }
 
-/* `# @rbs @x: T` in a class body. */
+/* `# @rbs @x: T` in a class or module body. */
 static void ir_apply_ivar_decl(const ir_file *f, const ir_ann *a, const ir_container *c,
                                const char *owner, const char *lookup) {
-    if (c != NULL && !c->is_def && owner[0] && (c->body == NULL || !PM_NODE_TYPE_P(c->body, PM_STATEMENTS_NODE))) {
-        ir_warn(f, a, "this instance variable declaration", "the class body has no statements for it to belong to");
-        return;
-    }
-    if (c == NULL || c->is_def || !owner[0]) {
+    if (c == NULL || c->is_def || !owner[0] || c->node == NULL) {
         ir_warn(f, a, "this instance variable declaration",
                 c && c->is_def == 1 ? "it is inside a method body; declare it in the class body"
                 : c && c->is_def == 2 ? "it is inside `class << self`, whose variables are the class's own, which are not seeded"
@@ -1275,23 +1270,149 @@ static void ir_apply_ivar_decl(const ir_file *f, const ir_ann *a, const ir_conta
     if (!ir_map(p, iv->type, &t, &tag)) ir_warn(f, a, "this instance variable type", "it is outside the types Spinel can pin");
     else {
         char *nm = ir_sym_name(p, iv->ivar_name);
-        ir_nfact *fa = ir_nfact_for(f, c->body);
-        const char *file;
-        int line, fid;
-        ir_orig(f, a->first_line, &file, &line, &fid);
+        ir_nfact *fa = ir_nfact_for(f, c->node);
         /* the fact's own place, for a fact of declarations only: the first
-           one's, which sp_inline_rbs_done names when its class body is
+           one's, which sp_inline_rbs_done names when its class node is
            never flattened (ir_nfact_for sets only its file; a line of 0
            says no annotation gave it a place yet) */
-        if (fa->line == 0) { fa->file = file; fa->line = line; fa->fid = fid; fa->col = a->first_col + 1; }
+        if (fa->line == 0) { fa->file = f->path; fa->line = a->first_line; fa->fid = f->fid; fa->col = a->first_col + 1; }
         char ent[512];
         snprintf(ent, sizeof ent, "%s%s=%s@%d@%d@%d", fa->ivars.len ? "," : "", nm, tag.buf,
-                 line, fid, a->first_col + 1);
+                 a->first_line, f->fid, a->first_col + 1);
         sbuf_append_cstr(&fa->ivars, ent);
         ir_names_merge(&fa->names, &g_ir_names);
         free(nm);
     }
     sbuf_free(&tag);
+    rbs_parser_free(p);
+}
+
+/* ---- inline `# @rbs type name = T` alias declarations ------------------- */
+
+typedef struct {
+    rbs_parser_t *parser;
+    rbs_ast_declarations_type_alias_t *decl;
+    char *text;
+    char *scope;
+    char *outer_scope;
+} ir_alias_def;
+
+static ir_alias_def *g_ir_aliases = NULL;
+static int g_nir_aliases = 0, g_cir_aliases = 0;
+static bool g_ir_declared_all = false;
+
+/* Byte offset of `type` in `a->text` when `a` is an inline `# @rbs type ...`
+   alias declaration, or -1 otherwise. `# @rbs type: T` and `# @rbs type : T`
+   annotate a parameter named `type`, whereas `# @rbs type ::name = T` starts
+   an absolute alias name. */
+static int ir_type_alias_offset(const ir_ann *a) {
+    if (a == NULL || a->shape != IA_RBS || a->len < 4) return -1;
+    const char *r = a->text + 4;
+    while (*r == ' ' || *r == '\t') r++;
+    if (strncmp(r, "type", 4) != 0 || (r[4] != ' ' && r[4] != '\t' && r[4] != '\n')) return -1;
+    const char *q = r + 4;
+    while (*q == ' ' || *q == '\t' || *q == '\n') q++;
+    if (*q == '\0' || (*q == ':' && q[1] != ':')) return -1;
+    return (int) (r - a->text);
+}
+
+/* Parse a `# @rbs type ...` declaration starting at `off` in `text`. */
+static rbs_ast_declarations_type_alias_t *ir_parse_type_alias_buf(
+    const char *text, size_t len, int off, rbs_parser_t **pout) {
+    rbs_string_t str = rbs_string_new(text, text + len);
+    rbs_parser_t *p = rbs_parser_new(str, RBS_ENCODING_UTF_8_ENTRY, off, (int) len);
+    *pout = p;
+    if (p == NULL) return NULL;
+    rbs_signature_t *sig = NULL;
+    if (!rbs_parse_signature(p, &sig) || sig == NULL ||
+        sig->declarations == NULL || sig->declarations->length != 1 ||
+        sig->declarations->head->node->type != RBS_AST_DECLARATIONS_TYPE_ALIAS) {
+        return NULL;
+    }
+    return (rbs_ast_declarations_type_alias_t *) sig->declarations->head->node;
+}
+
+static void ir_alias_def_push(rbs_parser_t *p, rbs_ast_declarations_type_alias_t *decl,
+                              char *text, const char *scope, const char *outer_scope) {
+    if (g_nir_aliases >= g_cir_aliases) {
+        g_cir_aliases = g_cir_aliases ? g_cir_aliases * 2 : 16;
+        g_ir_aliases = (ir_alias_def *) realloc(g_ir_aliases, sizeof(ir_alias_def) * (size_t) g_cir_aliases);
+        if (g_ir_aliases == NULL) { fprintf(stderr, "spinel: out of memory\n"); exit(1); }
+    }
+    ir_alias_def *d = &g_ir_aliases[g_nir_aliases++];
+    d->parser = p;
+    d->decl = decl;
+    d->text = text;
+    d->scope = ir_strdup(scope ? scope : "");
+    d->outer_scope = ir_strdup(outer_scope ? outer_scope : "");
+}
+
+/* Resolve all declared inline aliases to a fixpoint in rbs_map, mirroring
+   spinel_rbs_extract's fixpoint loop, then release their parser ASTs. */
+static void ir_resolve_aliases(void) {
+    if (g_nir_aliases == 0) return;
+    for (;;) {
+        size_t before = alias_count();
+        for (int i = 0; i < g_nir_aliases; i++) {
+            ir_alias_def *d = &g_ir_aliases[i];
+            alias_register_decl(d->parser, d->decl, d->scope, d->outer_scope, false);
+        }
+        if (alias_count() == before) break;
+    }
+    for (int i = 0; i < g_nir_aliases; i++) {
+        rbs_parser_free(g_ir_aliases[i].parser);
+        free(g_ir_aliases[i].text);
+        free(g_ir_aliases[i].scope);
+        free(g_ir_aliases[i].outer_scope);
+    }
+    free(g_ir_aliases);
+    g_ir_aliases = NULL;
+    g_nir_aliases = g_cir_aliases = 0;
+}
+
+static void ir_apply_type_alias(const ir_file *f, const ir_ann *a, const ir_container *c) {
+    if (c != NULL && c->is_def) {
+        ir_warn(f, a, "this type alias declaration",
+                c->is_def == 1 ? "it is inside a method body; declare it at the top level or in a class or module body"
+                : c->is_def == 2 ? "it is inside `class << self`, which does not declare type aliases"
+                : "it is inside a block; declare it at the top level or in a class or module body");
+        return;
+    }
+    int off = ir_type_alias_offset(a);
+    rbs_parser_t *p = NULL;
+    rbs_ast_declarations_type_alias_t *decl = ir_parse_type_alias_buf(a->text, a->len, off, &p);
+    if (decl == NULL) {
+        if (p != NULL && p->error == NULL)
+            rbs_parser_set_error(p, p->next_token, true, "expected a single type alias declaration");
+        if (p != NULL) { ir_syntax_error(f, a, p); rbs_parser_free(p); }
+        return;
+    }
+    if (decl->type_params != NULL && decl->type_params->length > 0) {
+        ir_warn(f, a, "a generic type alias", "generic type aliases are not modelled");
+        rbs_parser_free(p);
+        return;
+    }
+    const char *scope = c ? c->owner : "";
+    const char *outer = c ? c->lookup : "";
+    sbuf_t qualified; sbuf_init(&qualified);
+    alias_qualify_name(p, decl->name, scope, &qualified);
+    if (alias_find(qualified.buf) == NULL) {
+        sbuf_t tag; sbuf_init(&tag);
+        const char *sv_scope = g_self_scope, *sv_type = g_self_type;
+        g_self_scope = scope[0] ? scope : NULL;
+        g_self_type = NULL;
+        g_alias_unresolved = false;
+        (void) map_type(p, decl->type, outer, &tag);
+        bool unresolved = g_alias_unresolved;
+        g_alias_unresolved = false;
+        g_self_scope = sv_scope;
+        g_self_type = sv_type;
+        sbuf_free(&tag);
+        ir_warn(f, a, "this type alias declaration",
+                unresolved ? "it forms a cycle or refers to an unmapped type alias"
+                           : "its type is outside the types Spinel can pin");
+    }
+    sbuf_free(&qualified);
     rbs_parser_free(p);
 }
 
@@ -1310,7 +1431,7 @@ static void ir_apply_other(const ir_file *f, ir_target *t) {
                 ir_warn(f, a, "a type on a constant", "constants are not seeded; their type is inferred from the value");
                 break;
             case IT_CLASS:
-                ir_warn(f, a, "an annotation on a class or module", "generic classes, type aliases and module self types are not modelled");
+                ir_warn(f, a, "an annotation on a class or module", "generic classes and module self types are not modelled");
                 break;
             default:
                 ir_warn(f, a, "a type on an expression", "Spinel does not hold a type for a single expression");
@@ -1319,22 +1440,115 @@ static void ir_apply_other(const ir_file *f, ir_target *t) {
     }
 }
 
-/* Build the comment blocks of one file and attach each annotation. */
-static void ir_associate(ir_file *f, ir_walk *w) {
+static int ir_collect_comments(const ir_file *f, ir_comment **out) {
     int ncm = 0;
     ir_comment *cms = NULL;
+    if (g_flat_builtin) { *out = NULL; return 0; }
     for (const pm_comment_t *c = (const pm_comment_t *) f->pm->comment_list.head; c; c = (const pm_comment_t *) c->node.next) {
-        size_t s = ir_off(f, c->location.start), e = ir_off(f, c->location.end);
         if (c->type == PM_COMMENT_EMBDOC) continue;
-        int line = ir_line_of(f, s);
-        size_t ls = f->line_starts[line - 1];
+        size_t s = ir_off(f, c->location.start), e = ir_off(f, c->location.end);
+        pm_line_column_t lc = pm_newline_list_line_column(&f->pm->newline_list, c->location.start, f->pm->start_line);
+        size_t ls = s - lc.column;
         int leading = 1;
         for (size_t i = ls; i < s; i++) if (f->src[i] != ' ' && f->src[i] != '\t') { leading = 0; break; }
-        cms = (ir_comment *) realloc(cms, sizeof(ir_comment) * (size_t) (ncm + 1));
-        cms[ncm].start = s; cms[ncm].end = e; cms[ncm].line = line;
-        cms[ncm].col = (int) (s - ls); cms[ncm].leading = leading;
+        cms = (ir_comment *) sp_xrealloc(cms, sizeof(ir_comment) * (size_t) (ncm + 1));
+        cms[ncm].start = s; cms[ncm].end = e; cms[ncm].line = (int) lc.line;
+        cms[ncm].col = (int) lc.column; cms[ncm].leading = leading;
         ncm++;
     }
+    *out = cms;
+    return ncm;
+}
+
+static int ir_block_anns(const ir_file *f, const ir_comment *cms, int i, int j, ir_ann ***out) {
+    ir_ann **anns = NULL;
+    int nanns = 0;
+    ir_ann *cur = NULL;
+    int pending_blank = -1;
+    for (int k = i; k < j; k++) {
+        const char *s = (const char *) f->src + cms[k].start;
+        size_t n = cms[k].end - cms[k].start;
+        while (n > 0 && (s[n - 1] == '\r' || s[n - 1] == '\n')) n--;
+        ir_cline kind = ir_classify(s, n);
+        if (kind == CL_COLON || kind == CL_RBS) {
+            cur = ir_ann_new(kind == CL_COLON ? IA_COLON : IA_RBS);
+            size_t pre = (kind == CL_RBS && n >= 2 && s[1] == ' ') ? 2 : 1;
+            ir_ann_add_line(cur, s + pre, n - pre, cms[k].line, cms[k].col + (int) pre);
+            cur->first_col = cms[k].col;
+            anns = (ir_ann **) sp_xrealloc(anns, sizeof(ir_ann *) * (size_t) (nanns + 1));
+            anns[nanns++] = cur;
+            pending_blank = -1;
+        }
+        else if (cur != NULL) {
+            /* a continuation: `#|` and the rest of the signature, or an
+               indented line after `# ` */
+            bool bar = n >= 2 && s[1] == '|';
+            size_t pre = ir_cont_prefix(s, n);
+            bool blank = true;
+            for (size_t z = pre; z < n; z++)
+                if (s[z] != ' ' && s[z] != '\t') { blank = false; break; }
+            if (blank) {
+                if (pending_blank < 0) pending_blank = k;
+            }
+            else if (bar || s[pre] == ' ' || s[pre] == '\t') {
+                /* Internal blank comment lines belong to a continuation;
+                   trailing blank comment lines do not. */
+                if (pending_blank >= 0)
+                    for (int z = pending_blank; z < k; z++) ir_ann_add_comment(f, cur, &cms[z]);
+                ir_ann_add_comment(f, cur, &cms[k]);
+                pending_blank = -1;
+            }
+            else { cur = NULL; pending_blank = -1; }
+        }
+    }
+    *out = anns;
+    return nanns;
+}
+
+/* Pre-pass: declare every non-generic `# @rbs type name = T` in valid
+   top-level or class/module scopes so forward and cross-file references
+   resolve to the nearest declaration before signatures are mapped. */
+static void ir_collect_type_aliases(const ir_file *f, const ir_walk *w) {
+    ir_comment *cms = NULL;
+    int ncm = ir_collect_comments(f, &cms);
+    for (int i = 0; i < ncm; ) {
+        ir_comment *cm = &cms[i];
+        int j = i + 1;
+        while (j < ncm && cms[j].leading && cms[j].line == cms[j - 1].line + 1 && cms[j].col == cm->col) j++;
+        if (!cm->leading) { i = j; continue; }
+        ir_ann **anns = NULL;
+        int nanns = ir_block_anns(f, cms, i, j, &anns);
+        int ci = nanns > 0 ? ir_find_container(w, cms[j - 1].start) : -1;
+        const ir_container *cont = ci >= 0 ? &w->conts[ci] : NULL;
+        i = j;
+        for (int k = 0; k < nanns; k++) {
+            ir_ann *a = anns[k];
+            int off = ir_type_alias_offset(a);
+            if (off >= 0 && (cont == NULL || !cont->is_def)) {
+                char *text = ir_strndup(a->text, a->len);
+                rbs_parser_t *p = NULL;
+                rbs_ast_declarations_type_alias_t *decl = ir_parse_type_alias_buf(text, a->len, off, &p);
+                const char *scope = cont ? cont->owner : "";
+                const char *outer = cont ? cont->lookup : "";
+                if (decl != NULL && alias_register_decl(p, decl, scope, outer, true)) {
+                    ir_alias_def_push(p, decl, text, scope, outer);
+                }
+                else {
+                    if (p != NULL) rbs_parser_free(p);
+                    free(text);
+                }
+            }
+            ir_ann_free(a);
+        }
+        free(anns);
+    }
+    free(cms);
+}
+
+/* Build the comment blocks of one file and attach each annotation. */
+static void ir_associate(ir_file *f, ir_walk *w) {
+    ir_comment *cms = NULL;
+    int ncm = ir_collect_comments(f, &cms);
 
     for (int i = 0; i < ncm; ) {
         ir_comment *cm = &cms[i];
@@ -1383,53 +1597,16 @@ static void ir_associate(ir_file *f, ir_walk *w) {
         int block_end = cms[j - 1].line;
         /* annotations in the block, with their continuation lines */
         ir_ann **anns = NULL;
-        int nanns = 0;
-        ir_ann *cur = NULL;
-        int pending_blank = -1;
-        for (int k = i; k < j; k++) {
-            const char *s = (const char *) f->src + cms[k].start;
-            size_t n = cms[k].end - cms[k].start;
-            while (n > 0 && (s[n - 1] == '\r' || s[n - 1] == '\n')) n--;
-            ir_cline kind = ir_classify(s, n);
-            if (kind == CL_COLON || kind == CL_RBS) {
-                cur = ir_ann_new(kind == CL_COLON ? IA_COLON : IA_RBS);
-                size_t pre = (kind == CL_RBS && n >= 2 && s[1] == ' ') ? 2 : 1;
-                ir_ann_add_line(cur, s + pre, n - pre, cms[k].line, cms[k].col + (int) pre);
-                cur->first_col = cms[k].col;
-                anns = (ir_ann **) realloc(anns, sizeof(ir_ann *) * (size_t) (nanns + 1));
-                anns[nanns++] = cur;
-                pending_blank = -1;
-            }
-            else if (cur != NULL) {
-                /* a continuation: `#|` and the rest of the signature, or an
-                   indented line after `# ` */
-                bool bar = n >= 2 && s[1] == '|';
-                size_t pre = ir_cont_prefix(s, n);
-                bool blank = true;
-                for (size_t z = pre; z < n; z++)
-                    if (s[z] != ' ' && s[z] != '\t') { blank = false; break; }
-                if (blank) {
-                    if (pending_blank < 0) pending_blank = k;
-                }
-                else if (bar || s[pre] == ' ' || s[pre] == '\t') {
-                    /* Internal blank comment lines belong to a continuation;
-                       trailing blank comment lines do not. */
-                    if (pending_blank >= 0)
-                        for (int z = pending_blank; z < k; z++) ir_ann_add_comment(f, cur, &cms[z]);
-                    ir_ann_add_comment(f, cur, &cms[k]);
-                    pending_blank = -1;
-                }
-                else { cur = NULL; pending_blank = -1; }
-            }
-        }
+        int nanns = ir_block_anns(f, cms, i, j, &anns);
         i = j;
         if (nanns == 0) { free(anns); continue; }
         int ci = ir_find_container(w, cms[j - 1].start);
         const ir_container *cont = ci >= 0 ? &w->conts[ci] : NULL;
         /* A leading block belongs to the declaration on the following line. */
         int next = block_end + 1;
+        int nlines = (int) f->pm->newline_list.size;
         ir_target *target = NULL;
-        if (next <= f->nlines) {
+        if (next <= nlines) {
             for (int k = 0; k < w->ntargets && !target; k++) {
                 ir_target *t = &w->targets[k];
                 if ((t->kind == IT_DEF || t->kind == IT_ATTR || t->kind == IT_CLASS || t->kind == IT_CONST_WRITE) &&
@@ -1438,6 +1615,12 @@ static void ir_associate(ir_file *f, ir_walk *w) {
         }
         for (int k = 0; k < nanns; k++) {
             ir_ann *a = anns[k];
+            /* `# @rbs type name = T` belongs to the enclosing namespace */
+            if (ir_type_alias_offset(a) >= 0) {
+                ir_apply_type_alias(f, a, cont);
+                ir_ann_free(a);
+                continue;
+            }
             /* `# @rbs @x: T` belongs to the class body it is written in */
             if (a->shape == IA_RBS) {
                 const char *r = a->text + 4;
@@ -1455,8 +1638,8 @@ static void ir_associate(ir_file *f, ir_walk *w) {
             }
             if (target == NULL) {
                 ir_warn(f, a, "this annotation",
-                        next > f->nlines ? "nothing follows it in the file"
-                                         : "this comment block has no supported declaration on the following line");
+                        next > nlines ? "nothing follows it in the file"
+                                      : "this comment block has no supported declaration on the following line");
                 ir_ann_free(a);
                 continue;
             }
@@ -1482,9 +1665,10 @@ static void ir_associate(ir_file *f, ir_walk *w) {
 /* Does a parse hold an annotation-shaped comment? A program with none costs
  * one look at each comment. */
 static bool ir_any_annotation(const pm_parser_t *parser) {
+    if (g_flat_builtin) return false;
     for (const pm_comment_t *c = (const pm_comment_t *) parser->comment_list.head; c;
          c = (const pm_comment_t *) c->node.next) {
-        if (c->type != PM_COMMENT_INLINE || sp_in_builtin(c->location.start)) continue;
+        if (c->type != PM_COMMENT_INLINE) continue;
         size_t n = (size_t) (c->location.end - c->location.start);
         if (ir_classify((const char *) c->location.start, n) != CL_PROSE ||
             (n >= 2 && c->location.start[1] == '[')) return true;
@@ -1496,20 +1680,12 @@ static bool ir_any_annotation(const pm_parser_t *parser) {
  * can attach to: the classes and modules it declares join the names a type
  * resolves against (known_names), whichever file's annotation names them. */
 static void ir_walk_open(ir_file *f, ir_walk *w, pm_parser_t *parser, pm_node_t *root,
-                         const char *source, size_t len, const char *path, int fid) {
+                         const char *path, int fid) {
     memset(f, 0, sizeof *f);
     f->path = path;
     f->fid = fid;
-    f->src = (const uint8_t *) source;
-    f->len = len;
+    f->src = parser->start;
     f->pm = parser;
-    f->nlines = 1;
-    for (size_t i = 0; i < len; i++) if (source[i] == '\n') f->nlines++;
-    f->line_starts = (size_t *) malloc(sizeof(size_t) * (size_t) f->nlines);
-    if (f->line_starts == NULL) { fprintf(stderr, "spinel: out of memory\n"); exit(1); }
-    f->line_starts[0] = 0;
-    int l = 1;
-    for (size_t i = 0; i < len; i++) if (source[i] == '\n') f->line_starts[l++] = i + 1;
     memset(w, 0, sizeof *w);
     w->f = f;
     ir_ctx cx = { w, "", "", 0, 0, 0 };
@@ -1517,6 +1693,7 @@ static void ir_walk_open(ir_file *f, ir_walk *w, pm_parser_t *parser, pm_node_t 
 }
 
 static void ir_walk_close(ir_file *f, ir_walk *w) {
+    (void) f;
     for (int i = 0; i < w->ntargets; i++) {
         for (int j = 0; j < w->targets[i].nanns; j++) ir_ann_free(w->targets[i].anns[j]);
         free(w->targets[i].owner);
@@ -1526,33 +1703,36 @@ static void ir_walk_close(ir_file *f, ir_walk *w) {
     for (int i = 0; i < w->nconts; i++) { free(w->conts[i].owner); free(w->conts[i].lookup); }
     free(w->targets);
     free(w->conts);
-    free(f->line_starts);
 }
 
-/* Under --load-model=graph, before any file's annotations are read: does
+/* Before any file's annotations are read: does
  * the file's parse hold one, and the classes and modules it declares, for
  * a type any file names (RBS resolves a name against the whole program's
  * declarations, wherever they are). */
 static int sp_inline_rbs_any(pm_parser_t *parser) {
     return sp_inline_rbs_enabled && ir_any_annotation(parser);
 }
-static void sp_inline_rbs_declare(pm_parser_t *parser, pm_node_t *root, const char *source, size_t len) {
+static void sp_inline_rbs_declare(pm_parser_t *parser, pm_node_t *root) {
     if (!sp_inline_rbs_enabled) return;
+    g_ir_declared_all = true;
     ir_file f;
     ir_walk w;
-    ir_walk_open(&f, &w, parser, root, source, len, "", 0);
+    ir_walk_open(&f, &w, parser, root, "", 0);
+    if (ir_any_annotation(parser)) ir_collect_type_aliases(&f, &w);
     ir_walk_close(&f, &w);
 }
 
 /* Between pm_parse and flatten: attach and parse the annotations of one
- * parse, `source` read from `path` (file `fid` of the node table's list),
+ * parse, read from `path` (file `fid` of the node table's list),
  * reporting as it goes. Answers the number of errors; any stops the compile. */
 static int sp_inline_rbs_run(pm_parser_t *parser, pm_node_t *root,
-                             const char *source, size_t len, const char *path, int fid) {
+                             const char *path, int fid) {
     if (!sp_inline_rbs_enabled || !ir_any_annotation(parser)) return 0;
     ir_file f;
     ir_walk w;
-    ir_walk_open(&f, &w, parser, root, source, len, path, fid);
+    ir_walk_open(&f, &w, parser, root, path, fid);
+    if (!g_ir_declared_all) ir_collect_type_aliases(&f, &w);
+    ir_resolve_aliases();
     g_hold = 1;
     ir_associate(&f, &w);
     g_hold = 0;

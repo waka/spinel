@@ -1,4 +1,4 @@
-/* lib/sp_enum_str.c -- Enumerators a String handle backs (--share-strings).
+/* lib/sp_enum_str.c -- Enumerators a String handle backs.
 
    The Enumerator of a blockless each_char, each_line, each_byte or
    each_codepoint over a shared String, the ones built on it (with_index,
@@ -21,7 +21,7 @@ void sp_Enumerator_scan(void *p);
 sp_Enumerator *sp_enum_with_src(sp_Enumerator *e, sp_RbVal src, const char *meth);
 sp_PolyArray *sp_str_chars_poly(const char *s);
 
-/* --share-strings: the Enumerator of a blockless each_char, each_line,
+/* the Enumerator of a blockless each_char, each_line,
    each_byte or each_codepoint over a shared String holds the String (its
    handle, str_h), as CRuby's holds the String object, and reads it when it
    is walked, not when it is made: each walk (a #next run, to_a, a block, a
@@ -173,9 +173,9 @@ sp_Enumerator *sp_enum_walk_copy(sp_Enumerator *e) {
   sp_enum_str_refill(e);
   sp_Enumerator *w = sp_enum_str_dup(e);
   sp_EnumStr *t = sp_enum_str(w);
-  w->items = e->walk_buf; w->walk_buf = NULL; w->walk_done = FALSE; w->walk_next = 0;
+  w->items = e->walk_buf; w->walk_buf = NULL; w->walk_done = FALSE; w->walk_next = 0; w->walk_base = 0;
   w->live = FALSE; t->der_src = NULL; t->der_from = NULL;
-  t->ext = NULL; t->ext_done = FALSE; w->cursor = 0; w->peeked = FALSE; w->peek_val = sp_box_nil(); t->run_h = NULL;
+  t->ext = NULL; t->ext_done = FALSE; w->cursor = 0; w->gen_finished = FALSE; w->peeked = FALSE; w->peek_val = sp_box_nil(); t->run_h = NULL;
   return w;
 }
 /* #next and #peek of a live Enumerator, from the materialized paths
@@ -203,12 +203,20 @@ sp_RbVal sp_enum_live_step(sp_Enumerator *e, sp_bool peek) {
   sp_Enumerator *w = (sp_Enumerator *)t->ext;
   sp_RbVal v;
   if (!w->str_bytewise) {
-    if (!e->items || e->cursor >= e->items->len) { t->ext_done = TRUE; sp_raise_stop_iteration(e->source); }
+    if (!e->items || e->cursor >= e->items->len) {
+      t->ext_done = TRUE; e->gen_finished = TRUE;
+      if (e->has_feed) { e->has_feed = FALSE; e->feed = sp_box_nil(); }
+      sp_raise_stop_iteration(e->source);
+    }
     v = e->items->data[e->cursor];
     if (!peek) e->cursor++;
     return v;
   }
-  if (!sp_enum_str_byte_at(w, e->cursor, &v)) { t->ext_done = TRUE; t->run_h = NULL; sp_raise_stop_iteration(e->source); }
+  if (!sp_enum_str_byte_at(w, e->cursor, &v)) {
+    t->ext_done = TRUE; e->gen_finished = TRUE; t->run_h = NULL;
+    if (e->has_feed) { e->has_feed = FALSE; e->feed = sp_box_nil(); }
+    sp_raise_stop_iteration(e->source);
+  }
   if (peek) { sp_gc_wb((void *)e); e->peek_val = v; e->peeked = TRUE; t->run_h = NULL; }
   else e->cursor++;
   return v;
