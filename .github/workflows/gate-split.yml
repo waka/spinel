@@ -7,8 +7,8 @@ name: Gate (split)
 #   gh workflow run gate-split.yml --repo waka/spinel -f branch=<ブランチ名>
 #
 # 段階の分け方は Makefile の gate-legs に合わせている。gate-test（make test）は
-# 2 つに分ける。テストプログラム全体は ci.yml と同じく TEST_SHARD で test-1..n に
-# 分け、パッケージのテストは 1 つ目が流す。make test のそれ以外（test と test-run の
+# 2 つに分ける。テストプログラム全体とパッケージのテストは ci.yml と同じく
+# TEST_SHARD で test-1..n に分ける。make test のそれ以外（test と test-run の
 # 前提にある C 側のテスト類）は ctest-1..m に分ける。1 つのジョブに全部載せると、
 # C 側のテスト類の分だけ test-1 が他の倍（41 分）かかっていた（2026-12-05）。
 # ruby/spec は Makefile の RUBYSPEC_SHARD で分ける（k=1..n で全部を 1 回ずつ流す）。
@@ -161,11 +161,27 @@ jobs:
             props)        cmd="make gate-props" ;;
             test-*)
               k=${LEG#test-}
-              # テストプログラムだけ（ci.yml の test-corpus と同じ）。パッケージの
-              # テストは TEST_SHARD で分かれず毎回流れるので、1 つ目だけが流す
-              # （Tests: の合計が重複しないように）
-              pkg=; [ "$k" = 1 ] || pkg='PKG_TESTS='
-              cmd="make gate-pch && make test-corpus OPT=-O1 TEST_PLAN_CHECK=--plan-check TEST_SHARD=$k/$n $pkg && tools/plan_check.sh --from-results build/test-results" ;;
+              # テストプログラムとパッケージのテスト（ci.yml の test-corpus と同じ）。
+              # どちらも TEST_SHARD で k/n に分かれる（mk/test.mk の shard_pick）ので、
+              # 全段階でちょうど 1 回ずつ流れる
+              #
+              # plan_check.sh --from-results は、DIR の .plan に名前の無いプログラムを
+              # 全部コンパイルし直す。段階ごとに流すと、他の段階の担当分（全体の
+              # (n-1)/n）まで 1 本ずつ直列にコンパイルし直すことになり、6〜8 分かかって
+              # いた（2026-12-05）。他の段階が受け持つプログラムは「済み」として .plan
+              # に名前だけ書いておく（plan-check: の行ではないので、集計には入らない）。
+              # テストとして流れないプログラム（benchmark/, test/reject/, test/collect/、
+              # このホストで飛ばすテスト）は plan_check.sh がコンパイルする。これも
+              # 名前順に n 個おきに分ける
+              lists='zz-lists: ; @printf "%s\n" $(TESTS) $(PKG_TESTS)'
+              mine=$(make --no-print-directory -f Makefile -f <(printf '%s\n' "$lists") zz-lists TEST_SHARD=$k/$n)
+              tested=$(make --no-print-directory -f Makefile -f <(printf '%s\n' "$lists") zz-lists)
+              every=$( { ls test/*.rb benchmark/*.rb packages/*/test/*.rb test/reject/*.rb test/collect/*.rb 2>/dev/null; echo build/optcarrot-single.rb; } | sort -u)
+              [ -n "$mine" ] && [ -n "$tested" ] || { echo "no test list from make"; exit 2; }
+              rest=$(printf '%s\n' "$every" | grep -vxF -f <(printf '%s\n' "$tested") | awk -v k="$k" -v n="$n" '(NR - 1) % n == k - 1')
+              printf '%s\n' "$every" | grep -vxF -f <(printf '%s\n' "$mine" "$rest") | sed 's/$/: covered by another leg/' > "$RUNNER_TEMP/elsewhere.plan"
+              echo "this leg: $(printf '%s\n' "$mine" | wc -l) tests, $(printf '%s\n' "$rest" | grep -c .) other programs for plan-check; left to the other legs: $(wc -l < "$RUNNER_TEMP/elsewhere.plan")"
+              cmd="make gate-pch && make test-corpus OPT=-O1 TEST_PLAN_CHECK=--plan-check TEST_SHARD=$k/$n && cp '$RUNNER_TEMP/elsewhere.plan' build/test-results/zz-elsewhere.plan && tools/plan_check.sh --from-results build/test-results" ;;
             ctest-*)
               k=${LEG#ctest-}
               c=${{ inputs.ctest_shards }}
