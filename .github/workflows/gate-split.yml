@@ -173,7 +173,9 @@ jobs:
               # テストとして流れないプログラム（benchmark/, test/reject/, test/collect/、
               # このホストで飛ばすテスト）は plan_check.sh がコンパイルする。これも
               # 名前順に n 個おきに分ける
-              lists='zz-lists: ; @printf "%s\n" $(TESTS) $(PKG_TESTS)'
+              # 名前は make の $(info) で 1 行ずつ出す。シェルの 1 引数に並べると
+              # Linux の 1 引数 128 KiB を超えて落ちる（mk/test.mk の TEST_SHARD の説明）
+              lists='zz-lists: ; @:$(foreach t,$(TESTS) $(PKG_TESTS),$(info $(t)))'
               mine=$(make --no-print-directory -f Makefile -f <(printf '%s\n' "$lists") zz-lists TEST_SHARD=$k/$n)
               tested=$(make --no-print-directory -f Makefile -f <(printf '%s\n' "$lists") zz-lists)
               every=$( { ls test/*.rb benchmark/*.rb packages/*/test/*.rb test/reject/*.rb test/collect/*.rb 2>/dev/null; echo build/optcarrot-single.rb; } | sort -u)
