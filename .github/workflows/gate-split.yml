@@ -181,7 +181,10 @@ jobs:
               every=$( { ls test/*.rb benchmark/*.rb packages/*/test/*.rb test/reject/*.rb test/collect/*.rb 2>/dev/null; echo build/optcarrot-single.rb; } | sort -u)
               [ -n "$mine" ] && [ -n "$tested" ] || { echo "no test list from make"; exit 2; }
               rest=$(printf '%s\n' "$every" | grep -vxF -f <(printf '%s\n' "$tested") | awk -v k="$k" -v n="$n" '(NR - 1) % n == k - 1')
-              printf '%s\n' "$every" | grep -vxF -f <(printf '%s\n' "$mine" "$rest") | sed 's/$/: covered by another leg/' > "$RUNNER_TEMP/elsewhere.plan"
+              # plan_check.sh が名指しで記録を確かめるプログラム（STRICT_PROGRAMS など）は、
+              # どの段階でも自分の結果に無いと失敗になる。数十本なので全段階が持つ
+              named=$(grep -oE '(test|benchmark|packages/[a-z0-9_]+/test)/[A-Za-z0-9_/]+\.rb' tools/plan_check.sh | sort -u)
+              printf '%s\n' "$every" | grep -vxF -f <(printf '%s\n' "$mine" "$rest" "$named") | sed 's/$/: covered by another leg/' > "$RUNNER_TEMP/elsewhere.plan"
               echo "this leg: $(printf '%s\n' "$mine" | wc -l) tests, $(printf '%s\n' "$rest" | grep -c .) other programs for plan-check; left to the other legs: $(wc -l < "$RUNNER_TEMP/elsewhere.plan")"
               cmd="make gate-pch && make test-corpus OPT=-O1 TEST_PLAN_CHECK=--plan-check TEST_SHARD=$k/$n && cp '$RUNNER_TEMP/elsewhere.plan' build/test-results/zz-elsewhere.plan && tools/plan_check.sh --from-results build/test-results" ;;
             ctest-*)
