@@ -6,8 +6,11 @@ name: Gate (split)
 #
 #   gh workflow run gate-split.yml --repo waka/spinel -f branch=<ブランチ名>
 #
-# 段階の分け方は Makefile の gate-legs に合わせている。テストプログラム全体は
-# ci.yml と同じく TEST_SHARD で分け、1 つ目だけが C 側のテスト（make test）も流す。
+# 段階の分け方は Makefile の gate-legs に合わせている。gate-test（make test）は
+# 2 つに分ける。テストプログラム全体は ci.yml と同じく TEST_SHARD で test-1..n に
+# 分け、パッケージのテストは 1 つ目が流す。make test のそれ以外（test と test-run の
+# 前提にある C 側のテスト類）は ctest-1..m に分ける。1 つのジョブに全部載せると、
+# C 側のテスト類の分だけ test-1 が他の倍（41 分）かかっていた（2026-12-05）。
 # ruby/spec は Makefile の RUBYSPEC_SHARD で分ける（k=1..n で全部を 1 回ずつ流す）。
 on:
   workflow_dispatch:
@@ -27,6 +30,10 @@ on:
         description: ruby/spec を何分割するか
         required: false
         default: "4"
+      ctest_shards:
+        description: make test の C 側のテスト類を何分割するか
+        required: false
+        default: "2"
 
 run-name: gate-split ${{ inputs.branch }} (+ upstream ${{ inputs.base }})
 
@@ -47,14 +54,18 @@ jobs:
         run: |
           echo "upstream=$(git ls-remote https://github.com/matz/spinel.git "refs/heads/${{ inputs.base }}" | cut -f1)" >> "$GITHUB_OUTPUT"
           echo "branch=$(git ls-remote "https://github.com/${{ github.repository }}.git" "refs/heads/${{ inputs.branch }}" | cut -f1)" >> "$GITHUB_OUTPUT"
-      # 段階の一覧（テストプログラム全体は shards 個、ruby/spec は rubyspec_shards 個に分ける）
+      # 段階の一覧（テストプログラム全体は shards 個、ruby/spec は rubyspec_shards 個、
+      # C 側のテスト類は ctest_shards 個に分ける）。長い段階を先に並べ、先にランナーを取らせる
       - id: legs
         run: |
           n=${{ inputs.shards }}
           m=${{ inputs.rubyspec_shards }}
-          legs='"bench","optcarrot","rubyboy","pkg-ondemand","props"'
-          for k in $(seq "$m" -1 1); do legs="\"rubyspec-$k\",$legs"; done
-          for k in $(seq 1 "$n"); do legs="$legs,\"test-$k\""; done
+          c=${{ inputs.ctest_shards }}
+          legs=''
+          for k in $(seq 1 "$n"); do legs="$legs\"test-$k\","; done
+          for k in $(seq 1 "$c"); do legs="$legs\"ctest-$k\","; done
+          for k in $(seq 1 "$m"); do legs="$legs\"rubyspec-$k\","; done
+          legs="$legs\"props\",\"optcarrot\",\"pkg-ondemand\",\"bench\",\"rubyboy\""
           echo "legs=[$legs]" >> "$GITHUB_OUTPUT"
 
   leg:
@@ -148,17 +159,35 @@ jobs:
             rubyboy)      cmd="make gate-rubyboy" ;;
             pkg-ondemand) cmd="make gate-pkg-ondemand" ;;
             props)        cmd="make gate-props" ;;
-            test-1)       cmd="make gate-test TEST_SHARD=1/$n" ;;
             test-*)
               k=${LEG#test-}
-              # 2 つ目以降はテストプログラムだけ（ci.yml の test-corpus と同じ）。
-              # パッケージのテストは TEST_SHARD で分かれず毎回流れるので、
-              # 1 つ目に任せて外す（Tests: の合計が重複しないように）
-              cmd="make gate-pch && make test-corpus OPT=-O1 TEST_PLAN_CHECK=--plan-check TEST_SHARD=$k/$n PKG_TESTS= && tools/plan_check.sh --from-results build/test-results" ;;
+              # テストプログラムだけ（ci.yml の test-corpus と同じ）。パッケージの
+              # テストは TEST_SHARD で分かれず毎回流れるので、1 つ目だけが流す
+              # （Tests: の合計が重複しないように）
+              pkg=; [ "$k" = 1 ] || pkg='PKG_TESTS='
+              cmd="make gate-pch && make test-corpus OPT=-O1 TEST_PLAN_CHECK=--plan-check TEST_SHARD=$k/$n $pkg && tools/plan_check.sh --from-results build/test-results" ;;
+            ctest-*)
+              k=${LEG#ctest-}
+              c=${{ inputs.ctest_shards }}
+              # make test のうちテストプログラム全体（test-corpus-summary）以外：
+              # test と test-run の前提を make -p で読む（test-run は Makefile と
+              # mk/*.mk の何か所にも分けて足されている）。何もしない目標を 1 つ足して
+              # -n で読むので、+ の付いたレシピも動かない
+              db=$(make -pn -f Makefile -f <(printf 'zz-noop: ; @:\n') zz-noop 2>/dev/null)
+              all=$(printf '%s\n' "$db" | grep -E '^(test|test-run):' | sed 's/^[^:]*: *//' | tr ' ' '\n' | grep -vxE 'test-corpus-summary|' | sort -u)
+              [ -n "$all" ] || { echo "no C-side tests found in make -p"; exit 2; }
+              # 長いと分かっているものを先に並べ、ctest-1..c に順に配る
+              heavy='gc-stress-test symbol-map-test decisions-test reject-test gc-minor-test gc-phases-test analysis-forms-test ext-test load-graph-test'
+              order=$( { for t in $heavy; do printf '%s\n' "$all" | grep -x "$t"; done; printf '%s\n' "$all" | grep -vxF -f <(printf '%s\n' $heavy); } )
+              mine=$(printf '%s\n' "$order" | awk -v k="$k" -v c="$c" '(NR - 1) % c == k - 1' | tr '\n' ' ')
+              echo "C-side tests ($(printf '%s\n' "$all" | wc -l) in all), this leg: $mine"
+              # gate-test と同じく OPT=-O1 / --plan-check、test-run と同じく -j（コア数）
+              cmd="make gate-pch && make -j$(nproc) --no-print-directory OPT=-O1 TEST_PLAN_CHECK=--plan-check $mine" ;;
             *) echo "unknown leg $LEG"; exit 2 ;;
           esac
           echo "leg $LEG: $cmd"
-          bash -c "$cmd" 2>&1 | tee "leg-$LEG.log"
+          # leg-*.timeline は各行に leg の開始からの秒数を付けたもの（分け方を見直すため）
+          bash -c "$cmd" 2>&1 | tee "leg-$LEG.log" | while IFS= read -r line; do printf -v now '%(%s)T' -1; printf '%d %s\n' "$(( now - start ))" "$line"; done > "leg-$LEG.timeline"
           rc=${PIPESTATUS[0]}
           echo "$(( $(date +%s) - start ))" > "leg-$LEG.seconds"
           exit $rc
@@ -171,6 +200,7 @@ jobs:
           path: |
             leg-${{ matrix.leg }}.log
             leg-${{ matrix.leg }}.seconds
+            leg-${{ matrix.leg }}.timeline
           if-no-files-found: ignore
 
       - name: sccache stats
