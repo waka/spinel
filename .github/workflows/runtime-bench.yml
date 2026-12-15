@@ -1,0 +1,182 @@
+name: Runtime bench
+
+# フォーク専用: ランタイムやビルドの変更（例: lib/ の最適化レベル）が、ビルド時間と
+# 生成したプログラムの実行にどう効くかを、2 つのコミットで比べる。
+#   - ビルド時間: 同じランナーで、sp_poly_cold.o の作り直しと make all の CPU 時間
+#   - 実行: benchmark/*.rb と optcarrot を callgrind で数えた命令数（ランナーが違っても比べられる）
+#
+#   gh workflow run runtime-bench.yml --repo waka/spinel -f head=<ブランチ> [-f base=<ref>]
+#
+# base を省くと、head と matz/spinel master の merge-base と比べる。
+# 計測スクリプトは .github/runtime-bench/run.sh（この workflow と同じ ref のもの）を使う。
+on:
+  workflow_dispatch:
+    inputs:
+      head:
+        description: 計測するブランチ（このフォークのもの）
+        required: true
+      base:
+        description: 比べる相手の ref（省略時は matz/spinel master との merge-base）
+        required: false
+        default: ""
+      shards:
+        description: callgrind を何個のジョブに分けるか
+        required: false
+        default: "6"
+
+run-name: runtime-bench ${{ inputs.head }}
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    outputs:
+      head: ${{ steps.pick.outputs.head }}
+      base: ${{ steps.pick.outputs.base }}
+      shards: ${{ steps.pick.outputs.shards }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.head }}
+          fetch-depth: 0
+          filter: blob:none
+      - id: pick
+        run: |
+          head=$(git rev-parse HEAD)
+          if [ -n "${{ inputs.base }}" ]; then
+            git fetch --no-tags https://github.com/matz/spinel.git "${{ inputs.base }}" 2>/dev/null || true
+            base=$(git rev-parse "${{ inputs.base }}" 2>/dev/null || git rev-parse FETCH_HEAD)
+          else
+            git fetch --no-tags https://github.com/matz/spinel.git master
+            base=$(git merge-base HEAD FETCH_HEAD)
+          fi
+          echo "head=$head" >> "$GITHUB_OUTPUT"
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+          echo "shards=$(seq -s, 1 ${{ inputs.shards }} | sed 's/^/[/; s/$/]/')" >> "$GITHUB_OUTPUT"
+          echo "head $head, base $base"
+
+  build:
+    needs: prepare
+    strategy:
+      matrix:
+        side: [base, head]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          path: tooling
+      - uses: actions/checkout@v6
+        with:
+          path: src
+          ref: ${{ matrix.side == 'base' && needs.prepare.outputs.base || needs.prepare.outputs.head }}
+          fetch-depth: 0
+          filter: blob:none
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "4.0"
+      - name: Fetch dependencies
+        working-directory: src
+        run: |
+          for i in 1 2 3 4 5; do make deps && exit 0; sleep 5; done
+          exit 1
+      - name: Build, bench and optcarrot
+        run: bash tooling/.github/runtime-bench/run.sh build src out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: build-${{ matrix.side }}
+          path: out
+
+  callgrind:
+    needs: [prepare, build]
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.prepare.outputs.shards) }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          path: tooling
+      # ベンチマークはリポジトリのルートで、そこにある入力ファイルを読んで動く
+      - uses: actions/checkout@v6
+        with:
+          path: src
+          ref: ${{ needs.prepare.outputs.head }}
+          filter: blob:none
+      - uses: actions/download-artifact@v4
+        with:
+          name: build-base
+          path: build-base
+      - uses: actions/download-artifact@v4
+        with:
+          name: build-head
+          path: build-head
+      - name: Install valgrind
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends valgrind
+      - name: Count instructions
+        run: |
+          chmod +x build-base/bench/* build-head/bench/* build-base/optcarrot/* build-head/optcarrot/* 2>/dev/null || true
+          cd src
+          bash ../tooling/.github/runtime-bench/run.sh callgrind ../build-base ../build-head ${{ matrix.shard }} ${{ inputs.shards }} ../out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: callgrind-${{ matrix.shard }}
+          path: out
+
+  buildtime:
+    needs: prepare
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          path: tooling
+      - uses: actions/checkout@v6
+        with:
+          path: base
+          ref: ${{ needs.prepare.outputs.base }}
+          fetch-depth: 0
+          filter: blob:none
+      - uses: actions/checkout@v6
+        with:
+          path: head
+          ref: ${{ needs.prepare.outputs.head }}
+          fetch-depth: 0
+          filter: blob:none
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "4.0"
+      - name: Build both trees
+        run: |
+          for t in base head; do
+            ( cd $t && for i in 1 2 3 4 5; do make deps && break; sleep 5; done && make -j"$(nproc)" all >/dev/null )
+          done
+      - name: Measure
+        run: bash tooling/.github/runtime-bench/run.sh buildtime base head out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: buildtime
+          path: out
+
+  summary:
+    needs: [prepare, build, callgrind, buildtime]
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          path: tooling
+      - uses: actions/download-artifact@v4
+        with:
+          path: results
+      - name: Summary
+        run: |
+          {
+            echo "## runtime-bench: \`${{ inputs.head }}\`"
+            echo
+            echo "head \`${{ needs.prepare.outputs.head }}\`, base \`${{ needs.prepare.outputs.base }}\` (ubuntu-24.04, $(nproc) CPUs)"
+            echo
+            bash tooling/.github/runtime-bench/run.sh summary results
+          } | tee summary.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: summary
+          path: summary.md
