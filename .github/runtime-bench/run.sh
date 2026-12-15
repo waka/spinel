@@ -14,14 +14,19 @@ cmd=$1; shift
 case "$cmd" in
   build)
     tree=$1 out=$2
+    mkdir -p "$out"; out=$(cd "$out" && pwd)
     mkdir -p "$out/bench" "$out/optcarrot"
     ( cd "$tree" && make -j"$(nproc)" all >/dev/null )
     ( cd "$tree" && make bench ) > "$out/bench.log" 2>&1 || true
-    tail -5 "$out/bench.log"
-    cp "$tree"/build/bench-results/*.bin "$out/bench/" 2>/dev/null || true
-    for r in "$tree"/build/bench-results/*.res; do
-      printf '%s\t%s\n' "$(basename "$r" .res)" "$(head -1 "$r")"
-    done > "$out/bench-results.tsv"
+    grep -E '^Benchmarks:' "$out/bench.log" > "$out/bench-results.txt" || true
+    cat "$out/bench-results.txt"
+    # make bench は終わると build/bench-results を消すので、計測用のバイナリは spinel で作り直す
+    # （spinel が既定の最適化と、プログラムに合うランタイムを選んでリンクする）
+    for f in "$tree"/benchmark/*.rb; do
+      b=$(basename "$f" .rb)
+      ( cd "$tree" && timeout 300 bin/spinel "benchmark/$b.rb" -o "$out/bench/$b.bin" >/dev/null 2>&1 ) || echo "build failed: $b"
+    done
+    ls "$out/bench" | wc -l
     ( cd "$tree" && make optcarrot OPTCARROT_RUNS=3 ) > "$out/optcarrot.log" 2>&1 || true
     cp "$tree/build/optcarrot-single" "$out/optcarrot/" 2>/dev/null || true
     grep -E 'checksum|fps' "$out/optcarrot.log" | tail -4 || true
@@ -29,7 +34,7 @@ case "$cmd" in
 
   callgrind)
     base=$1 head=$2 k=$3 n=$4 out=$5
-    mkdir -p "$out"
+    mkdir -p "$out"; out=$(cd "$out" && pwd)
     : > "$out/callgrind.tsv"
     # 計測対象: ベンチマーク（base / head の両方にバイナリがあるもの）と optcarrot（k=1 の組が受け持つ）
     list=$(ls "$head/bench" | sed 's/\.bin$//' | sort | awk -v k="$k" -v n="$n" 'NR % n == k % n')
@@ -55,7 +60,7 @@ case "$cmd" in
 
   buildtime)
     base=$1 head=$2 out=$3
-    mkdir -p "$out"
+    mkdir -p "$out"; out=$(cd "$out" && pwd)
     : > "$out/buildtime.tsv"
     # 1) sp_poly_cold.o を全バリアントぶん作り直す CPU 時間（交互に 3 回）
     objs() { ( cd "$1" && find build -name sp_poly_cold.o | sort ); }
@@ -104,8 +109,7 @@ case "$cmd" in
     echo "### make bench / optcarrot"
     echo
     for side in base head; do
-      f=$(ls "$dir"/build-$side/bench-results.tsv 2>/dev/null | head -1) || true
-      [ -n "$f" ] && printf -- '- %s: bench %s\n' $side "$(awk -F'\t' '{c[$2]++} END{for (k in c) printf "%s=%d ", k, c[k]}' "$f")"
+      sed "s/^/- $side: /" "$dir"/build-$side/bench-results.txt 2>/dev/null || true
       grep -hE 'checksum' "$dir"/build-$side/optcarrot.log 2>/dev/null | tail -1 | sed "s/^/- $side optcarrot: /" || true
     done
     ;;
