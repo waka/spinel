@@ -84,10 +84,13 @@ jobs:
       # キャッシュのキーに使う段階名（test-k は shard ごと）
       LEG: ${{ matrix.leg }}
     steps:
+      # upstream とのマージと git describe --tags のためにコミットとタグは全部取るが、
+      # ファイルの中身は必要になったときに取る（全履歴の取得はレッグごとに 1〜2 分かかっていた）
       - uses: actions/checkout@v6
         with:
           ref: ${{ needs.prepare.outputs.branch }}
           fetch-depth: 0
+          filter: blob:none
 
       - name: Merge upstream
         run: |
@@ -142,9 +145,10 @@ jobs:
           for i in 1 2 3 4 5; do make deps && exit 0; sleep 5; done
           exit 1
 
-      # gate はまず make all が通ることを確かめる（Makefile の gate と同じ）
+      # gate はまず make all が通ることを確かめる（Makefile の gate と同じ）。
+      # テストと違って make all は自分で -j を付けないので、ここで付ける
       - name: make all
-        run: make all
+        run: make -j"$(nproc)" all
 
       - name: Run the leg
         run: |
