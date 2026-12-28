@@ -336,6 +336,10 @@ int infer_numeric_call(Compiler *c, int id, TyKind rt, TyKind *out) {
      runtime accumulates int args, so completion typing covers int-returning
      procs; partial applications and other returns remain TY_CURRY). */
   if (rt == TY_PROC && sp_streq(name, "curry")) { *out = TY_CURRY; return 1; }
+  /* (a curried proc is a Proc: with no count it curries to itself, with one the count is collected ahead of it) */
+  if (rt == TY_CURRY && sp_streq(name, "curry") && (argc == 0 || (argc == 1 && nt_kind(nt, argv[0]) != NK_SplatNode))) {
+    *out = TY_CURRY; return 1;
+  }
   if (rt == TY_CURRY && is_proc_invoke(name)) {
     int complete = 0; TyKind cret = TY_UNKNOWN;
     int traced = curry_apply_info(c, id, &complete, &cret);
@@ -1309,7 +1313,7 @@ int infer_array_call(Compiler *c, int id, TyKind rt, TyKind *out) {
         for (int i = from; i < to; i++) {
           TyKind at = infer_type(c, argv[i]);
           if (at == TY_UNKNOWN || (at == TY_NIL && rt != TY_STR_ARRAY) || at == ty_array_elem(rt)) continue;
-          comp_set_arr_want(c, recv, TY_POLY_ARRAY);
+          if (!an_read_only_inference()) comp_set_arr_want(c, recv, TY_POLY_ARRAY);
           *out = TY_POLY_ARRAY;
           return 1;
         }
@@ -2004,6 +2008,9 @@ static void infer_boxed_iter_param(Compiler *c, int block, TyKind yielded) {
   const char *param = block_param_name(c, block, 0);
   Scope *scope = param ? comp_scope_of(c, block) : NULL;
   LocalVar *slot = scope ? scope_local(scope, param) : NULL;
+  /* (a block's parameter, whose type its yields give: reset with the locals each round, `c << "!"` in the block made
+     it an Array again before this added the String, and the rounds never settled) */
+  if (slot) slot->is_block_param = 1;
   if (!slot || slot->type == TY_POLY || slot->type == yielded ||
       (yielded == TY_STRING && ty_is_string(slot->type))) return;
   lv_set_type(slot, slot->type == TY_UNKNOWN ? yielded : TY_POLY);
@@ -2347,6 +2354,13 @@ static int infer_poly_udr_surface(PolyCallCtx *p, TyKind *out) {
   return infer_poly_match_op(p, out);
 }
 
+/* Is arg a Bignum, or a value that may be one? A digit in that base, or gcdlcm's lcm, may then be a Bignum too, which
+   no Array of words holds */
+int an_arg_may_be_bignum(Compiler *c, int arg) {
+  TyKind t = infer_type(c, arg);
+  return t == TY_BIGINT || t == TY_POLY;
+}
+
 /* Integer/Bignum, Enumerable, Array/String iterator, and empty? rules on TY_POLY. */
 static int infer_poly_enum_str_surface(PolyCallCtx *p, TyKind *out) {
   Compiler *c = p->c;
@@ -2354,6 +2368,9 @@ static int infer_poly_enum_str_surface(PolyCallCtx *p, TyKind *out) {
   const char *name = p->name;
   int id = p->id, recv = p->recv, argc = p->argc, blk = p->blk, has_blk = p->has_blk;
   const int *argv = p->argv;
+  if (!has_blk && argc == 1 && sp_streq(name, "digits") && !pctx_udr(p) && an_arg_may_be_bignum(c, argv[0])) {
+    *out = TY_POLY_ARRAY; return 1;
+  }
   if (!has_blk && !pctx_udr(p)) {
     static const AnPolyRule AN_POLY_INT_ENUM_RULES[] = {
       { "digits",     0, 1,          0, TY_INT_ARRAY  },

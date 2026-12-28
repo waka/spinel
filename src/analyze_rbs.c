@@ -818,7 +818,7 @@ static const char *seed_type_of_param(const Scope *s, const char *list, int slot
   return buf;
 }
 
-/* Where a value of a program class below Hash, Array or String can reach.
+/* Where a value of a program class below Hash, Array, String or Time can reach.
    A signature naming the builtin pins its slot to the builtin's layout,
    which a value of such a class cannot take without losing its class. The
    slot is boxed only where a value of the class flows into it, found by
@@ -827,7 +827,7 @@ static const char *seed_type_of_param(const Scope *s, const char *list, int slot
    `HW.build(h)`); it stays one through the locals, instance variables and
    methods it is assigned to, passed to or returned from, and through a
    call on it or with it as an argument. Each kind has a bit. */
-enum { SD_HASH = 1, SD_ARRAY = 2, SD_STRING = 4 };
+enum { SD_HASH = 1, SD_ARRAY = 2, SD_STRING = 4, SD_TIME = 8, SD_KINDS = 15, SD_SEEN = 16 };
 typedef struct {
   char **key;
   unsigned char *val;
@@ -838,7 +838,7 @@ typedef struct {
   unsigned edits;
   int count;
   SdMap vars, meths, leaves;
-  unsigned char *memo;      /* by node: mask + 8 once computed in this pass */
+  unsigned char *memo;      /* by node: mask + SD_SEEN once computed in this pass */
   int changed, dyn, src, ymask, allk, mm;
   /* the kinds an untraced call can carry: into any method's parameters
      (dynp), into any instance variable (dyniv), out of a call of a name no
@@ -891,6 +891,7 @@ static int sd_class_kind(Compiler *c, int k) {
   if (bp == builtin_class_id("Hash")) mask |= SD_HASH;
   if (bp == builtin_class_id("Array")) mask |= SD_ARRAY;
   if (bp == builtin_class_id("String")) mask |= SD_STRING;
+  if (comp_ary_is_time(c, k)) mask |= SD_TIME;
   int n = 0;
   for (int p = c->classes[k].parent; p >= 0 && n < 64; p = c->classes[p].parent, n++) {
     const char *pn = c->classes[p].name;
@@ -1020,6 +1021,12 @@ static int sd_call(Compiler *c, int id) {
     const char *cn = nt_str(nt, recv, "name");
     int km = sd_get(&g_sd.leaves, cn);
     if (km) { mask |= km; g_sd.src |= km; }
+  }
+  /* one of Time's makers on a class that is not named makes an instance of
+     that class: `def self.mk = self.now` in Time runs for its subclasses too */
+  else if ((g_sd.allk & SD_TIME) && (is_time_ctor_name(nm) || (sp_streq(nm, "new") && (recv < 0 || nt_kind(nt, recv) == NK_SelfNode)))) {
+    mask |= SD_TIME;
+    g_sd.src |= SD_TIME;
   }
   const char *callee = nm;
   int first = 0;
@@ -1252,10 +1259,10 @@ static int sd_tm_node(Compiler *c, int id) {
 }
 static int sd_tm(Compiler *c, int id) {
   if (id < 0 || id >= g_sd.count) return 0;
-  if (g_sd.memo[id] & 8) return g_sd.memo[id] & 7;
-  g_sd.memo[id] |= 8;   /* (a cycle reads as none) */
-  int m = sd_tm_node(c, id) & 7;
-  g_sd.memo[id] = (unsigned char)(8 | m);
+  if (g_sd.memo[id] & SD_SEEN) return g_sd.memo[id] & SD_KINDS;
+  g_sd.memo[id] |= SD_SEEN;   /* (a cycle reads as none) */
+  int m = sd_tm_node(c, id) & SD_KINDS;
+  g_sd.memo[id] = (unsigned char)(SD_SEEN | m);
   return m;
 }
 /* the return statements of a body, not those of a def inside it */
@@ -1325,11 +1332,11 @@ static void sd_prepare(Compiler *c) {
   }
 }
 
-/* The type a seeded slot takes: a Hash, Array or String kind is the boxed
+/* The type a seeded slot takes: a Hash, Array, String or Time kind is the boxed
    value where a value of a class below that builtin can reach the slot
    (slot -2 a return, -1 an instance variable `ivar`, n >= 0 parameter n). */
 static TyKind seed_slot_type(Compiler *c, TyKind t, const Scope *s, int slot, const char *ivar) {
-  int bit = ty_is_hash(t) ? SD_HASH : ty_is_array(t) ? SD_ARRAY : ty_is_string(t) ? SD_STRING : 0;
+  int bit = ty_is_hash(t) ? SD_HASH : ty_is_array(t) ? SD_ARRAY : ty_is_string(t) ? SD_STRING : t == TY_TIME ? SD_TIME : 0;
   if (!bit) return t;
   sd_prepare(c);
   if (!g_sd.leaves.n) return t;
@@ -1347,6 +1354,19 @@ static TyKind seed_slot_type(Compiler *c, TyKind t, const Scope *s, int slot, co
    index (empty fields preserved so a skipped middle param doesn't shift the
    rest), a `name:type` field with the parameter of that name. Replay also
    checks external ivar declarations, which have now all been applied. */
+/* Does the other side of reader s's class (its instances for a class method, the class object for an instance method)
+   use a variable of the reader's name, with no declaration of the reader's own type? The two are different variables
+   laid out from the class's one type entry, so the reader's return cannot speak for the entry. */
+static int seed_reader_ivar_two_sided(Compiler *c, const Scope *s, const char *ivar, TyKind rt) {
+  int decl_ci, nd = 0;
+  if (class_rbs_orig_ivar_type(c, s->class_id, ivar, !s->is_cmethod, &decl_ci) == rt) return 0;
+  for (int p = s->class_id; p >= 0 && p < c->nclasses; p = c->classes[p].parent)
+    if ((s->is_cmethod ? comp_inst_ivar_index(&c->classes[p], ivar) : comp_class_ivar_index(&c->classes[p], ivar)) >= 0) return 1;
+  const int *ds = comp_descendants(c, s->class_id, &nd);
+  for (int q = 0; q < nd; q++)
+    if ((s->is_cmethod ? comp_inst_ivar_index(&c->classes[ds[q]], ivar) : comp_class_ivar_index(&c->classes[ds[q]], ivar)) >= 0) return 1;
+  return 0;
+}
 static void seed_method(Compiler *c, Scope *s, const char *ret_tok, char *ptypes,
                          const char *where, const char *head, int from_rbs, int replay) {
   if (!s) return;
@@ -1377,15 +1397,19 @@ static void seed_method(Compiler *c, Scope *s, const char *ret_tok, char *ptypes
         NodeKind lk = nt_kind(nt, last);
         if (lk == NK_InstanceVariableOrWriteNode || lk == NK_InstanceVariableReadNode) {
           const char *ivn = nt_str(nt, last, "name");
-          if (ivn && ivn[0] == '@') {
+          if (ivn && ivn[0] == '@' && seed_reader_ivar_two_sided(c, s, ivn, rt)) {
+            /* (nor is the return pinned: a container read out of an entry both sides type has the form the entry gives it) */
+            scope_set_ret(s, TY_UNKNOWN);
+            s->ret_rbs_seeded = 0; s->ret_rbs_type = TY_UNKNOWN; s->ret_rbs_type_nilable = 0; s->ret_rbs_cont_nil = 0;
+          }
+          else if (ivn && ivn[0] == '@') {
             /* The return also declares this ivar's representation: check it
                before replacing a pin and retain an inline origin for later
                ivar declarations, other readers and contradiction checks. */
             /* (a class-method reader's ivar is the class object's, and an
-               instance's of the name is another variable, but the class
-               has one type entry for the name and lays both out from it:
-               the two sides are compared, and a pair of different types is
-               refused, in either source order) */
+               instance's of the name is another variable of the same type
+               entry: only a declaration of this very type is held beside
+               it, seed_reader_ivar_two_sided) */
             if (!inline_pin_agrees(c, NULL, s->class_id, ivn, ret_tok, NULL, where, from_rbs)) return;
             if (replay && !seed_reader_ivar_agrees(c, s, ivn, rt)) return;
             ClassInfo *ci = &c->classes[s->class_id];

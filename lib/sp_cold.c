@@ -3624,7 +3624,7 @@ static pthread_mutex_t sp_bt_line_lock = PTHREAD_MUTEX_INITIALIZER;
    full; what does not fit is asked each time, as before. */
 #define SP_BT_LINE_CACHE 4096   /* a power of two */
 typedef struct { void *addr; int line; char *file; } sp_bt_line_ent;
-static sp_bt_line_ent sp_bt_line_cache[SP_BT_LINE_CACHE];
+static SP_BIG_BSS sp_bt_line_ent sp_bt_line_cache[SP_BT_LINE_CACHE];
 static int sp_bt_line_cached = 0;
 
 static sp_bt_line_ent *sp_bt_line_slot(void *addr) {   /* under the lock */
@@ -7546,6 +7546,17 @@ void sp_sig_poll_raise(void) {
   if (sp_sig_default_raiser) sp_sig_default_raiser(no);
   abort();
 }
+#ifndef SP_TLS_GROUP
+extern SP_TLS void *sp_pending_exc_obj;
+#endif
+/* The raise of the default SIGINT / SIGTERM (see sp_sig_default_handler in
+   spinel_rt.h, which installs it as sp_sig_default_raiser). */
+SP_NORETURN void sp_sig_default_raise(int no) {
+  sp_sig_async_ok = 0;
+  if (no == SIGINT) sp_raise_cls("Interrupt", sp_exc_no_msg);   /* the message is empty, as the interrupt CRuby raises for the signal */
+  sp_pending_exc_obj = sp_signal_exc_new(sp_box_int((sp_int)no));
+  sp_raise_cls("SignalException", "SIGTERM");
+}
 #ifdef SP_THREADS
 static int sp_sig_wake[2] = { -1, -1 };
 /* SPINEL_WORKERS=1 (sp_sig_thread_start): the trap thread runs only when
@@ -7585,8 +7596,13 @@ void sp_sig_c_handler(int no) {
 #ifdef SP_THREADS
   int wfd = SP_ATOMIC_LOAD(&sp_sig_wake[1], __ATOMIC_ACQUIRE);
   if (wfd >= 0) { char b = 0; ssize_t w = write(wfd, &b, 1); (void)w; }
-  if (wfd < 0 || SP_ATOMIC_LOAD(&sp_sig_flag_main_too, __ATOMIC_RELAXED))
-    SP_ATOMIC_STORE(&sp_sig_pending_flag, 1, __ATOMIC_RELEASE);   /* no thread yet: as below */
+  if (wfd < 0 || SP_ATOMIC_LOAD(&sp_sig_flag_main_too, __ATOMIC_RELAXED)) {
+    /* no thread yet: as below. A program that sets no trap polls the safe
+       points' flag alone, and sp_safepoint runs what is pending on main
+       (this order: sp_recompute_safepoint_flag, lib/sp_sched.c) */
+    SP_ATOMIC_STORE(&sp_sig_pending_flag, 1, __ATOMIC_SEQ_CST);
+    SP_ATOMIC_STORE(&sp_safepoint_flag, 1, __ATOMIC_SEQ_CST);
+  }
   if (wfd < 0 && sp_sig_trap_inline > 0 && !sp_sched_other_threads_live()) sp_sig_trap_inline_run();
 #else
   SP_ATOMIC_STORE(&sp_sig_pending_flag, 1, __ATOMIC_RELEASE);
@@ -8160,6 +8176,10 @@ sp_RbVal sp_Enumerator_size(sp_Enumerator *e) {SP_GC_ROOT(e);
   if (e->is_chain && e->gen) {
     extern sp_RbVal sp_chain_size_of(const sp_Enumerator *e);   /* lib/sp_poly_cold.c */
     return sp_chain_size_of(e);
+  }
+  if (e->is_product) {
+    extern sp_RbVal sp_product_size_of(const sp_Enumerator *e);   /* lib/sp_poly_cold.c */
+    return sp_product_size_of(e);
   }
   /* a beginless Range's has no size, nor has one made over it, however deep
      (with_index, each_slice(2).each_cons(2)): its count raises as its walk does */
@@ -10946,11 +10966,16 @@ sp_int sp_io_sysopen(const char *path, sp_int flags, sp_int perm) {SP_GC_ROOT_ST
 /* Kernel#sleep with sub-second precision. Argument is seconds as a
    double so `sleep(0.5)` actually waits 500ms; the legacy `sleep((unsigned)0.5)`
    cast truncated to 0 and returned immediately. POSIX uses
-   nanosleep(); Windows uses Sleep() (milliseconds). Negative or NaN
-   inputs no-op. A zero one gives the other threads a turn, as CRuby's does:
+   nanosleep(); Windows uses Sleep() (milliseconds). A negative input, NaN
+   and one past CRuby's time range raise as rb_time_interval does. A zero
+   one gives the other threads a turn, as CRuby's does:
    it returned at once, and threads that meet by `sleep 0` ran one after
    another on one worker. */
 void sp_sleep(sp_float s) {
+  if (isnan(s)) sp_raise_cls("RangeError", "NaN out of Time range");
+  if (s < 0.0) sp_raise_cls("ArgumentError", "time interval must not be negative");
+  if (isinf(s)) sp_raise_cls("RangeError", "Inf out of Time range");
+  if ((double)s >= 9223372036854775808.0) sp_raise_cls("RangeError", sp_sprintf("%f out of Time range", (double)s));
   if (!(s > 0.0)) {
 #ifdef SP_THREADS
     if (s == 0.0) {
@@ -12227,7 +12252,11 @@ static inline int sp_dsym_find(sp_DsymTab *t, const char *s, size_t n, uint32_t 
    The index grows before the entry is stored, so a failed growth leaves no
    entry the index cannot find. */
 #ifdef SP_THREADS
+extern int (*sp_stack_headroom_low_fn)(void);   /* lib/sp_slab.c, set by sp_fiber_fault_arm */
+extern void (*sp_stack_too_deep_fn)(void);
 static SP_NOINLINE int sp_dsym_add(sp_DsymTab *t, const char *s, size_t n, uint32_t h) {
+  /* (raised here, ahead of the lock and of a growth's malloc) */
+  if (SP_UNLIKELY(sp_stack_headroom_low_fn && sp_stack_headroom_low_fn())) sp_stack_too_deep_fn();
   char *e = sp_str_alloc_nogc(n);
   if (n) memcpy(e, s, n);
   sp_mutex_rt_lock(&t->mu);

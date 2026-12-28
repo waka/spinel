@@ -58,13 +58,15 @@ const char *sp_re_startup_err = NULL;
 /* Stop-the-world support: push this worker's live match-register strings onto its
    GC root stack so a collector marks them while the worker is parked at a
    safepoint (the registers are per-worker TLS, so the collector's own globals
-   hook does not reach another worker's copy). Push the collectible register
-   views with marker 0xfe or 0xfa. The
+   hook does not reach another worker's copy). Each register goes in as a
+   string slot (tag 2), so the collector marks it as that hook marks its own
+   (sp_mark_string): a heap string, and also the payload of a frozen String,
+   which keeps its handle alive. The
    caller snapshots the root stack right after and then restores its depth, so
    these entries live only inside the published snapshot. */
 void sp_re_push_match_roots(void) {
 #define SP_RE_PUSH_LIVE(addr) do { const char *_s = *(addr); \
-    if (_s && ((unsigned char)_s[-1] | 0x04) == SP_STR_MARKER_HEAP) _sp_gc_root_push((void **)(addr)); } while (0)
+    if (_s) _sp_gc_root_push((void **)((uintptr_t)(addr) | (uintptr_t)2)); } while (0)
   SP_RE_PUSH_LIVE(&sp_re_last_str);
   for (int i = 0; i < 10; i++) SP_RE_PUSH_LIVE(&sp_re_captures[i]);
   if (sp_re_hi_set) for (int i = 0; i < sp_re_hi_cap; i++) SP_RE_PUSH_LIVE(&sp_re_captures_hi[i]);
@@ -1067,6 +1069,8 @@ sp_bool sp_re_match_p_at(mrb_regexp_pattern *pat, const char *str, sp_int pos) {
   return sp_re_exec_ck(pat, str, slen, (sp_int)pos, NULL, 0, sp_str_is_binary(str)) > 0;
 }
 const char *sp_poly_class_name(sp_RbVal v);   /* lib/sp_poly_cold.c */
+extern sp_RbVal (*sp_class_user_to_str_fn)(sp_Class, int *);
+const char *sp_str_cmp_conv(sp_RbVal r, sp_RbVal obj);
 /* A boxed Regexp operand, as CRuby's reg_operand takes it: a String (or a
    shared String's bytes), a Symbol by its name, or a user object through its
    #to_str (the generated conversion bridge). nil is NULL, which every matcher
@@ -1080,6 +1084,19 @@ const char *sp_re_operand(sp_RbVal v, int strict) {SP_GC_ROOT_RBVAL(v);
   if (v.tag == SP_TAG_OBJ && v.cls_id >= 0 && v.v.p && sp_obj_to_str_fn) {
     const char *r = sp_String_cstr_nil(sp_obj_to_str_handle((int)v.cls_id, v.v.p));
     if (r) return r;
+  }
+  if (v.tag == SP_TAG_CLASS && v.cls_id != SP_CLASS_BY_NAME && sp_class_user_to_str_fn) {
+    int found = 0;
+    sp_RbVal r = sp_class_user_to_str_fn((sp_Class){v.v.i, NULL}, &found);
+    if (found) {
+      SP_GC_ROOT_RBVAL(r);
+      const char *s = sp_str_cmp_conv(r, v);
+      if (s) return s;
+      if (strict) {
+        const char *cn = sp_poly_class_name(v);
+        sp_raise_cls("TypeError", sp_sprintf("can't convert %s to String (%s#to_str gives NilClass)", cn, cn));
+      }
+    }
   }
   if (!strict) return NULL;
   if (v.tag == SP_TAG_BOOL)
@@ -1193,7 +1210,7 @@ sp_MatchData *sp_poly_match_data_at(sp_RbVal a, sp_RbVal b, sp_int pos) {SP_GC_R
   return sp_re_matchdata_at(p, s, pos);
 }
 sp_oint sp_poly_match_index(sp_RbVal a, sp_RbVal b) {SP_GC_ROOT_RBVAL(a);SP_GC_ROOT_RBVAL(b);
-  mrb_regexp_pattern *p; const char *s;
+  mrb_regexp_pattern *p; const char *s = NULL; SP_GC_ROOT_STR(s);
   /* the subject of `re =~ x` converts as reg_operand takes it */
   if (a.tag == SP_TAG_OBJ && a.cls_id == SP_BUILTIN_REGEX) {
     p = a.v.p;
@@ -2057,9 +2074,7 @@ sp_PolyArray *sp_re_match_data(mrb_regexp_pattern *pat, const char *str) {
    builder available is sp_sprintf -- whose %s ends at a NUL, so a pattern
    holding one rendered short. They belong on this side anyway: the engine is
    a port from mruby-regexp and these are spinel's own surface. */
-static void sp_re_append_escaped_source(sp_String *b, void *vpat) {
-  const char *src = sp_re_source(vpat);
-  size_t n = sp_re_source_len(vpat);
+static void sp_re_append_escaped_source(sp_String *b, const char *src, size_t n) {
   size_t run = 0;
   for (size_t i = 0; i < n; i++) {
     unsigned char c = (unsigned char)src[i];
@@ -2099,7 +2114,7 @@ const char *sp_re_inspect_str(void *vpat) {
   uint32_t f = sp_re_raw_flags(vpat);
   sp_String *b = sp_String_new(""); SP_GC_ROOT(b);
   sp_String_append(b, "/");
-  sp_re_append_escaped_source(b, vpat);
+  sp_re_append_escaped_source(b, sp_re_source(vpat), sp_re_source_len(vpat));
   sp_String_append(b, "/");
   if (f & SP_RE_F_DOTALL)     sp_String_append(b, "m");
   if (f & SP_RE_F_IGNORECASE) sp_String_append(b, "i");
@@ -2109,7 +2124,8 @@ const char *sp_re_inspect_str(void *vpat) {
 }
 
 static void sp_re_append_to_s(sp_String *b, void *vpat) {
-  uint32_t f = sp_re_raw_flags(vpat);
+  uint32_t f, len;
+  const char *src = sp_re_to_s_source(vpat, &len, &f);
   char hdr[12];
   int n = 0;
   hdr[n++] = '('; hdr[n++] = '?';
@@ -2124,7 +2140,7 @@ static void sp_re_append_to_s(sp_String *b, void *vpat) {
   }
   hdr[n++] = ':';
   sp_fd_append_len(b, hdr, n);
-  sp_re_append_escaped_source(b, vpat);
+  sp_re_append_escaped_source(b, src, len);
   sp_fd_append_len(b, ")", 1);
 }
 

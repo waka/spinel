@@ -516,9 +516,8 @@ void nd_callee(Compiler *c, int id, int mi, int owner_ci, int add) {
 }
 /* Every refusal of this run, for --emit-types and the count at the end. */
 CgDiagList g_diag;
-int g_unsup_mute_lo, g_unsup_mute_hi;
 static int unsup_muted(const char *file, int line, const char *msg) {
-  for (int i = g_unsup_mute_lo; i < g_unsup_mute_hi && i < g_diag.n; i++) {
+  for (int i = g_unsup.mute_lo; i < g_unsup.mute_hi && i < g_diag.n; i++) {
     const SpDiag *d = &g_diag.items[i];
     if (d->line == line && !strcmp(d->msg, msg) && (!d->file == !file) && (!file || !strcmp(d->file, file))) return 1;
   }
@@ -905,7 +904,7 @@ static NtWalkAction subtree_allocates_cb(const NodeTable *nt, int id, int depth,
      time it is read where --int-overflow=promote holds it boxed
      (sp_promote_rat_box): `x - 0.5r` left x's fresh Rational unrooted. */
   if (k == NK_RationalNode)
-    return (nt_int(nt, id, "rat_big", 0) != 0 || (g_promote_mode && an_rat_boxed(id)))
+    return (nt_int(nt, id, "rat_big", 0) != 0 || (g_promote_mode && an_rat_boxed(c, id)))
            ? NT_WALK_STOP : NT_WALK_SKIP;
   return NT_WALK_CONTINUE;
 }
@@ -937,59 +936,6 @@ int operand_may_allocate(Compiler *c, int id) {
    or an index read of a container someone else may write) or an assignment.
    Ruby fixes argument evaluation to left-to-right; C leaves a call's operand
    order unspecified, so such arguments have to be sequenced into temps. */
-/* A builtin operator over scalars (`x + i`, `n < 3`) computes a value and
-   touches nothing reachable, so no sibling argument can observe when it ran.
-   It is a CallNode all the same, and counting it as an effect sequenced
-   `cell_get(cells, x + ix, y + iy)` into temps for an ordering nobody can
-   see -- 12% on the life benchmark. Gated on both the result and the
-   receiver being scalar, so a user class's own `+` and `Array#<<` are
-   effects as before. */
-int call_is_scalar_op(Compiler *c, int id) {
-  static const char *const OPS[] = {
-    "+","-","*","/","%","**","<",">","<=",">=","==","!=","<=>","&","|","^","<<",">>", NULL };
-  const char *nm = nt_str(c->nt, id, "name");
-  if (!nm) return 0;
-  int hit = 0;
-  for (int i = 0; OPS[i] && !hit; i++) if (sp_streq(nm, OPS[i])) hit = 1;
-  if (!hit) return 0;
-  if (nt_ref(c->nt, id, "block") >= 0) return 0;
-  int recv = nt_ref(c->nt, id, "receiver");
-  if (recv < 0) return 0;
-  TyKind rt = repr_as_ty(c, recv), vt = repr_as_ty(c, id);
-  int scalar_r = (rt == TY_INT || rt == TY_FLOAT || rt == TY_BOOL);
-  int scalar_v = (vt == TY_INT || vt == TY_FLOAT || vt == TY_BOOL);
-  return scalar_r && scalar_v;
-}
-/* call_is_scalar_op asks the receiver and the result, not the operand. An
-   Integer's or a Float's operator hands an operand of another class to that
-   operand's own coerce, to_int or ==, the program's code, so a reader asks
-   one of these too. */
-/* ...whose one operand is a number or a boolean: what a plain C value and a
-   format argument take, with no conversion that could allocate. */
-int scalar_op_over_scalars(Compiler *c, int id) {
-  int ac = 0;
-  const int *av = call_args(c->nt, id, &ac);
-  TyKind t = ac == 1 ? repr_as_ty(c, av[0]) : TY_UNKNOWN;
-  return call_is_scalar_op(c, id) && (t == TY_INT || t == TY_FLOAT || t == TY_BOOL);
-}
-/* ...of Integers and Floats alone, the receiver and every operand: the
-   operators the pure-argument walks take (arg_runs_nothing). */
-int scalar_op_over_numbers(Compiler *c, int id) {
-  if (!call_is_scalar_op(c, id) || repr_as_ty(c, nt_ref(c->nt, id, "receiver")) == TY_BOOL) return 0;
-  int ac = 0;
-  const int *av = call_args(c->nt, id, &ac);
-  for (int i = 0; i < ac; i++)
-    if (repr_as_ty(c, av[i]) != TY_INT && repr_as_ty(c, av[i]) != TY_FLOAT) return 0;
-  return 1;
-}
-/* ...whose operand reaches no method of the program's: `1 << obj` runs
-   obj.to_int and `1 | obj` obj.coerce, the calls the implicit-call table
-   names, when the program defines one and the operand may be its object
-   (ic_node_may_call_program). What the operand-order record and the pure
-   walk take. */
-int scalar_op_runs_no_code(Compiler *c, int id) {
-  return call_is_scalar_op(c, id) && !ic_node_may_call_program(c, id);
-}
 /* Can a builtin operator over scalars (call_is_scalar_op) raise? A
    quotient of two Integers and any modulo (a Float one too) raise
    ZeroDivisionError at a divisor that may be zero, which only a nonzero
@@ -1688,6 +1634,31 @@ static int untyped_call_held_boxed(const Compiler *c, int id) {
   return memo[id] == 1;
 }
 
+/* The block whose own tail is the value of the yield spliced here: the
+   yield's block, or, where that one ends in a yield again (`wrap { yield }`,
+   or the `{ |__fwd| yield __fwd }` a named &block forwards as), the block a
+   level further out that the splice runs (#4495). Each block passed on the
+   way can also leave with a `next v`: *next is the join of those, the
+   answering block's own included, and *carried whether the first block has
+   one (its splice then ends in a carrier). -1 with no block here. */
+int yield_answering_block(const Compiler *c, TyKind *next, int *carried) {
+  const NodeTable *nt = c->nt;
+  int blk = g_cg.yield.block_id;
+  *next = TY_UNKNOWN; *carried = 0;
+  for (int k = 1; blk >= 0; k++) {
+    int body = nt_ref(nt, blk, "body"), n = 0;
+    const int *st = body >= 0 ? nt_arr(nt, body, "body", &n) : NULL;
+    TyKind nx = n > 0 ? block_next_value_ntype(c, body) : TY_UNKNOWN;
+    if (!ty_is_unknown_or_void(nx)) {
+      *next = *next == TY_UNKNOWN ? nx : ty_unify(*next, nx);
+      if (k == 1) *carried = 1;
+    }
+    if (n <= 0 || nt_kind(nt, st[n - 1]) != NK_YieldNode || yield_block_out(k) < 0) break;
+    blk = yield_block_out(k);
+  }
+  return blk;
+}
+
 int sp_yield_site_type(const Compiler *c, int id, TyKind *out) {
   /* an untyped call that is held boxed reads as the box: the emitters around
      it took an untyped value as it is, and the box went raw into a String
@@ -1737,25 +1708,19 @@ int sp_yield_site_type(const Compiler *c, int id, TyKind *out) {
   const int *bb = bbody >= 0 ? nt_arr(c->nt, bbody, "body", &bn) : NULL;
   if (bn <= 0 || !bb) return 0;
   int tail = bb[bn - 1];
-  /* A block whose tail is itself a yield (`wrap { yield }`, or the
-     `{ |__fwd| yield __fwd }` a named &block forwards as) answers what the
-     block one level out answers, the one the splice will run: the same
-     rule emit_boxed applies (#4495), so the two agree on the type of one
-     node, a level further out for each tail that is a yield again. That
-     tail's own cache is the union over every expansion. */
-  for (int k = 1; nt_kind(c->nt, tail) == NK_YieldNode &&
-                  yield_block_out(k) >= 0; k++) {
-    int fbody = nt_ref(c->nt, yield_block_out(k), "body");
-    int fn = 0; const int *fb = fbody >= 0 ? nt_arr(c->nt, fbody, "body", &fn) : NULL;
-    if (fn <= 0 || !fb) break;
-    tail = fb[fn - 1];
-  }
+  /* The answer is the tail of the block the splice runs last
+     (yield_answering_block, as emit_boxed reads it): a tail yield's own
+     cache is the union over every expansion. */
+  TyKind nx; int carried;
+  int ab = yield_answering_block(c, &nx, &carried);
+  int abody = nt_ref(c->nt, ab, "body"), an = 0;
+  const int *as = abody >= 0 ? nt_arr(c->nt, abody, "body", &an) : NULL;
+  if (an > 0) tail = as[an - 1];
   TyKind bt = comp_ntype_settled(c, tail);
   /* a `next v` leaves the block with v: the value is the tail OR any next
      (`{ |i| next 7 if i == 1; nil }` is 7 or nil, not nil). A void tail (a
      `raise`) beside a `next v` joins as nil, as yield_value_type's does:
      the site's value is v's, not another site's. */
-  TyKind nx = block_next_value_ntype(c, bbody);
   if (bt == TY_VOID && !ty_is_unknown_or_void(nx)) bt = TY_NIL;
   /* only a CONCRETE per-site answer overrides the cache; an unresolved tail
      leaves the node's own (unified) type in place */
@@ -1812,6 +1777,11 @@ CgEmitState g_cg = {
     .sn_proc_node = -1,
     .sn_skip = -1,
     .one_elem_raw = -1,
+    .poly_new_skip = -1,
+    .cget_cls = -1,
+    .prot_guard_id = -1,
+    .case_opts_node = -1,
+    .paren_raised_node = -1,
   },
 };
 
@@ -2539,33 +2509,6 @@ void emit_typed_elem_value(Compiler *c, int node, TyKind rt, Buf *b) {
   else emit_typed_elem_hold(c, node, rt, v.p ? v.p : "", b);
   free(v.p);
 }
-/* The element kind of typed container kind rt: an Array's element, a
-   Hash's value */
-TyKind typed_elem_kind(TyKind rt) {
-  return ty_is_hash(rt) ? ty_hash_val(rt) : ty_array_elem(rt);
-}
-/* The suffix of the element-store entries of typed container kind rt (the
-   elem_sfx column: a typed Array, a Hash of String values), or NULL for a
-   kind that has none */
-const char *typed_elem_sfx(TyKind rt) {
-  const TyTraits *tr = ty_traits_of(rt);
-  return tr ? tr->elem_sfx : NULL;
-}
-/* The kind typed container kind rt holds its element as (the elem_held
-   column): the element's own kind (TY_STRING for String containers, whose
-   C element is sp_String *); TY_UNKNOWN for a kind that has none */
-TyKind typed_elem_held(TyKind rt) {
-  const TyTraits *tr = ty_traits_of(rt);
-  return tr ? (TyKind)tr->elem_held : TY_UNKNOWN;
-}
-/* The typed Array kind whose element-kind name (array_kind) is k, or TY_UNKNOWN: the way back from the
-   names the emitters carry to the kind whose container row answers how its element is held */
-TyKind array_kind_ty(const char *k) {
-  static const TyKind arrs[] = { TY_INT_ARRAY, TY_FLOAT_ARRAY, TY_STR_ARRAY };
-  for (size_t i = 0; k && i < sizeof arrs / sizeof arrs[0]; i++)
-    if (sp_streq(k, array_kind(arrs[i]))) return arrs[i];
-  return TY_UNKNOWN;
-}
 /* The push entry's suffix for the Array kind rt (or element kind name k, where only the name is in hand)
    where nil_store_sfx chose sfx: the row's (typed_elem_store_sfx: `_e` for an Array that holds the handle)
    where the nil store chose none */
@@ -2596,7 +2539,7 @@ void emit_kind_push(Compiler *c, Buf *b, const char *k, int t, const char *text)
 /* Render only the physical store. Callers supply stable operands in Ruby
    order, including a String handle or a box for a checked store. */
 void emit_array_push_call(Buf *b, ArrayPushPlan p, const char *recv, const char *value) {
-  const char *k = p.array == TY_POLY_ARRAY ? "Poly" : array_kind(p.array);
+  const char *k = repr_array_cname(p.array);
   int opt = p.input == AP_OPTIONAL ||
             ((p.input == AP_CHECK || p.input == AP_UNRESOLVED) && ty_is_int_or_float(p.element));
   emit_elem_entry(b, 0, p.array, k, "push", opt ? "_nilable" : "");
@@ -2605,11 +2548,6 @@ void emit_array_push_call(Buf *b, ArrayPushPlan p, const char *recv, const char 
     buf_printf(b, "sp_poly_elem_%c(%s)", p.element == TY_INT ? 'i' : p.element == TY_FLOAT ? 'f' : 'e', value);
   else buf_puts(b, value);
   buf_puts(b, ")");
-}
-/* The element store's suffix for rt, "" where its entries take none */
-const char *typed_elem_store_sfx(TyKind rt) {
-  const char *s = typed_elem_sfx(rt);
-  return s ? s : "";
 }
 /* Can a value of an Integer-valued typed Hash (kind rt, receiver recv) be
    nil? Where analyze marked the Hash as able to hold one (hash_vals_nullable,
@@ -3227,6 +3165,15 @@ void emit_param_cell_fresh(Compiler *c, int blk, const char *pname, Buf *b, int 
   char pcell_buf[SP_NAMES_BUF];
   emit_fresh_cell(c, plv, cell_var_name(prn, pcell_buf, sizeof pcell_buf), b, indent);
 }
+/* The local a Symbol's to_proc or `&s` binds the Symbol to where it is
+   evaluated (__svs_N, __svq_N) is one per evaluation, not one per method: a
+   proc made at each pass of a while kept the cell the next pass wrote, and
+   every one sent the last Symbol. */
+void emit_symbol_bind_cell_fresh(Compiler *c, LocalVar *lv, const char *name, Buf *b, int indent) {
+  if (!lv || !lv->is_cell || !name || (strncmp(name, "__svs_", 6) != 0 && strncmp(name, "__svq_", 6) != 0)) return;
+  char cellv_buf[SP_NAMES_BUF];
+  emit_fresh_cell(c, lv, cell_var_name(rename_local(name), cellv_buf, sizeof cellv_buf), b, indent);
+}
 void emit_block_locals_reset(Compiler *c, int blk, Buf *b, int indent) {
   if (blk < 0) return;
   int nloc = 0;
@@ -3488,23 +3435,6 @@ int civ_defined_probed(Compiler *c, const char *nm) {
   if (any_dynamic) return 1;
   for (int i = 0; i < nnames; i++) if (sp_streq(names[i], nm)) return 1;
   return 0;
-}
-/* Does the program list or remove main's ivars (`instance_variables`, `remove_instance_variable`, on a receiver that
-   can be main)? Each of main's slots then carries the assigned flag, which counts the assignments: the list is in
-   their order. */
-int main_ivars_ordered(Compiler *c) {
-  static const NodeTable *seen_nt;
-  static int seen_count = -1, ans;
-  if (seen_nt == c->nt && seen_count == c->nt->count) return ans;
-  static const char *const names[] = { "instance_variables", "remove_instance_variable" };
-  ans = 0;
-  for (int i = 0; i < 2 && !ans; i++)
-    for (int id = an_calls_named_first(c, names[i]); id >= 0 && !ans; id = an_calls_named_next(id)) {
-      int r = nt_ref(c->nt, id, "receiver");
-      ans = r >= 0 && comp_ntype(c, r) == TY_POLY;
-    }
-  seen_nt = c->nt; seen_count = c->nt->count;
-  return ans;
 }
 /* Does class `cid`'s class-level slot for `nm` carry the assigned flag? */
 int civ_slot_flagged(Compiler *c, int cid, const char *nm) {
@@ -4149,6 +4079,34 @@ int anon_class_text(Compiler *c, int ci, const char *obj, const char *head, Buf 
   return 1;
 }
 
+/* A NoMethodError's words up to the class of the instance `name` was called
+   on, vis what refused the call (public: no such method), as C literal text
+   for anon_class_text. The caller frees it. */
+char *nomethod_instance_head(int vis, const char *name) {
+  Buf h = {0};
+  if (vis == SP_VIS_PUBLIC) buf_printf(&h, "undefined method '%s' for an instance of ", c_lit_text(name));
+  else buf_printf(&h, "%s method '%s' called for an instance of ", vis == SP_VIS_PRIVATE ? "private" : "protected", c_lit_text(name));
+  return h.p;
+}
+
+/* Does CRuby define no method m on a value of type t, one of the types here? An Enumerator may be a lazy one or an
+   arithmetic sequence, which have methods of their own. No for a method of Comparable or Enumerable, which an include
+   at the top level or in the reopened class gives the value. */
+static int builtin_value_lacks_method(TyKind t, const char *m) {
+  if (builtin_method_answers("Comparable", m, 0) || builtin_method_answers("Enumerable", m, 0)) return 0;
+  switch (t) {
+  case TY_BOOL:
+    return !builtin_method_answers("TrueClass", m, 0) && !builtin_method_answers("FalseClass", m, 0);
+  case TY_ENUMERATOR:
+    return !builtin_method_answers("Enumerator", m, 0) && !builtin_method_answers("Enumerator::Lazy", m, 0) &&
+           !builtin_method_answers("Enumerator::ArithmeticSequence", m, 0);
+  case TY_METHOD:   /* (an UnboundMethod is of this type too) */
+    return !builtin_method_answers("Method", m, 0) && !builtin_method_answers("UnboundMethod", m, 0);
+  case TY_PROC: case TY_REGEX: case TY_MATCHDATA: case TY_RATIONAL: case TY_COMPLEX:
+    return !builtin_method_answers(bop_spec_class(t), m, 0);
+  default: return 0;
+  }
+}
 /* The words `unsupported` refuses node id in, into msg; answers what the
    refusal says the call is (CplanRefuse). self_ci is the class whose body
    is being emitted (a bare name's NameError names it). Pure: the call plan
@@ -4198,6 +4156,11 @@ int unsup_message(Compiler *c, int id, const char *what, int self_ci, char *msg,
             !name_is_enumerable_module_method(mname) &&
             !an_user_defines_method(c, mname)) {
           snprintf(msg, cap, "undefined method '%s' for an instance of %s (NoMethodError)", mname, bcn);
+          return CR_NOMETHOD;
+        }
+        if (!bcn && builtin_value_lacks_method(rvt, mname) && !an_user_defines_method(c, mname)) {
+          if (rvt == TY_BOOL) snprintf(msg, cap, "undefined method '%s' for true or false (NoMethodError)", mname);
+          else snprintf(msg, cap, "undefined method '%s' for an instance of %s (NoMethodError)", mname, bop_spec_class(rvt));
           return CR_NOMETHOD;
         }
       }
@@ -4427,6 +4390,21 @@ void emit_class_present(Compiler *c, int ci, Buf *b) {
   if (c->classes[ci].au_err) buf_printf(b, "(sp_class_present_%d || gv___spinel_au_err_%d)", ci, c->classes[ci].au_err);
   else buf_printf(b, "sp_class_present_%d", ci);
 }
+/* In the reader of `self::X` (desugar_self_const_get), in a class method that takes the class the call runs on, the
+   NameError's message names that class: `uninitialized constant Sub::X`, MN the name the read has. 0 elsewhere. */
+int emit_scg_receiver_msg(Compiler *c, int id, const char *mn, Buf *b) {
+  Scope *rs = comp_scope_of(c, id);
+  const char *leaf = mn ? strrchr(mn, ':') : NULL;
+  if (!(rs && rs->is_cmethod && rs->name && !strncmp(rs->name, "__spinel_cg", 11) && leaf && leaf > mn &&
+        (rs->yields || cmethod_takes_self_cls(c, rs)))) return 0;
+  buf_puts(b, "sp_sprintf(\"uninitialized constant %s::");
+  emit_c_escaped(b, leaf + 1);
+  buf_printf(b, "\", %s(%s))", comp_class_base_display_fn(c), cmethod_self_cls(c, rs));
+  return 1;
+}
+static void emit_const_unset_msg(Compiler *c, int id, const char *nm, Buf *b) {
+  if (!emit_scg_receiver_msg(c, id, nm, b)) buf_printf(b, "\"uninitialized constant %s\"", nm);
+}
 static void emit_const_read_open_checked(Compiler *c, int id, ConstReadEffect ce, Buf *b) {
   const LocalVar *lv = ce.presence;
   if (ce.mixin_guard) {
@@ -4439,7 +4417,9 @@ static void emit_const_read_open_checked(Compiler *c, int id, ConstReadEffect ce
     int ae = c->classes[ce.class_presence - 1].au_err;
     /* (the LoadError its autoload's load raised, each time the constant is used) */
     if (ae) buf_printf(b, "((gv___spinel_au_err_%d ? sp_raise_exc((sp_Exception *)gv___spinel_au_err_%d) : (void)0), ", ae, ae);
-    buf_printf(b, "((sp_class_present_%d ? (void)0 : sp_raise_cls(\"NameError\", \"uninitialized constant %s\")), ", ce.class_presence - 1, nm);
+    buf_printf(b, "((sp_class_present_%d ? (void)0 : sp_raise_cls(\"NameError\", ", ce.class_presence - 1);
+    emit_const_unset_msg(c, id, nm, b);
+    buf_puts(b, ")), ");
   }
   if (!lv) return;
   int par = const_value_recv(c, id);
@@ -4459,7 +4439,9 @@ static void emit_const_read_open_checked(Compiler *c, int id, ConstReadEffect ce
     return;
   }
   SP_NAME(nmn); const char *nm = const_read_name(c, id, &nmn);
-  buf_printf(b, "((cst_%s__set ? (void)0 : sp_raise_cls(\"NameError\", \"uninitialized constant %s\")), ", lv->name, nm);
+  buf_printf(b, "((cst_%s__set ? (void)0 : sp_raise_cls(\"NameError\", ", lv->name);
+  emit_const_unset_msg(c, id, nm, b);
+  buf_puts(b, ")), ");
 }
 void emit_const_read_open(Compiler *c, int id, const LocalVar *lv, Buf *b) {
   if (view_const_read_done(c, id)) return;
@@ -6285,44 +6267,6 @@ void emit_fresh_lift_recv(Compiler *c, int recv, Buf *b) {
   buf_puts(b, "({ "); emit_root_boxed_node(c, recv, tv, " ", b);
   buf_printf(b, "sp_PolyArray *_t%d = sp_poly_to_poly_array(_t%d); if (sp_poly_frozen(_t%d)) _t%d->frozen = 1; _t%d; })", tp, tv, tv, tp, tp);
 }
-/* The runtime conversion of a typed array to the poly array; NULL for a kind
-   that has none. */
-const char *array_to_poly_fn(TyKind t) {
-  switch (t) {
-    case TY_INT_ARRAY:   return "sp_IntArray_to_poly";
-    case TY_FLOAT_ARRAY: return "sp_FloatArray_to_poly";
-    case TY_STR_ARRAY:   return "sp_StrArray_to_poly_fmt";
-    default:             return NULL;
-  }
-}
-const char *array_kind(TyKind t) {
-  switch (t) {
-    case TY_INT_ARRAY:   return "Int";
-    case TY_FLOAT_ARRAY: return "Float";
-    case TY_STR_ARRAY:   return "Str";
-    default:             return NULL;
-  }
-}
-/* Does sp_<k>Array have new_cap(n), an empty array its buffer sized for n? */
-int array_has_new_cap(const char *k) {
-  return k && (sp_streq(k, "Int") || sp_streq(k, "Float") || sp_streq(k, "Ptr") || sp_streq(k, "Poly"));
-}
-/* Storage prefix for a loop over the array itself. A nested numeric table is
-   an sp_PtrArray of row pointers, so the walk is sp_PtrArray_length / _get
-   (void* converts to the row pointer). Object arrays share that storage but
-   are not walked here. */
-const char *array_iter_kind(TyKind t) {
-  if (t == TY_POLY_ARRAY) return "Poly";
-  if (ty_is_ptr_array(t)) return "Ptr";   /* a numeric table's rows, or objects */
-  return array_kind(t);
-}
-const char *array_frozen_cls(TyKind rt) {
-  return rt == TY_POLY_ARRAY ? "SP_BUILTIN_POLY_ARRAY"
-       : rt == TY_INT_ARRAY ? "SP_BUILTIN_INT_ARRAY"
-       : rt == TY_FLOAT_ARRAY ? "SP_BUILTIN_FLT_ARRAY"
-       : rt == TY_STR_ARRAY ? "SP_BUILTIN_STR_ARRAY"
-       : ty_is_ptr_array(rt) ? "SP_BUILTIN_PTR_ARRAY" : NULL;
-}
 void emit_array_frozen_checked(Compiler *c, int recv, TyKind rt, Buf *b) {
   const char *cls = array_frozen_cls(rt);
   if (!cls) { emit_expr(c, recv, b); return; }
@@ -6356,22 +6300,34 @@ void emit_c_escaped_n(Buf *b, const char *s, size_t len) {
 void emit_c_escaped(Buf *b, const char *s) {
   if (s) emit_c_escaped_n(b, s, strlen(s));
 }
+/* b's text as a name kept for the compile, one copy per distinct text */
+static const char *buf_keep(Buf *b) {
+  const char *kept = sp_name_keep(b->p);
+  free(b->p);
+  return kept;
+}
 /* A name written into a printf'd literal, `"\"%s\""`: a method name from
-   define_method or a Symbol passed to send may hold a quote or a backslash.
-   Each escaped text is kept for the compile, one per distinct name. */
+   define_method or a Symbol passed to send may hold a quote or a backslash. */
 const char *c_lit_text(const char *s) {
-  static char **kept;
-  static int nkept;
   if (!s) return s;
   const unsigned char *p = (const unsigned char *)s;
   while (*p && *p != '\\' && *p != '"' && *p >= 0x20 && *p < 0x7f) p++;
   if (!*p) return s;
-  Buf b; memset(&b, 0, sizeof b);
+  Buf b = {0};
   emit_c_escaped(&b, s);
-  for (int i = 0; i < nkept; i++)
-    if (!strcmp(kept[i], b.p)) { free(b.p); return kept[i]; }
-  kept = sp_xrealloc(kept, sizeof *kept * (size_t)(nkept + 1));
-  return kept[nkept++] = b.p;
+  return buf_keep(&b);
+}
+/* The same for a name inside the format of a sp_sprintf the program runs:
+   a `%` of the name (the method `%`, a name from define_method) is doubled,
+   or the run read arguments that are not there. */
+const char *c_fmt_text(const char *s) {
+  if (!s || !strchr(s, '%')) return c_lit_text(s);
+  Buf b = {0};
+  for (const char *p = s; *p; p++) {
+    if (*p == '%') buf_puts(&b, "%");
+    emit_c_escaped_n(&b, p, 1);
+  }
+  return buf_keep(&b);
 }
 /* Marker byte before string-literal data: 0xff is an immutable rodata literal
    (frozen? false, value semantics); `frozen` -- set from the node's `fzl` flag
@@ -9015,7 +8971,7 @@ void kw_names_add(char *list, size_t n, int *count, const char *inspected) {
 /* An identifier as a Symbol names one: a letter, `_` or a byte of a
    non-ASCII character first, then those or digits, and with `suffix` one
    trailing `?`, `!` or `=`. */
-static int sym_ident(const char *s, int suffix) {
+int sym_ident(const char *s, int suffix) {
   unsigned char ch = (unsigned char)*s;
   if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_' || ch >= 0x80)) return 0;
   for (s++; (ch = (unsigned char)*s) != 0; s++)
@@ -9055,6 +9011,8 @@ void kw_key_inspect_n(const char *kn, size_t len, int is_sym, char *out, size_t 
   int quote = !is_sym || strlen(kn) != len || !sym_name_plain(kn);
   o += (size_t)snprintf(out + o, n - o, "%s%s", is_sym ? ":" : "", quote ? "\"" : "");
   const unsigned char *end = (const unsigned char *)kn + len;
+  int unicode = !is_sym;
+  for (size_t i = 0; i < len && !unicode; i++) unicode = (unsigned char)kn[i] >= 0x80;
   for (const unsigned char *p = (const unsigned char *)kn; p < end && o < n; p++) {
     const char *esc = NULL; char hx[8];
     switch (*p) {
@@ -9069,14 +9027,23 @@ void kw_key_inspect_n(const char *kn, size_t len, int is_sym, char *out, size_t 
       case '\a': esc = "\\a"; break;
       case 0x1b: esc = "\\e"; break;
       case '#': esc = (p[1] == '{' || p[1] == '$' || p[1] == '@') ? "\\#" : NULL; break;
-      default:
-        if (*p < 0x20 || *p == 0x7f) { snprintf(hx, sizeof hx, "\\x%02X", *p); esc = hx; }
+      default:   /* (an all-ASCII Symbol is US-ASCII, a String or any other Symbol Unicode) */
+        if (*p < 0x20 || *p == 0x7f) { snprintf(hx, sizeof hx, unicode ? "\\u%04X" : "\\x%02X", *p); esc = hx; }
     }
     if (esc) o += (size_t)snprintf(out + o, n - o, "%s", esc);
     else out[o++] = (char)*p;
   }
   if (o < n) snprintf(out + o, n - o, "%s", quote ? "\"" : "");
   else out[n - 1] = 0;
+}
+
+/* ...appended to b, whatever its length */
+void buf_kw_key(Buf *b, const char *kn, size_t len, int is_sym) {
+  size_t n = len * 6 + 4;   /* (every byte escaped, `:`, the quotes, the NUL) */
+  char *t = sp_xmalloc(n);
+  kw_key_inspect_n(kn, len, is_sym, t, n);
+  buf_puts(b, t);
+  free(t);
 }
 
 static size_t pre_line_start(const Buf *pre) {
@@ -9790,9 +9757,13 @@ void emit_oint_expr(Compiler *c, int node, TyKind t, Buf *b) {
      with its nil */
   if (r.kind == RK_BOXED || vt == TY_UNKNOWN) {
     Buf ub; memset(&ub, 0, sizeof ub);
+    /* (a yield to a forwarded proc is read as the splice's result slot: as the box here, which is opened below) */
+    TyKind sv_slot = g_cg.yield.slot_ty;
+    if (g_cg.yield.proc_ref && oint_kind(sv_slot)) g_cg.yield.slot_ty = TY_POLY;
     /* (a yield's node takes its type from any site's block: box what this site's block hands back) */
     if (k == NK_YieldNode && g_cg.yield.block_id >= 0 && !g_cg.yield.proc_ref) emit_boxed(c, node, &ub);
     else emit_expr(c, node, &ub);
+    g_cg.yield.slot_ty = sv_slot;
     const char *ut = ub.p ? ub.p : "sp_box_nil()";
     /* a conditional whose condition folds is its live arm alone; a raise
        there has no box to open, so it runs, and the nil after it is never

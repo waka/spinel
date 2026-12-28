@@ -69,7 +69,8 @@ typedef struct {
   int matches;                /* whether the body can set $~: 0 not known yet, 1 no, 2 yes */
   unsigned gvar_gen;          /* fx_gvar_alias_gen when matches was computed */
   struct FxFfi *ffi;        /* FX_M_FFI: what ffi_func and its kin declared */
-  int entry;                  /* FX_M_ENTRY: the row of fx_kernel_entries (host.c) */
+  int entry;                  /* FX_M_ENTRY: the row of fx_kernel_entries (host.c). FX_M_EXTM: 1 + the class id of
+                                 the kernel for a builtin module that it opens again, else 0 */
   int argc;                   /* FX_M_EXTM: the arity of the row of the table */
   void *proc;                 /* FX_M_PROC: the FxProc of define_method; L.procs roots it */
   sp_sym builtin;             /* FX_M_BUILTIN: the builtin method that the entry calls
@@ -175,7 +176,7 @@ typedef struct FxClass {
   int tmpname;                      /* anon, and set_temporary_name or a constant of an
                                        anonymous module gave it the name */
   int name_walk;                    /* the fx_name_nested walk that renamed it last */
-  const char *mask_key;             /* a class of the program's key of a
+  char mask_key[24];                /* a class of the program's key of a
                                        Thread.handle_interrupt mask (fx_class_key) */
   const char **old_names;           /* the names it had before name, which an exception
                                        built under one carries (fx_class_named_any) */
@@ -192,6 +193,8 @@ typedef struct FxClass {
                                        sp_ext_record (host.c), with members and nmembers
                                        above. record stays 0: an object of it is no
                                        FxObject, and new is the kernel's */
+  int kernel_box;                   /* the id that boxes an instance of a class of the kernel under Array, Hash,
+                                       String, Range or Time; 0 until one is seen (fx_hook_bsub_cls) */
   int native;                       /* a native class of a package (native_struct) or its
                                        subclass: an instance is a C struct of the package,
                                        not a FxObject, and keeps its ivars in sp_bivar */
@@ -227,6 +230,43 @@ typedef struct {
    Marshal pass it over. */
 #define FX_IVAR_GONE 1
 static inline int fx_ivar_gone(sp_RbVal v) { return v.tag == SP_TAG_NIL && v.cls_id == FX_IVAR_GONE; }
+
+/* a separator of the segments of a path: "\" too on Windows */
+#ifdef _WIN32
+#define FX_IS_DIR_SEP(c) ((c) == '/' || (c) == '\\')
+#else
+#define FX_IS_DIR_SEP(c) ((c) == '/')
+#endif
+
+/* The length of the root of an absolute path: 1 for "/", and on Windows 1
+   for "\" (the root of the current drive) and 3 for a drive ("C:/"); 0 for
+   a relative path. */
+static inline size_t fx_path_root_len(const char *p) {
+  if (FX_IS_DIR_SEP(p[0])) return 1;
+#ifdef _WIN32
+  if ((p[0] | 32) >= 'a' && (p[0] | 32) <= 'z' && p[1] == ':' && FX_IS_DIR_SEP(p[2])) return 3;
+#endif
+  return 0;
+}
+#define fx_path_abs(p) (fx_path_root_len(p) > 0)
+
+/* "./x" or "../x": a path from the working directory, which a require
+   does not look for in $LOAD_PATH. ".\x" and "..\x" too on Windows, as in
+   CRuby. */
+static inline int fx_path_explicit_rel(const char *p) {
+  return p[0] == '.' && (FX_IS_DIR_SEP(p[1]) || (p[1] == '.' && FX_IS_DIR_SEP(p[2])));
+}
+
+/* The separator of a list of paths (RUBYLIB, GEM_PATH, PATH and the lists
+   of the build): File::PATH_SEPARATOR, ";" on Windows, where ":" is in a
+   drive path. */
+#ifdef _WIN32
+#define FX_PATH_SEP ';'
+#define FX_PATH_SEP_S ";"
+#else
+#define FX_PATH_SEP ':'
+#define FX_PATH_SEP_S ":"
+#endif
 
 struct FxFrame;
 
@@ -735,6 +775,8 @@ static __attribute__((noreturn)) void fx_reraise(FxCaught c);
   do {                                                                                 \
     if (fx_lock_depth()) { stmt; } else FX_LOCKED(stmt);                               \
   } while (0)
+/* object.c: the operator that the script gives a class of the kernel */
+static sp_RbVal fx_script_binop_u(const char *op, sp_RbVal a, sp_RbVal b, sp_bool *handled);
 /* iter.c: Method values */
 static int fx_method_value_new(sp_RbVal r, sp_RbVal name, int public_only, sp_RbVal *out);
 static sp_RbVal fx_method_value_make(sp_RbVal recv, const FxMethod *m, sp_sym name, const FxClass *k, int unbound);

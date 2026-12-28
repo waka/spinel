@@ -107,6 +107,199 @@ def spin_die(msg)
   exit 1
 end
 
+# A dependency's name and version become directory names under the cache and
+# vendor/packages, which spin removes and writes, and stand in commands: a
+# released version spells letters, digits and _ . + - alone.
+def path_part?(s)
+  s.each_char do |c|
+    ok = (c >= "a" && c <= "z") || (c >= "A" && c <= "Z") || (c >= "0" && c <= "9") ||
+         c == "_" || c == "." || c == "+" || c == "-"
+    return false unless ok
+  end
+  true
+end
+
+# a version may spell "~" too, where no shell reads it as a home directory
+def version_part?(v)
+  !v.start_with?("~") && path_part?(v.tr("~", "_"))
+end
+
+# One word of the compile flags, which `spin build` hands a shell and `spin
+# flags` prints for a $(...) that splits on blanks and reads no quotes: a
+# path is quoted only when the shell would read it otherwise.
+def flag_word(s)
+  s.each_char do |c|
+    return sh_single_quote(s) if " \t\n|&;<>()$`\\\"'*?[".include?(c)
+  end
+  s.start_with?("~") || s.start_with?("#") ? sh_single_quote(s) : s
+end
+
+# The compiler puts a link input between double quotes in its cc command,
+# where these still run or end the word.
+def link_input(s)
+  s.each_char do |c|
+    spin_die("a link input may not contain $, a backquote, a quote or a backslash: " + s) if "$`\"\\".include?(c)
+  end
+  s
+end
+
+# A [[build]] exclude split into patterns as the shell split it: at blanks,
+# quotes and backslashes taken off, a quoted character no longer a pattern.
+def exclude_words(g)
+  words = []
+  w = String.new
+  quote = ""
+  escaped = false
+  g.each_char do |c|
+    if escaped || (quote != "" && c != quote)
+      w << "\\" << c
+      escaped = false
+    elsif c == quote
+      quote = ""
+    elsif c == "\\"
+      escaped = true
+    elsif c == "'" || c == "\""
+      quote = c
+    elsif c == " " || c == "\t"
+      words.push(w) if w != ""
+      w = String.new
+    else
+      w << c
+    end
+  end
+  words.push(w) if w != ""
+  words
+end
+
+# Whether the braces of a pattern pair up. (Dir.glob here does not return
+# from one that does not.)
+def braces_paired?(w)
+  depth = 0
+  escaped = false
+  w.each_char do |c|
+    if escaped
+      escaped = false
+    elsif c == "\\"
+      escaped = true
+    elsif c == "{"
+      depth += 1
+    elsif c == "}"
+      depth -= 1
+      return false if depth < 0
+    end
+  end
+  depth == 0
+end
+
+# A run of stars is one "*", as to sh: a "**" would recurse in Dir.glob.
+def collapse_stars(w)
+  out = String.new
+  escaped = false
+  star = false
+  w.each_char do |c|
+    if c == "*" && !escaped
+      out << c unless star
+      star = true
+    else
+      out << c
+      star = false
+    end
+    escaped = !escaped && c == "\\"
+  end
+  out
+end
+
+# What an entry's excludes match under dir, as paths in it; the key's hash and
+# the removal in the scratch copy both go by this list. spin expands the
+# patterns itself: a match counts only when the directory holding it is, by
+# realpath, inside dir. Dot-entries are left out of both already.
+def excluded_paths(name, dir, excludes, scratch)
+  top = File.realpath(dir)
+  found = {}
+  excludes.split("\n").each do |g|
+    exclude_words(g).each do |w|
+      # the key and the copy read ".." from two places
+      if w.gsub("\\", "").tr("{},", "///").split("/").include?("..")
+        spin_die("[[build]] exclude of #{name} may not leave the workdir, and may not have \"..\": #{g}")
+      end
+      w = w.gsub("{", "\\{").gsub("}", "\\}") unless braces_paired?(w)
+      Dir.glob(collapse_stars(w), base: dir).each do |m|
+        m = m[0..-2].to_s while m.length > 1 && m.end_with?("/")
+        last = File.basename(m)
+        next if last == "." || last == ".."
+        path = m.start_with?("/") || (EXEEXT != "" && m[1] == ":") ? m : File.join(dir, m)
+        next unless File.exist?(path) || File.symlink?(path)
+        # "*/" matches directories; a link to one is left, as sh's rm left it
+        next if w.end_with?("/") && File.symlink?(path)
+        holder = File.realpath(File.dirname(path))
+        unless holder == top || holder.start_with?(top + "/")
+          via = link_on_the_way(dir, m)
+          system("rm -rf " + sh_word(dir)) if scratch
+          spin_die("[[build]] exclude of #{name} may not leave the workdir: #{g}" + via)
+        end
+        next if m.split("/").any? { |part| part.start_with?(".") && part != "." && part != ".." }
+        found[File.join(holder, last)[(top.length + 1)..-1].to_s] = true
+      end
+    end
+  end
+  found
+end
+
+# (a workdir's read-only directory is copied as one, and rm cannot empty it;
+# find does not follow links, and the files keep their modes)
+def dirs_writable(dir)
+  system("find " + sh_word(dir) + " -type d ! -perm -200 -exec chmod u+w {} +")
+end
+
+def remove_scratch(scratch)
+  dirs_writable(scratch) if File.directory?(scratch) && !File.symlink?(scratch)
+  system("rm -rf " + sh_word(scratch))
+end
+
+# (a command line has a length limit, so the paths go in batches)
+def remove_excluded(name, scratch, rels)
+  words = []
+  size = 0
+  rels.each_with_index do |rel, i|
+    word = sh_word(File.join(scratch, rel))
+    words.push(word)
+    size += word.bytesize + 1
+    next unless words.length == 200 || size >= 30000 || i == rels.length - 1
+    system("rm -rf -- " + words.join(" ")) || spin_die("native build: #{name}: cannot remove the excluded files")
+    words = []
+    size = 0
+  end
+end
+
+# a line of find's "./a/b" list that is, or is under, an excluded path
+def excluded_file?(gone, file)
+  rel = file[2..-1].to_s
+  while rel != "" && rel != "."
+    return true if gone.key?(rel)
+    rel = File.dirname(rel)
+  end
+  false
+end
+
+# the link a match went through, for the message; "" when there is none
+def link_on_the_way(scratch, match)
+  at = ""
+  match.split("/")[0..-2].to_a.each do |part|
+    at = at == "" ? part : at + "/" + part
+    return " (" + at + " is a link that leads out)" if File.symlink?(File.join(scratch, at))
+  end
+  ""
+end
+
+# a relative path that stays under the directory it is joined to; ".." is not
+# allowed even where it comes back, as the path is used as it is written
+def stays_inside?(p)
+  # Windows' absolute and drive paths; File.join would not keep them inside
+  return false if EXEEXT != "" && (p.start_with?("/") || p.start_with?("\\") || p.include?(":"))
+  parts = (EXEEXT == "" ? p : p.gsub("\\", "/")).split("/").reject { |x| x == "" || x == "." }
+  !parts.empty? && !parts.include?("..")
+end
+
 # --- project discovery -------------------------------------------------------
 
 def find_root(dir)
@@ -148,6 +341,12 @@ end
 
 # What a program's file name ends in: ".exe" on native Windows, "" elsewhere.
 EXEEXT = RbConfig::CONFIG["EXEEXT"].to_s
+
+# A directory from the environment as spin passes it on: a Windows one with
+# slashes, as a link input may not contain a backslash.
+def env_dir(d)
+  EXEEXT == "" ? d : d.gsub("\\", "/")
+end
 
 # Where a file goes that a shell command writes and spin reads, by a name both
 # take alike. On native Windows "/tmp" is %TEMP% to a program and another
@@ -198,6 +397,29 @@ def spinel_rev
 end
 
 
+# A git URL as a manifest or SPIN_INDEX writes it, for git: the blanks at its
+# ends dropped, and a leading "~/" the home directory. The word is quoted, so
+# the shell does neither.
+def git_url(url)
+  u = url.strip
+  u.start_with?("~/") ? ENV["HOME"].to_s + u[1..-1].to_s : u
+end
+
+# A git URL as it is compared: what git_url gives, less a "file://" before a
+# path and the slashes at the end, which name the same repository.
+def git_source(url)
+  u = git_url(url)
+  u = u[7..-1].to_s if u.start_with?("file:///")
+  u = u[0..-2].to_s while u.length > 1 && u.end_with?("/")
+  # a remote address (a URL, or user@host:path) names one repository with
+  # and without ".git" on the usual hosts; a local path does not
+  colon = u.index(":")
+  slash = u.index("/")
+  remote = colon != nil && (slash == nil || colon < slash) && !u.start_with?("file:")
+  u = u[0..-5].to_s if remote && u.end_with?(".git")
+  u
+end
+
 # --- index (M3) ----------------------------------------------------------------
 # The index is a git repo, not a server (R5): packages/<name>.toml maps a name
 # its repo plus [[release]] version/ref entries. Selection is MVS: the LOWEST
@@ -225,21 +447,22 @@ end
 def index_dir(offline)
   base = ENV["XDG_CACHE_HOME"].to_s
   base = File.join(ENV["HOME"].to_s, ".cache") if base == ""
+  base = env_dir(base)
   Dir.mkdir(base) unless Dir.exist?(base)   # a fresh XDG_CACHE_HOME
   d = File.join(base, "spin")
   Dir.mkdir(d) unless Dir.exist?(d)
   url = spin_index_url
   d = File.join(d, index_cache_name(url))
   if Dir.exist?(File.join(d, ".git"))
-    origin = sh_read("git -C " + d + " remote get-url origin")
-    return d if origin == url
+    origin = sh_read("git -C " + sh_word(d) + " remote get-url origin")
+    return d if origin == git_url(url)
     # Cloned from another index: before caches were per URL, "index" served
     # every SPIN_INDEX. It is only a cache, so it is replaced, never read.
     spin_die("--offline: the cached index is " + origin + ", not " + url + " (spin fetch online first)") if offline
-    system("rm -rf " + d)
+    system("rm -rf " + sh_word(d))
   end
   spin_die("--offline: no cached index (spin fetch first)") if offline
-  ok = system("git clone -q --depth 1 #{url} #{d}")
+  ok = system("git clone -q --depth 1 -- " + sh_word(git_url(url)) + " " + sh_word(d))
   spin_die("cannot clone the index: " + url) unless ok
   d
 end
@@ -247,7 +470,7 @@ end
 def index_refresh(offline)
   return if offline
   d = index_dir(false)
-  system("git -C #{d} pull -q --ff-only 2>/dev/null")  # offline-tolerant: stale is usable
+  system("git -C " + sh_word(d) + " pull -q --ff-only 2>/dev/null")  # offline-tolerant: stale is usable
 end
 
 # "1.2.3" <=> "1.10" as numeric components; missing parts are 0
@@ -288,14 +511,13 @@ def version_satisfies(v, cons)
   vcmp(v, c) == 0
 end
 
-# MVS pick from packages/<name>.toml: lowest release satisfying the constraint.
-# Returns "version\nrepo\nref" ("" when nothing matches).
-def index_select(dep, cons, offline)
-  gf = File.join(index_dir(offline), "packages", dep + ".toml")
-  spin_die("not in the index: " + dep + " (spin add " + dep + " --git URL is the escape hatch)") unless File.exist?(gf)
-  gdoc = TomlDoc.parse(File.read(gf))
-  repo = gdoc.get("", "repo")
-  spin_die("index entry for " + dep + " lacks a repo") if repo == ""
+def satisfies_each(v, cons)
+  cons.all? { |c| version_satisfies(v, c) }
+end
+
+# MVS pick from packages/<name>.toml: the lowest release satisfying each of
+# the constraints. Returns "version\nref" ("" when nothing matches).
+def index_select(gdoc, cons)
   n = gdoc.array_len("release")
   sel_v = ""
   sel_r = ""
@@ -304,7 +526,7 @@ def index_select(dep, cons, offline)
     t = "release." + i.to_s
     v = gdoc.get(t, "version")
     r = gdoc.get(t, "ref")
-    if v != "" && r != "" && version_satisfies(v, cons)
+    if v != "" && r != "" && satisfies_each(v, cons)
       if sel_v == "" || vcmp(v, sel_v) < 0
         sel_v = v
         sel_r = r
@@ -312,31 +534,20 @@ def index_select(dep, cons, offline)
     end
     i += 1
   end
-  spin_die("no release of " + dep + " satisfies " + (cons == "" ? "*" : cons)) if sel_v == ""
-  # R8: surface recorded probe results for the selected release. A fail
-  # recorded against THIS compiler build is a strong warning; the newest
-  # fail against any build still warns. Never an error -- the build tells.
-  myrev = spinel_rev
-  exact = ""
-  latest = ""
-  latest_detail = ""
-  pi = 0
-  while pi < gdoc.array_len("probe")
-    t2 = "probe." + pi.to_s
-    if gdoc.get(t2, "version") == sel_v
-      r2 = gdoc.get(t2, "result")
-      latest = r2
-      latest_detail = gdoc.get(t2, "detail")
-      exact = r2 if myrev != "" && gdoc.get(t2, "spinel") == myrev
-    end
-    pi += 1
+  sel_v == "" ? "" : sel_v + "\n" + sel_r
+end
+
+# the commit the index entry names for a version, "" when it names none
+def release_ref(gdoc, ver)
+  n = gdoc.array_len("release")
+  i = 0
+  while i < n
+    t = "release." + i.to_s
+    v = gdoc.get(t, "version")
+    return gdoc.get(t, "ref") if v != "" && vcmp(v, ver) == 0
+    i += 1
   end
-  if exact == "fail"
-    $stderr.puts "spin: warning: " + dep + " " + sel_v + " is recorded FAILING with this compiler build" + (latest_detail == "" ? "" : " (" + latest_detail + ")")
-  elsif exact == "" && latest == "fail"
-    $stderr.puts "spin: warning: " + dep + " " + sel_v + "'s newest probe is a fail" + (latest_detail == "" ? "" : " (" + latest_detail + ")")
-  end
-  sel_v + "\n" + repo + "\n" + sel_r
+  ""
 end
 
 # --- carried native C (M2) ----------------------------------------------------
@@ -618,6 +829,7 @@ def native_cache_dir(key)
   end
   base = ENV["XDG_CACHE_HOME"].to_s
   base = File.join(ENV["HOME"].to_s, ".cache") if base == ""
+  base = env_dir(base)
   Dir.mkdir(base) unless Dir.exist?(base)   # a fresh XDG_CACHE_HOME
   d = File.join(base, "spin")
   Dir.mkdir(d) unless Dir.exist?(d)
@@ -862,24 +1074,45 @@ def native_hash_pipe(shell_producer)
   out.split(" ")[0].to_s
 end
 
+def native_tree_list(dir, type, gone, lst)
+  system("cd " + sh_word(dir) + " && find . -mindepth 1 -name '.*' -prune -o -type " + type + " -print | LC_ALL=C sort > " + sh_word(lst))
+  return if gone.empty?
+  kept = String.new
+  File.read(lst).split("\n").each { |f| kept << f << "\n" unless excluded_file?(gone, f) }
+  File.write(lst, kept)
+end
+
 # Content hash of a directory tree: the sorted file list plus every file's
-# bytes. Rename-only changes and content changes both move the key.
-def native_tree_hash(dir, excludes = "")
+# bytes, then each link's name and text. Renames, content changes and links
+# pointed elsewhere move the key.
+def native_tree_hash(name, dir, excludes = "")
   # dot-entries (.git and friends) are excluded, consistent with collect_c /
   # newest_mtime: a workdir that is a real git clone must not churn the key
   # on fetch metadata, and stale VCS state is not a build input. An entry's
   # own `exclude` globs (build output dirs riding inside a dev workdir) are
-  # pruned the same way. -mindepth 1: find's first entry is `.` itself, which
+  # left out by excluded_paths, as in the build. -mindepth 1: find's first entry is `.` itself, which
   # matches -name '.*' and would prune the WHOLE tree (every workdir hashed
   # as empty input, so source edits never moved the key).
-  pr = "-name '.*'"
   excludes.split("\n").each do |g|
-    next if g == ""
     spin_die("[[build]] exclude may not contain quotes: #{g}") if g.include?("'")
-    pr += " -o -path './#{g}'"
   end
-  lst = "cd #{dir} && find . -mindepth 1 \\( #{pr} \\) -prune -o -type f -print | LC_ALL=C sort"
-  native_hash_pipe(lst + " ; (" + lst + ") | while read f; do cat \"$f\"; done")
+  gone = excluded_paths(name, dir, excludes, false)
+  tmp = ENV["TMPDIR"].to_s
+  tmp = shared_tmp if tmp == ""
+  # (the list is written and read from inside dir)
+  tmp = File.expand_path(tmp)
+  # (a dot name, so a $TMPDIR inside dir does not list the list)
+  lst = File.join(tmp, ".spin-tree-#{Process.pid}.list")
+  native_tree_list(dir, "f", gone, lst)
+  h = native_hash_pipe("cat " + sh_word(lst) + " ; cd " + sh_word(dir) + " && while read f; do cat \"$f\"; done < " + sh_word(lst))
+  # links are hashed apart, so no file's bytes can pass for one; a tree
+  # without links keeps its key
+  native_tree_list(dir, "l", gone, lst)
+  if File.size(lst) > 0
+    h += "+" + native_hash_pipe("cd " + sh_word(dir) + " && while IFS= read -r f; do printf '%s\\0' \"$f\"; readlink \"$f\"; printf '\\0'; done < " + sh_word(lst))
+  end
+  File.delete(lst)
+  h
 end
 
 def native_out_dir(name, version, key)
@@ -917,14 +1150,14 @@ def native_build_libs_for(name, dir, version, consumer_feats, output_dirs = nil)
     spin_die("[[build]] entry #{i} of #{name}: workdir is required") if wd == ""
     wdir = File.join(dir, wd)
     spin_die("[[build]] entry #{i} of #{name}: no such workdir #{wd}") unless File.directory?(wdir)
-    keysrc += "\nworkdir=" + wd + "@" + native_tree_hash(wdir, toml.get_array(t, "exclude"))
+    keysrc += "\nworkdir=" + wd + "@" + native_tree_hash(name, wdir, toml.get_array(t, "exclude"))
     keysrc += "\nexclude=" + toml.get_array(t, "exclude")
     keysrc += "\ncommand=" + toml.get(t, "command")
     keysrc += "\nartifacts=" + toml.get_array(t, "artifacts")
     keysrc += "\nfeatures=" + toml.get_array(t, "features")
     toml.get_array(t, "patches").split("\n").each do |pg|
       Dir.glob(File.join(dir, pg)).sort.each do |pf|
-        keysrc += "\npatch=" + File.basename(pf) + "@" + native_hash_pipe("cat #{pf}")
+        keysrc += "\npatch=" + File.basename(pf) + "@" + native_hash_pipe("cat " + sh_word(pf))
       end
     end
     i += 1
@@ -948,6 +1181,9 @@ def native_build_libs_for(name, dir, version, consumer_feats, output_dirs = nil)
     end
     arts = toml.get_array(t, "artifacts")
     spin_die("[[build]] entry #{i} of #{name}: artifacts is required") if arts == ""
+    arts.split("\n").each do |a|
+      spin_die("[[build]] entry #{i} of #{name}: an artifact may not leave its directory, and may not have \"..\": #{a}") unless stays_inside?(a)
+    end
     # Artifacts keep their entry-relative path under ${build.out} (a bare
     # `libggml.a` still lands at the top). Authors namespace colliding names
     # (a CPU and a CUDA libggml.a) by building/declaring them under distinct
@@ -970,22 +1206,21 @@ def native_build_libs_for(name, dir, version, consumer_feats, output_dirs = nil)
     # (.git and friends) are dropped from the copy, consistent with the tree
     # hash -- VCS state is not a build input and a real clone's .git is heavy.
     scratch = out + ".scratch"
-    system("rm -rf #{scratch}")
+    remove_scratch(scratch)
     # -H dereferences the WORKDIR OPERAND itself: a symlinked workdir must
     # copy the pointed-to tree, or the "scratch" is a symlink and every
     # later step (patch, the build command) writes through into the live
     # checkout the link points at. Symlinks inside the tree stay links.
-    spin_die("native build: cannot copy #{name}'s workdir") unless system("cp -RH #{File.join(dir, toml.get(t, 'workdir'))} #{scratch}")
+    spin_die("native build: cannot copy #{name}'s workdir") unless system("cp -RH " + sh_word(File.join(dir, toml.get(t, "workdir"))) + " " + sh_word(scratch))
     spin_die("native build: #{name}'s workdir copied as a symlink, not a tree") unless File.directory?(scratch) && !File.symlink?(scratch)
-    system("find #{scratch} -mindepth 1 -name '.*' -prune -exec rm -rf {} + 2>/dev/null")
-    toml.get_array(t, "exclude").split("\n").each do |g|
-      next if g == ""
-      system("cd #{scratch} && rm -rf #{g}") if File.directory?(scratch)
-    end
+    dirs_writable(scratch)
+    system("find " + sh_word(scratch) + " -mindepth 1 -name '.*' -prune -exec rm -rf {} + 2>/dev/null")
+    # (a link is removed, never what it points to)
+    remove_excluded(name, scratch, excluded_paths(name, scratch, toml.get_array(t, "exclude"), true).keys)
     toml.get_array(t, "patches").split("\n").each do |pg|
       Dir.glob(File.join(dir, pg)).sort.each do |pf|
-        unless system("patch -s -p1 -d #{scratch} < #{pf}")
-          system("rm -rf #{scratch}")
+        unless system("patch -s -p1 -d " + sh_word(scratch) + " < " + sh_word(pf))
+          remove_scratch(scratch)
           spin_die("native build: patch failed: #{File.basename(pf)} (#{name})")
         end
       end
@@ -994,22 +1229,27 @@ def native_build_libs_for(name, dir, version, consumer_feats, output_dirs = nil)
     # `spin flags` prints the compiler flags on stdout, and a cold cache runs this step
     # first, which spliced the command line (and anything the tool printed) into them.
     $stderr.puts "native #{name}: #{cmdline}"
-    unless system("cd #{scratch} && ( #{cmdline} ) 1>&2")
-      system("rm -rf #{scratch}")
+    unless system("cd " + sh_word(scratch) + " && ( #{cmdline} ) 1>&2")
+      remove_scratch(scratch)
       spin_die("native build failed (#{name})")
     end
     arts.split("\n").each do |a|
       built = File.join(scratch, a)
       unless File.exist?(built)
-        system("rm -rf #{scratch}")
+        remove_scratch(scratch)
         spin_die("native build of #{name} did not produce declared artifact: #{a}")
+      end
+      # a link may not lead the copy to a file outside the workdir
+      unless File.realpath(built).start_with?(File.realpath(scratch) + "/")
+        remove_scratch(scratch)
+        spin_die("native build of #{name}: an artifact may not leave its directory through a link: #{a}")
       end
       dest = File.join(out, a)
       ddir = File.dirname(dest)
-      system("mkdir -p #{ddir}") unless Dir.exist?(ddir)
-      system("cp #{built} #{dest}")
+      system("mkdir -p " + sh_word(ddir)) unless Dir.exist?(ddir)
+      system("cp " + sh_word(built) + " " + sh_word(dest))
     end
-    system("rm -rf #{scratch}")
+    remove_scratch(scratch)
     i += 1
   end
 
@@ -1052,6 +1292,7 @@ end
 def cache_packages_dir
   base = ENV["XDG_CACHE_HOME"].to_s
   base = File.join(ENV["HOME"].to_s, ".cache") if base == ""
+  base = env_dir(base)
   Dir.mkdir(base) unless Dir.exist?(base)   # a fresh XDG_CACHE_HOME
   d = File.join(base, "spin")
   Dir.mkdir(d) unless Dir.exist?(d)
@@ -1080,11 +1321,30 @@ end
 def fetched_rev(dir)
   stamp = File.join(dir, ".spin-sha")
   return "" unless File.exist?(stamp)
-  "-" + File.read(stamp).strip[0, 12].to_s
+  sha = File.read(stamp).strip[0, 12].to_s
+  # (a path dependency ships what it likes under this name)
+  path_part?(sha) ? "-" + sha : ""
 end
 
-# Fetch (or reuse) a git source; returns "dir\nversion\nsha".
+# The text of `path`, which is removed; "" when there is none.
+def take_file(path)
+  return "" unless File.exist?(path)
+  text = File.read(path)
+  File.delete(path)
+  text
+end
+
+# Fetch (or reuse) a git source; returns "dir\nversion\nsha", or
+# "!message\x01git's own text" when the source cannot be had: the caller
+# decides whether that ends the run, so nothing of a failure is printed here.
 def git_fetch(name, url, ref, want_sha)
+  url = git_url(url)
+  ref = ref.strip
+  # url, ref and want_sha come from a manifest, the index or spin.lock: each
+  # is one quoted word to the shell, and none is an option to git
+  if url.start_with?("-") || ref.start_with?("-") || want_sha.start_with?("-")
+    return "!fetch failed: " + name + ": a git URL, ref or commit cannot begin with \"-\""
+  end
   pkgs = cache_packages_dir
   # a previously locked SHA that is already cached wins (offline path)
   if want_sha != ""
@@ -1104,7 +1364,8 @@ def git_fetch(name, url, ref, want_sha)
   # `$(shell ...)` in a Makefile turns into a silent build with no -I at all
   # (#4393).
   tmp = File.join(pkgs, ".fetch-" + name + "-" + Process.pid.to_s)
-  system("rm -rf " + tmp)
+  qtmp = sh_word(tmp)
+  system("rm -rf " + qtmp)
   cloned = false
   if want_sha != ""
     # materialize the exact pinned/selected commit: fetch it directly
@@ -1112,27 +1373,40 @@ def git_fetch(name, url, ref, want_sha)
     # back to the full clone + checkout below. The fetch needs a repository in
     # the commit's object format; a git before 2.29 has no --object-format.
     fmt = want_sha.length == 64 ? "sha256" : "sha1"
-    cloned = system("mkdir -p " + tmp) &&
-             (system("git -C " + tmp + " init -q --object-format=" + fmt + " 2>/dev/null") ||
-              system("git -C " + tmp + " init -q 2>/dev/null")) &&
-             system("git -C " + tmp + " fetch -q --depth 1 " + url + " " + want_sha + " 2>/dev/null") &&
-             system("git -C " + tmp + " checkout -q FETCH_HEAD 2>/dev/null")
-    system("rm -rf " + tmp) unless cloned
+    cloned = system("mkdir -p " + qtmp) &&
+             (system("git -C " + qtmp + " init -q --object-format=" + fmt + " 2>/dev/null") ||
+              system("git -C " + qtmp + " init -q 2>/dev/null")) &&
+             system("git -C " + qtmp + " fetch -q --depth 1 -- " + sh_word(url) + " " + sh_word(want_sha) + " 2>/dev/null") &&
+             system("git -C " + qtmp + " checkout -q FETCH_HEAD 2>/dev/null")
+    system("rm -rf " + qtmp) unless cloned
   end
   unless cloned
-    refarg = ref == "" ? "" : " --branch " + ref
+    said = tmp + ".err"   # git's stderr, held until the outcome is known
+    File.delete(said) if File.exist?(said)
+    refarg = ref == "" ? "" : " --branch " + sh_word(ref)
     depth = want_sha == "" ? " --depth 1" : ""
-    ok = system("git clone -q" + depth + refarg + " " + url + " " + tmp)
-    spin_die("fetch failed: git clone " + url) unless ok
-    if want_sha != ""
-      okc = system("git -C " + tmp + " checkout -q " + want_sha)
-      spin_die("fetch failed: " + name + " has no commit " + want_sha) unless okc
+    ok = system("git clone -q" + depth + refarg + " -- " + sh_word(url) + " " + qtmp + " 2>" + sh_word(said))
+    unless ok
+      system("rm -rf " + qtmp)
+      return "!fetch failed: git clone " + url + "\x01" + take_file(said)
     end
+    if want_sha != ""
+      okc = system("git -C " + qtmp + " checkout -q " + sh_word(want_sha) + " 2>>" + sh_word(said))
+      unless okc
+        system("rm -rf " + qtmp)
+        return "!fetch failed: " + name + " has no commit " + want_sha + "\x01" + take_file(said)
+      end
+    end
+    $stderr.print take_file(said)   # what git warns of in a fetch that worked
   end
-  sha = sh_read("git -C " + tmp + " rev-parse HEAD")
-  spin_die("fetch failed: no HEAD sha for " + url) if sha == ""
-  spin_die("fetch verify failed: wanted " + want_sha + ", got " + sha) if want_sha != "" && sha != want_sha
+  sha = sh_read("git -C " + qtmp + " rev-parse HEAD")
+  return "!fetch failed: no HEAD sha for " + url if sha == ""
+  return "!fetch verify failed: wanted " + want_sha + ", got " + sha if want_sha != "" && sha != want_sha
   ver = gem_version_of(tmp)
+  unless version_part?(ver)
+    system("rm -rf " + qtmp)
+    return "!" + name + ": not a version: " + ver
+  end
   final = File.join(pkgs, name + "-" + ver + "-" + sha[0, 12].to_s)
   stamp = File.join(final, ".spin-sha")
   # Someone else may have published this exact commit while we fetched. Take
@@ -1140,10 +1414,10 @@ def git_fetch(name, url, ref, want_sha)
   # inside that directory, and `rm -rf` on it pulled the include path out from
   # under a build that was using it.
   if File.directory?(final) && File.exist?(stamp) && File.read(stamp).strip == sha
-    system("rm -rf " + tmp)
+    system("rm -rf " + qtmp)
     return final + "\n" + ver + "\n" + sha
   end
-  system("rm -rf " + File.join(tmp, ".git"))
+  system("rm -rf " + sh_word(File.join(tmp, ".git")))
   File.write(File.join(tmp, ".spin-sha"), sha + "\n")
   # rename(2) is atomic and REFUSES to nest into an existing directory, which
   # is what makes losing the race detectable rather than silent -- `mv` would
@@ -1154,14 +1428,14 @@ def git_fetch(name, url, ref, want_sha)
     ok2 = true
   rescue StandardError
     if File.exist?(stamp) && File.read(stamp).strip == sha
-      system("rm -rf " + tmp)          # they published what we wanted
+      system("rm -rf " + qtmp)          # they published what we wanted
       ok2 = true
     else
-      system("rm -rf " + final)        # a stale tree at another sha
-      ok2 = system("mv " + tmp + " " + final)
+      system("rm -rf " + sh_word(final))        # a stale tree at another sha
+      ok2 = system("mv " + qtmp + " " + sh_word(final))
     end
   end
-  spin_die("fetch failed: cannot place " + final) unless ok2
+  return "!fetch failed: cannot place " + final unless ok2
   final + "\n" + ver + "\n" + sha
 end
 
@@ -1176,118 +1450,450 @@ end
 # Resolve all [dependencies] of the manifest at `root` (recursively through
 # fetched gems), preferring SHAs recorded in spin.lock. Returns newline-packed
 # records "name\tdir\tversion\tgit\tsha_or_path" joined by \n.
-def resolve_deps(root, offline)
-  root0 = root
-  lf = File.join(root, "spin.lock")
-  lock = TomlDoc.parse("")
-  lock = TomlDoc.parse(File.read(lf)) if File.exist?(lf)
-  out = ""
-  seen = { "" => "" }
-  queue = [root]
-  qdirs = { root => "" }
-  while queue.length > 0
-    cur = queue.shift.to_s
-    mf = File.join(cur, "spin.toml")
-    next unless File.exist?(mf)
-    toml = TomlDoc.parse(File.read(mf))
-    toml.table_keys("dependencies").each do |dep|
-      next if seen.key?(dep)
-      seen[dep] = "1"
-      pth = toml.get_inline("dependencies", dep, "path")
-      url = toml.get_inline("dependencies", dep, "git")
-      ref = toml.get_inline("dependencies", dep, "ref")
-      if pth != ""
-        d2 = File.expand_path(pth, cur)
-        spin_die("dependency " + dep + ": path not found: " + pth) unless File.directory?(d2)
-        out += dep + "\t" + d2 + "\t" + gem_version_of(d2) + "\tpath\t" + pth + "\n"
-        queue.push(d2)
-      elsif url != ""
-        want = lock.get("lock." + dep, "ref")
-        # The pin is the commit the manifest asked for when it was locked. A
-        # manifest whose git URL or ref has changed since asks for another,
-        # so the pin is dropped and the dependency resolved again, as an index
-        # pin outside its constraint is reselected below: bumping `ref` from
-        # one tag to the next used to keep the old tag's commit until
-        # spin.lock was deleted. A lock written before `requested` was
-        # recorded keeps its pin unless the URL changed.
-        moved = false
-        if want != ""
-          lt = "lock." + dep
-          moved = lock.get(lt, "git") != url
-          moved = true if lock.table_keys(lt).include?("requested") && lock.get(lt, "requested") != ref
-          if moved
-            $stderr.puts "spin: spin.lock pins " + dep + " for another git source or ref; resolving it again"
-            want = ""
-          end
+def resolve_deps(root, offline, writes)
+  DepResolver.new(root, offline, writes).resolve
+end
+
+# Resolution runs in rounds. A round walks the graph from the root and reads
+# each dependency's source and version from what the round before collected,
+# so the order of the manifests has no say. The first round that collects
+# what it started from is the answer, and it holds the constraints of the
+# chosen versions alone.
+#
+# A mention is "kind\x01source\x01spec\x01ref\x01from\x01root": kind is path,
+# git or index; spec is the path or URL as written, or the constraint.
+class DepResolver
+  def initialize(root, offline, writes)
+    @writes = writes   # this command writes spin.lock
+    @root = root
+    @offline = offline
+    lf = File.join(root, "spin.lock")
+    @lock = TomlDoc.parse("")
+    @lock = TomlDoc.parse(File.read(lf)) if File.exist?(lf)
+    @fetched = { "" => "" }
+    @index = ""   # index_dir, once: it asks git for the clone's origin
+    # read once, however many rounds ask: each manifest and index entry, each
+    # offline copy, and the compiler's revision (a process per question)
+    @manifests = { "" => TomlDoc.new }
+    @entries = { "" => TomlDoc.new }
+    @versions = { "" => "" }
+    @copies = { "" => "" }
+    @refs = { "" => "" }
+    @rev = ""
+    @rev_read = false
+    @known = { "" => "" }   # dep => mentions of the round before
+    @found = { "" => "" }   # dep => mentions of this round
+    @warnings = ""
+    @errors = { "" => "" }   # dep => why it has no record
+    @notes = { "" => "" }    # dep => what to print ahead of that error
+  end
+
+  def resolve
+    past = { "" => "" }
+    while true
+      out = walk
+      now = signature(@found)
+      break if now == signature(@known)
+      die_unsettled(now) if past.key?(now)
+      past[now] = "1"
+      @known = @found
+    end
+    failed = @errors.keys.sort
+    if failed.length > 1
+      dep = failed[1]   # ("" sorts first)
+      $stderr.print @notes[dep] if @notes.key?(dep)
+      spin_die(@errors[dep])
+    end
+    @warnings.split("\n").each { |w| $stderr.puts w }
+    out
+  end
+
+  def signature(mentions)
+    lines = ""
+    mentions.keys.each do |dep|
+      next if dep == ""
+      mentions[dep].split("\n").each { |m| lines += dep + "\x01" + m + "\n" }
+    end
+    lines.split("\n").sort.join("\n")
+  end
+
+  # The rounds have come back to `first`: once more around the cycle, to name
+  # each package whose mentions change in it.
+  def die_unsettled(first)
+    names = ""
+    while true
+      @known = @found
+      walk
+      (@known.keys + @found.keys).uniq.each do |dep|
+        a = @known.key?(dep) ? @known[dep] : ""
+        b = @found.key?(dep) ? @found[dep] : ""
+        names += dep + "\n" if a.split("\n").sort != b.split("\n").sort
+      end
+      break if signature(@found) == first
+    end
+    spin_die("dependency resolution does not settle: the choice of " + names.split("\n").uniq.sort.join(", ") + " keeps changing (name a version in spin.toml)")
+  end
+
+  def walk
+    @found = { "" => "" }
+    @warnings = ""
+    @errors = { "" => "" }
+    @notes = { "" => "" }
+    out = ""
+    seen = { "" => "" }
+    queue = [@root]
+    labels = { @root => "this project" }
+    while queue.length > 0
+      cur = queue.shift.to_s
+      toml = manifest_at(cur)
+      toml.table_keys("dependencies").each do |dep|
+        note(dep, toml, cur, labels[cur])
+        next if seen.key?(dep)
+        seen[dep] = "1"
+        next unless @known.key?(dep)
+        rec = choose(dep)
+        next if rec == ""
+        ver = rec.split("\t")[2].to_s
+        unless version_part?(ver)
+          fail_dep(dep, dep + ": not a version: " + ver)
+          next
         end
-        rec = ""
-        if offline
-          # Offline nothing can say which commit the new ref names, and the
-          # vendored copy is the old pin's: resolving it there would lock
-          # that copy under the new ref. So a moved pin is refused offline.
-          spin_die("--offline: " + dep + "'s git source or ref changed since spin.lock; resolve it online first (spin lock)") if moved
-          hit = ""
-          Dir.glob(cache_packages_dir + "/" + dep + "-*").each do |h|
-            st = File.join(h, ".spin-sha")
-            hit = h if want != "" && File.exist?(st) && File.read(st).strip == want
-          end
-          if hit == ""
-            Dir.glob(File.join(root0, "vendor/packages") + "/" + dep + "-*").each { |h| hit = h }
-          end
-          spin_die("--offline: " + dep + " not in cache or vendor (spin fetch/vendor first)") if hit == ""
-          rec = hit + "\n" + gem_version_of(hit) + "\n" + want.to_s
-        else
-          rec = git_fetch(dep, url, ref, want)
-        end
-        parts = rec.split("\n")
-        # want may be "" (no spin.lock yet): split drops the trailing empty
-        # field, so read the SHA defensively rather than trusting parts[2].
-        sha = parts.length > 2 ? parts[2] : ""
-        out += dep + "\t" + parts[0] + "\t" + parts[1] + "\tgit\t" + url + "\x01" + sha + "\x01" + ref + "\n"
-        queue.push(parts[0])
-      else
-        # a plain string value is an index constraint: foo = "~> 1.2" / "*";
-        # with per-dep features it moves inline: foo = { version = "*", features = [..] }
-        cons = toml.get("dependencies", dep)
-        cons = toml.get_inline("dependencies", dep, "version") if cons == ""
-        sel = index_select(dep, cons, offline).split("\n")
-        sel_v = sel[0]
-        repo = sel[1]
-        sel_r = sel.length > 2 ? sel[2] : ""
-        # verify-not-select: a lock ref that still satisfies the constraint
-        # pins the build; one that no longer does is reselected (spin lock
-        # rewrites the pin).
-        want = lock.get("lock." + dep, "ref")
-        lv = lock.get("lock." + dep, "version")
-        if want != "" && version_satisfies(lv, cons)
-          sel_r = want
-          sel_v = lv
-        elsif want != ""
-          $stderr.puts "spin: spin.lock pins " + dep + " " + lv + " outside " + cons + "; reselecting " + sel_v
-        end
-        rec = ""
-        if offline
-          hit = ""
-          Dir.glob(cache_packages_dir + "/" + dep + "-*").each do |h|
-            st = File.join(h, ".spin-sha")
-            hit = h if sel_r != "" && File.exist?(st) && File.read(st).strip == sel_r
-          end
-          if hit == ""
-            Dir.glob(File.join(root0, "vendor/packages") + "/" + dep + "-*").each { |h| hit = h }
-          end
-          spin_die("--offline: " + dep + " not in cache or vendor (spin fetch/vendor first)") if hit == ""
-          rec = hit + "\n" + gem_version_of(hit) + "\n" + sel_r
-        else
-          rec = git_fetch(dep, repo, "", sel_r)
-        end
-        parts = rec.split("\n")
-        sha = parts.length > 2 ? parts[2] : sel_r
-        out += dep + "\t" + parts[0] + "\t" + sel_v + "\tindex\t" + repo + "\x01" + sha + "\x01" + cons + "\n"
-        queue.push(parts[0])
+        out += rec + "\n"
+        f = rec.split("\t")
+        labels[f[1]] = dep + " " + f[2]
+        queue.push(f[1])
       end
     end
+    out
   end
-  out
+
+  # the manifest in `dir`, empty when there is none
+  def manifest_at(dir)
+    unless @manifests.key?(dir)
+      mf = File.join(dir, "spin.toml")
+      @manifests[dir] = TomlDoc.parse(File.exist?(mf) ? File.read(mf) : "")
+    end
+    @manifests[dir]
+  end
+
+  def version_at(dir)
+    @versions[dir] = gem_version_of(dir) unless @versions.key?(dir)
+    @versions[dir]
+  end
+
+  def note(dep, toml, cur, from)
+    pth = toml.get_inline("dependencies", dep, "path")
+    url = toml.get_inline("dependencies", dep, "git")
+    ref = ""
+    if pth != ""
+      kind = "path"
+      src = File.expand_path(pth, cur)
+      spec = pth
+    elsif url != ""
+      kind = "git"
+      ref = toml.get_inline("dependencies", dep, "ref")
+      src = git_source(url) + " " + ref.strip
+      spec = url
+    else
+      # a plain string value is an index constraint: foo = "~> 1.2" / "*";
+      # with per-dep features it moves inline: foo = { version = "*", features = [..] }
+      kind = "index"
+      src = ""
+      spec = toml.get("dependencies", dep)
+      spec = toml.get_inline("dependencies", dep, "version") if spec == ""
+    end
+    m = kind + "\x01" + src + "\x01" + spec + "\x01" + ref + "\x01" + from + "\x01" + (cur == @root ? "root" : "dep")
+    @found[dep] = @found.key?(dep) ? @found[dep] + "\n" + m : m
+  end
+
+  def fail_dep(dep, message)
+    @errors[dep] = message
+    ""
+  end
+
+  # a fetch that failed: "!message\x01git's own text" (git_fetch)
+  def fail_fetch(dep, rec, note)
+    parts = rec[1..-1].to_s.split("\x01")
+    git = parts.length > 1 ? parts[1] : ""
+    text = (note == "" ? "" : note + "\n") + git
+    @notes[dep] = text if text != ""
+    fail_dep(dep, parts[0])
+  end
+
+  # The record of `dep` from the mentions of the round before, "" when there
+  # is none to give. The project's own spin.toml names the source; without it
+  # the packages have to agree.
+  def choose(dep)
+    return fail_dep(dep, "not a package name: " + dep) unless path_part?(dep)
+    met = @known[dep].split("\n")   # in walk order
+    mentions = met.sort
+    win = ""
+    mentions.each do |m|
+      win = m if m.split("\x01", -1)[5] == "root"
+    end
+    if win == ""
+      win = mentions[0]
+      w = win.split("\x01", -1)
+      mentions.each do |m|
+        f = m.split("\x01", -1)
+        next if f[0] == w[0] && f[1] == w[1]
+        return fail_dep(dep, "dependency " + dep + " has two sources: " + describe(w) + " and " + describe(f) + " (name one in this project's spin.toml)")
+      end
+      win = spelling(dep, met) if w[0] != "index"
+    end
+    w = win.split("\x01", -1)
+    return choose_path(dep, w[1], w[2]) if w[0] == "path"
+    return choose_git(dep, w[2], w[3]) if w[0] == "git"
+    cons = ""
+    named = ""
+    mentions.each do |m|
+      f = m.split("\x01", -1)
+      next unless f[0] == "index"
+      c = f[2] == "" ? "*" : f[2]
+      cons += c + "\n"
+      named += c + " (from " + f[4] + ")\n"
+    end
+    choose_index(dep, cons.split("\n").uniq, named.split("\n").uniq.join(", "))
+  end
+
+  # One source may be written several ways: the way spin.lock has, so that a
+  # lock holds whatever the order of the packages, else the first one met.
+  def spelling(dep, met)
+    url = @lock.get("lock." + dep, "git")
+    ref = @lock.get("lock." + dep, "requested")
+    met.each do |m|
+      f = m.split("\x01", -1)
+      return m if f[0] == "git" && f[2] == url && f[3] == ref
+    end
+    met[0]
+  end
+
+  def describe(f)
+    what = "the index"
+    what = "path " + f[2] if f[0] == "path"
+    what = "git " + f[2] + (f[3] == "" ? "" : " ref " + f[3]) if f[0] == "git"
+    what + " (from " + f[4] + ")"
+  end
+
+  def choose_path(dep, dir, written)
+    return fail_dep(dep, "dependency " + dep + ": path not found: " + written) unless File.directory?(dir)
+    dep + "\t" + dir + "\t" + version_at(dir) + "\tpath\t" + written
+  end
+
+  # the cached or vendored copy of the commit, "" when there is none
+  def offline_copy(dep, sha)
+    k = dep + "\x01" + sha
+    @copies[k] = find_copy(dep, sha) unless @copies.key?(k)
+    hit = @copies[k]
+    if hit != "" && sha != "" && !File.exist?(File.join(hit, ".spin-sha"))
+      @warnings += "spin: warning: vendor/packages/" + File.basename(hit) + " has no .spin-sha; using it unchecked\n"
+    end
+    hit
+  end
+
+  def find_copy(dep, sha)
+    hit = ""
+    Dir.glob(cache_packages_dir + "/" + dep + "-*").each do |h|
+      st = File.join(h, ".spin-sha")
+      hit = h if sha != "" && File.exist?(st) && File.read(st).strip == sha
+    end
+    if hit == ""
+      Dir.glob(File.join(@root, "vendor/packages") + "/" + dep + "-*").each do |h|
+        st = File.join(h, ".spin-sha")
+        next if !File.exist?(st) && hit != "" && File.exist?(File.join(hit, ".spin-sha"))
+        hit = h if sha == "" || !File.exist?(st) || File.read(st).strip == sha
+      end
+    end
+    hit
+  end
+
+  # git_fetch, once for one source and commit across the rounds
+  def fetch_once(dep, url, ref, sha)
+    k = dep + "\x01" + url + "\x01" + ref + "\x01" + sha
+    @fetched[k] = git_fetch(dep, url, ref, sha) unless @fetched.key?(k)
+    @fetched[k]
+  end
+
+  def choose_git(dep, url, ref)
+    want = @lock.get("lock." + dep, "ref")
+    # The pin is the commit the manifest asked for when it was locked. A
+    # manifest whose git URL or ref has changed since asks for another,
+    # so the pin is dropped and the dependency resolved again, as an index
+    # pin outside its constraint is reselected below: bumping `ref` from
+    # one tag to the next used to keep the old tag's commit until
+    # spin.lock was deleted. A lock written before `requested` was
+    # recorded keeps its pin unless the URL changed.
+    state = want == "" ? "" : pin_state(dep, url, ref, want)
+    moved = state == "moved"
+    if moved
+      @warnings += "spin: spin.lock pins " + dep + " for another git source or ref; resolving it again\n"
+      want = ""
+    end
+    rec = ""
+    if @offline
+      # Offline nothing can say which commit the new ref names, and the
+      # vendored copy is the old pin's: resolving it there would lock
+      # that copy under the new ref. So a moved pin is refused offline.
+      return fail_dep(dep, "--offline: " + dep + "'s git source or ref changed since spin.lock; resolve it online first (spin lock)") if moved
+      hit = offline_copy(dep, want)
+      return fail_dep(dep, "--offline: " + dep + " not in cache or vendor (spin fetch/vendor first)") if hit == ""
+      # with no pin, the copy's own stamp names the commit
+      st = File.join(hit, ".spin-sha")
+      want = File.read(st).strip if want == "" && File.exist?(st)
+      rec = hit + "\n" + version_at(hit) + "\n" + want.to_s
+    else
+      rec = fetch_once(dep, url, ref, want)
+      return fail_fetch(dep, rec, "") if rec.start_with?("!")
+    end
+    parts = rec.split("\n")
+    # want may be "" (no spin.lock yet): split drops the trailing empty
+    # field, so read the SHA defensively rather than trusting parts[2].
+    sha = parts.length > 2 ? parts[2] : ""
+    out = dep + "\t" + parts[0] + "\t" + parts[1] + "\tgit\t" + url + "\x01" + sha + "\x01" + ref
+    state == "unchecked" ? out + "\x01?" : out
+  end
+
+  # What spin.lock's pin of commit `want` is to a git source: "" it holds,
+  # "moved" it is another source's or ref's, "unchecked" it is held and nobody
+  # could say whether the ref names it.
+  #
+  # A record with no `requested` is an index pin, or a git pin older than the
+  # key. Its URL is compared as written. A tag has to name the pinned commit; a
+  # branch may have advanced, so it keeps the pin.
+  def pin_state(dep, url, ref, want)
+    lt = "lock." + dep
+    if @lock.table_keys(lt).include?("requested")
+      same = git_source(@lock.get(lt, "git")) == git_source(url) && @lock.get(lt, "requested").strip == ref.strip
+      return same ? "" : "moved"
+    end
+    return "moved" if @lock.get(lt, "git") != url
+    return "" if ref.strip == ""
+    r = ref.strip
+    return "" if hex?(r) && want.start_with?(r)
+    # only a command that writes spin.lock asks the repository; the others
+    # take the pin as it is, as before
+    return "unchecked" if @offline || !@writes || (hex?(r) && (r.length == 40 || r.length == 64))
+    k = url + "\x01" + ref.strip
+    @refs[k] = ref_commit(url, ref.strip) unless @refs.key?(k)
+    named = @refs[k]
+    return "unchecked" if named == ""
+    return "" if named == "branch" || named == want
+    # no branch and no tag of that name: a name that is gone, or a commit,
+    # which a clone cannot be asked for, so another one is left unrecorded
+    return want.start_with?(ref.strip) || !hex?(ref.strip) ? "" : "unchecked" if named == "none"
+    "moved"
+  end
+
+  def hex?(s)
+    s.length >= 4 && s.each_char.all? { |c| "0123456789abcdef".include?(c) }
+  end
+
+  # What `ref` is in the repository at `url`, as git clone --branch takes it:
+  # "branch", the commit a tag names, "none" when there is neither, "" when
+  # the repository cannot be asked
+  def ref_commit(url, ref)
+    names = ["HEAD", "refs/heads/" + ref, "refs/tags/" + ref + "^{}", "refs/tags/" + ref]
+    said = sh_read("GIT_TERMINAL_PROMPT=0 git ls-remote -- " + sh_word(git_url(url)) + names.map { |n| " " + sh_word(n) }.join)
+    return "" if said == ""
+    found = { "" => "" }
+    said.split("\n").each do |line|
+      f = line.split("\t")
+      found[f[1]] = f[0] if f.length > 1
+    end
+    return "branch" if found.key?(names[1])
+    return found[names[2]] if found.key?(names[2])
+    found.key?(names[3]) ? found[names[3]] : "none"
+  end
+
+  def choose_index(dep, cons, named)
+    @index = index_dir(@offline) if @index == ""
+    unless @entries.key?(dep)
+      gf = File.join(@index, "packages", dep + ".toml")
+      return fail_dep(dep, "not in the index: " + dep + " (spin add " + dep + " --git URL is the escape hatch)") unless File.exist?(gf)
+      @entries[dep] = TomlDoc.parse(File.read(gf))
+    end
+    gdoc = @entries[dep]
+    repo = gdoc.get("", "repo")
+    return fail_dep(dep, "index entry for " + dep + " lacks a repo") if repo == ""
+    # verify-not-select: a lock ref that still satisfies the constraints
+    # pins the build; one that no longer does is reselected (spin lock
+    # rewrites the pin).
+    want = @lock.get("lock." + dep, "ref")
+    lv = @lock.get("lock." + dep, "version")
+    # A pin locked from another address holds when the index names that commit
+    # for the locked version (a moved or renamed repository, a mirror). One it
+    # does not name, as a former git source's, is dropped; offline it is
+    # what there is, and spin.lock keeps its address for an online run to see.
+    lg = @lock.get("lock." + dep, "git")
+    former = ""   # the commit of `lg` that the index does not name
+    if want != "" && lg != "" && git_source(lg) != git_source(repo)
+      named_ref = release_ref(gdoc, lv)
+      former = want if named_ref != want
+      if former != "" && !@offline
+        @warnings += "spin: spin.lock pins " + dep + " for another git source or ref; resolving it again\n"
+        want = ""
+      end
+    end
+    if want != "" && satisfies_each(lv, cons)
+      sel_v = lv
+      sel_r = want
+    else
+      sel = index_select(gdoc, cons)
+      return fail_dep(dep, "no release of " + dep + " satisfies " + named) if sel == ""
+      parts = sel.split("\n")
+      sel_v = parts[0]
+      sel_r = parts[1]
+      @warnings += "spin: spin.lock pins " + dep + " " + lv + " outside " + cons.sort.join(", ") + "; reselecting " + sel_v + "\n" if want != ""
+    end
+    note = probe_note(dep, sel_v, gdoc)
+    rec = ""
+    if @offline
+      hit = offline_copy(dep, sel_r)
+      return fail_dep(dep, "--offline: " + dep + " not in cache or vendor (spin fetch/vendor first)") if hit == ""
+      rec = hit + "\n" + version_at(hit) + "\n" + sel_r
+    else
+      rec = fetch_once(dep, repo, "", sel_r)
+      return fail_fetch(dep, rec, note) if rec.start_with?("!")
+    end
+    @warnings += note + "\n" if note != ""
+    parts = rec.split("\n")
+    sha = parts.length > 2 ? parts[2] : sel_r
+    from = former != "" && sha == former ? lg : repo
+    dep + "\t" + parts[0] + "\t" + sel_v + "\tindex\t" + from + "\x01" + sha
+  end
+
+  # R8: surface recorded probe results for the selected release. A fail
+  # recorded against THIS compiler build is a strong warning; the newest
+  # fail against any build still warns. Never an error -- the build tells.
+  # "" when there is nothing to warn about.
+  def probe_note(dep, ver, gdoc)
+    return "" if gdoc.array_len("probe") == 0
+    unless @rev_read
+      @rev = spinel_rev
+      @rev_read = true
+    end
+    myrev = @rev
+    exact = ""
+    latest = ""
+    latest_detail = ""
+    pi = 0
+    while pi < gdoc.array_len("probe")
+      t2 = "probe." + pi.to_s
+      if gdoc.get(t2, "version") == ver
+        r2 = gdoc.get(t2, "result")
+        latest = r2
+        latest_detail = gdoc.get(t2, "detail")
+        exact = r2 if myrev != "" && gdoc.get(t2, "spinel") == myrev
+      end
+      pi += 1
+    end
+    if exact == "fail"
+      return "spin: warning: " + dep + " " + ver + " is recorded FAILING with this compiler build" + (latest_detail == "" ? "" : " (" + latest_detail + ")")
+    elsif exact == "" && latest == "fail"
+      return "spin: warning: " + dep + " " + ver + "'s newest probe is a fail" + (latest_detail == "" ? "" : " (" + latest_detail + ")")
+    end
+    ""
+  end
 end
 
 # --- manifest ----------------------------------------------------------------
@@ -1328,7 +1934,7 @@ end
 class Project
   attr_reader :root, :name, :dep_paths, :allocator
 
-  def initialize(root)
+  def initialize(root, writes = false)
     @root = root
     toml = TomlDoc.parse(File.read(File.join(root, "spin.toml")))
     warn_unread_manifest_keys(toml)
@@ -1363,7 +1969,7 @@ class Project
       @dep_features[dep] = f if f != ""
     end
     @dep_paths = []
-    @dep_records = resolve_deps(root, ENV["SPIN_OFFLINE"].to_s.length > 0)
+    @dep_records = resolve_deps(root, ENV["SPIN_OFFLINE"].to_s.length > 0, writes)
     # tab-packed name\tdir\tversion records (an array of tuples would go
     # poly and poison the string params downstream)
     @dep_srcs = @name + "\t" + root + "\t" + gem_version_of(root)
@@ -1371,11 +1977,28 @@ class Project
       next if rec == ""
       f = rec.split("\t")
       # prefer a vendored copy when present
-      vd = File.join(root, "vendor/packages", f[0] + "-" + f[2])
-      d = File.directory?(vd) ? vd : f[1]
+      d = vendored_dir(root, f)
       @dep_paths.push(d)
       @dep_srcs += "\n" + f[0] + "\t" + d + "\t" + f[2]
     end
+  end
+
+  # The directory a build reads for the record `f`: the vendored copy when
+  # there is one, unless it is stamped with another commit than the resolved.
+  def vendored_dir(root, f)
+    vd = File.join(root, "vendor/packages", f[0] + "-" + f[2])
+    return f[1] unless File.directory?(vd)
+    sha = ""
+    if f[3] != "path"
+      us = f[4].split("\x01")
+      sha = us.length > 1 ? us[1] : ""
+    end
+    return vd if sha == ""
+    st = File.join(vd, ".spin-sha")
+    return File.read(st).strip == sha ? vd : f[1] if File.exist?(st)
+    # (the resolver has said it for a copy it took itself)
+    $stderr.puts "spin: warning: vendor/packages/" + File.basename(vd) + " has no .spin-sha; using it unchecked" if vd != f[1]
+    vd
   end
 
   # The source a carried-C object was compiled from, or "" when there is no
@@ -1510,6 +2133,7 @@ class Project
           if pair[0] == "include"
             flags += " -I " + sh_single_quote(pair[1])
           elsif pair[0] == "link"
+            link_input(pair[1])
             flags += " --link " + sh_single_quote(pair[1])
           else
             spin_die("invalid C extension build output: " + pair[0])
@@ -1521,6 +2145,35 @@ class Project
     flags
   end
 
+  # A path among the flags, quoted for a shell and remembered for `spin flags`.
+  def noted_word(s)
+    q = flag_word(s)
+    return q if q == s
+    @quoted.push(q + "\x01" + s)
+    s.each_char do |c|
+      @as_written = false if " \t\n|&;<>$`\\\"*?[".include?(c)
+    end
+    @as_written = false if s.start_with?("~") || s.start_with?("#")
+    q
+  end
+
+  # What `spin flags` prints. A $(...) splits it at blanks and reads no quotes,
+  # so a path with ( ) or a quote is printed as it is, unless something else in
+  # the line needs a shell to read the quoting.
+  def printed_flags
+    f = compile_flags
+    return f unless @as_written
+    plain = f
+    @quoted.each do |pair|
+      q, s = pair.split("\x01")
+      plain = plain.sub(q) { s }
+    end
+    plain.each_char do |c|
+      return f if "\\$`;&|<>\"".include?(c)
+    end
+    plain
+  end
+
   # The compiler inputs are shared by every target in one project invocation.
   # Resolve them lazily so a cached build need not scan or build carried C.
   def compile_flags
@@ -1530,9 +2183,11 @@ class Project
     # compiler's strict require from warning to hard error. This also makes
     # stdlib features require-only, i.e. CRuby-style `require "stringio"`
     # before use.
+    @quoted = []
+    @as_written = true
     f = "--strict-require"
-    @dep_paths.each { |d| f += " -I #{d}" }
-    f += " -I #{@root}"
+    @dep_paths.each { |d| f += " -I " + noted_word(d) }
+    f += " -I " + noted_word(@root)
     # The extractor walks directories recursively. Pass each source tree
     # separately so it cannot walk back into the project's build/ directory.
     each_rbs_tree do |path, sigs, whole|
@@ -1554,8 +2209,8 @@ class Project
     # that is not already cached, which is what makes the --link paths real.
     f += cext_flags
     @linked_objs = native_objs
-    @linked_objs.each { |o| f += " --link #{o}" }
-    native_build_libs.split("\n").each { |l| f += " --link #{l}" if l != "" }
+    @linked_objs.each { |o| f += " --link " + noted_word(link_input(o)) }
+    native_build_libs.split("\n").each { |l| f += " --link " + noted_word(link_input(l)) if l != "" }
     # The allocator the manifest asked for, as an ordinary link input. Declared
     # and missing is a hard link error, deliberately: the manifest states what
     # the program needs, and an unmet statement should fail the way an
@@ -1792,14 +2447,14 @@ end
 
 # The spinel command line for one entry, also collected by spin test.
 def compile_cmd(prj, entry, out, extra)
-  cmd = "#{sh_word(spinel_bin)} #{entry} #{prj.compile_flags}"
+  cmd = sh_word(spinel_bin) + " " + sh_word(entry) + " " + prj.compile_flags
   cmd += " #{extra}" if extra != ""
   # `spin build --debug` / `-g` (or SPIN_DEBUG=1) forwards the compiler's
   # debug build (#line + -g -O0) so the emitted binary is steppable in
   # lldb/gdb; without it there is no way to get a debuggable build through
   # spin (it always compiles release).
   cmd += " --debug" if ENV["SPIN_DEBUG"].to_s != ""
-  cmd += " -o #{out}"
+  cmd += " -o " + sh_word(out)
   cmd
 end
 
@@ -1925,7 +2580,7 @@ def compile(prj, entry, out, extra)
     # check below.
     ok = run_command(compile_cmd(prj, entry, out, extra), text: text)
   else
-    ok = system(compile_cmd(prj, entry, out, extra) + " 2>#{sh_word(err)}")
+    ok = system(compile_cmd(prj, entry, out, extra) + " 2>" + sh_word(err))
     text = File.exist?(err) ? File.read(err) : ""
     $stderr.print text unless text.empty?
     File.unlink(err) if File.exist?(err)
@@ -2053,11 +2708,11 @@ def cmd_pack(prj, targets, outdir)
   entry = File.join(prj.root, "bin", name + ".rb")
 
   outdir = File.join(prj.root, "build", "pack", name) if outdir == ""
-  system("rm -rf #{outdir}")
+  system("rm -rf " + sh_word(outdir))
   pack_mkdir(File.join(prj.root, "build"))
   pack_mkdir(File.join(prj.root, "build", "pack"))
   # the requested --out may be anywhere; make its parents the cheap way
-  system("mkdir -p #{outdir}")
+  system("mkdir -p " + sh_word(outdir))
   pack_mkdir(File.join(outdir, "src"))
   pack_mkdir(File.join(outdir, "lib"))
   pack_mkdir(File.join(outdir, "lib", "regexp"))
@@ -2073,12 +2728,12 @@ def cmd_pack(prj, targets, outdir)
   tmp = ENV["TMPDIR"].to_s
   tmp = shared_tmp if tmp == ""
   ccf = File.join(tmp, "spin-pack-#{Process.pid}.build")
-  unless system("#{sh_word(spinel_bin)} #{entry} #{flags} -c --force --print-build -o #{cfile} > #{sh_word(ccf)}")
-    system("rm -f #{sh_word(ccf)}")
+  unless system(sh_word(spinel_bin) + " " + sh_word(entry) + " " + flags + " -c --force --print-build -o " + sh_word(cfile) + " > " + sh_word(ccf))
+    system("rm -f " + sh_word(ccf))
     spin_die("pack: the compiler could not translate bin/#{name}.rb")
   end
   report = File.read(ccf)
-  system("rm -f #{sh_word(ccf)}")
+  system("rm -f " + sh_word(ccf))
 
   # Read the report. One line per ingredient, `kind value`, so this is a split
   # on the first space and nothing more -- the previous shape of this was a
@@ -2376,8 +3031,8 @@ def cmd_run(prj, args)
     target = bins[0]
   end
   cmd_build(prj, [target], "")
-  cmd = File.join(prj.root, "build/bin", target + EXEEXT)
-  run_args.each { |a| cmd += " #{a}" }
+  cmd = sh_word(File.join(prj.root, "build/bin", target + EXEEXT))
+  run_args.each { |a| cmd += " " + sh_word(a) }
   ok = system(cmd)
   exit(ok ? 0 : 1)
 end
@@ -2407,8 +3062,8 @@ def cmd_test(prj, files, regen, extra)
   Dir.mkdir(File.join(prj.root, "build")) unless Dir.exist?(File.join(prj.root, "build"))
   Dir.mkdir(tdir) unless Dir.exist?(tdir)
   inc = ""
-  prj.dep_paths.each { |d| inc += " -I #{d}" }
-  inc += " -I #{prj.root}"
+  prj.dep_paths.each { |d| inc += " -I " + sh_word(d) }
+  inc += " -I " + sh_word(prj.root)
   tests.each do |t|
     spin_die("no such test: test/#{t}") unless File.exist?(File.join(prj.root, "test", t))
   end
@@ -2421,7 +3076,7 @@ def cmd_test(prj, files, regen, extra)
     tests.each do |t|
       src = File.join(prj.root, "test", t)
       tmp = File.join(tdir, "#{t}.#{Process.pid}.regen")
-      ran = system("ruby#{inc} #{src} > #{tmp} 2>&1")
+      ran = system("ruby" + inc + " " + sh_word(src) + " > " + sh_word(tmp) + " 2>&1")
       spin_die("cannot capture the output of test/#{t}: #{tmp} was not written") unless File.exist?(tmp)
       out = File.read(tmp)
       File.delete(tmp)
@@ -2521,7 +3176,7 @@ def cmd_test(prj, files, regen, extra)
       scripts.push(sf)
     end
     File.write(cf, scripts.join("\0") + "\0")
-    system("xargs -0 -P #{nproc} -n 1 sh < '#{cf}'")
+    system("xargs -0 -P #{nproc} -n 1 sh < " + sh_word(cf))
     cmds.each_index do |k|
       sf = File.join(tdir, ".compile-#{Process.pid}-#{k}.sh")
       File.delete(sf) if File.exist?(sf)
@@ -2542,7 +3197,7 @@ def cmd_test(prj, files, regen, extra)
     end
     exp = File.join(prj.root, "test", t) + ".expected"
     outf = bin + ".out"
-    ran = system("#{bin} > #{outf} 2>&1")
+    ran = system(sh_word(bin) + " > " + sh_word(outf) + " 2>&1")
     how = ""
     unless ran
       st = $?.exitstatus
@@ -2559,7 +3214,7 @@ def cmd_test(prj, files, regen, extra)
     else
       # no snapshot: diff directly against CRuby (the subset-parity check)
       cexp = bin + ".cruby"
-      system("ruby#{inc} #{File.join(prj.root, "test", t)} > #{cexp} 2>&1")
+      system("ruby" + inc + " " + sh_word(File.join(prj.root, "test", t)) + " > " + sh_word(cexp) + " 2>&1")
       expected = File.exist?(cexp) ? File.read(cexp) : ""
     end
     if actual == expected && ran
@@ -2592,10 +3247,12 @@ def lock_from_records(prj)
     lines.push("\n[lock." + f[0] + "]\nversion = \"" + f[2] + "\"\n")
     if f[3] == "git" || f[3] == "index"
       us = f[4].split("\x01")
-      lines.push("git = \"" + us[0] + "\"\nref = \"" + us[1] + "\"\n")
+      sha = us.length > 1 ? us[1] : ""
+      spin_die("cannot lock " + f[0] + ": its vendored copy has no .spin-sha to name a commit (run spin lock online)") if sha == ""
+      lines.push("git = \"" + us[0] + "\"\nref = \"" + sha + "\"\n")
       # the manifest's ref the pin answers, "" for the default branch; split
       # drops a trailing empty field, so it is read defensively
-      lines.push("requested = \"" + (us.length > 2 ? us[2] : "") + "\"\n") if f[3] == "git"
+      lines.push("requested = \"" + (us.length > 2 ? us[2] : "") + "\"\n") if f[3] == "git" && us.length < 4
     else
       lines.push("path = \"" + f[4] + "\"\n")
     end
@@ -2720,7 +3377,7 @@ def cmd_add(root, name, url, ref, pth, cons, feats)
     text += "\n[dependencies]\n" + line
   end
   File.write(mf, text)
-  prj = Project.new(root)
+  prj = Project.new(root, true)
   lock_from_records(prj)
   puts "added " + name
 end
@@ -2753,7 +3410,7 @@ def cmd_remove(root, name)
     out += l + "\n" unless l.strip.start_with?(name + " ") || l.strip.start_with?(name + "=")
   end
   File.write(mf, out)
-  prj = Project.new(root)
+  prj = Project.new(root, true)
   lock_from_records(prj)
   puts "removed " + name
 end
@@ -2768,7 +3425,7 @@ end
 
 def publish_repo_url(root, override)
   u = override
-  u = sh_read("git -C " + root + " remote get-url origin") if u == ""
+  u = sh_read("git -C " + sh_word(root) + " remote get-url origin") if u == ""
   spin_die("publish: no git remote (set one or pass --repo URL)") if u == ""
   # normalize the GitHub ssh form; consumers clone anonymously
   if u.start_with?("git@github.com:")
@@ -2786,7 +3443,8 @@ end
 def install_dir(prefix)
   return prefix if prefix != ""
   d = ENV["XDG_BIN_HOME"].to_s
-  return d if d != ""
+  # (a leading "~/" the shell expanded where the variable had it literally)
+  return d.start_with?("~/") ? ENV["HOME"].to_s + d[1..-1].to_s : d if d != ""
   File.join(ENV["HOME"].to_s, ".local/bin")
 end
 
@@ -2809,11 +3467,11 @@ def cmd_install(prj, targets, prefix, uninstall)
     return
   end
   cmd_build(prj, targets, "")
-  system("mkdir -p " + d)
+  system("mkdir -p " + sh_word(d))
   targets.each do |t|
     src = File.join(prj.root, "build/bin", t + EXEEXT)
     dst = File.join(d, t + EXEEXT)
-    spin_die("install: copy failed for " + t) unless system("install -m 755 " + src + " " + dst)
+    spin_die("install: copy failed for " + t) unless system("install -m 755 " + sh_word(src) + " " + sh_word(dst))
     puts "installed " + t + " -> " + dst
   end
 end
@@ -2825,18 +3483,19 @@ def cmd_publish(root, repo_override, ref_override, direct)
   spin_die("publish makes identity mandatory: set [package] name and version in spin.toml") if name == "" || version == ""
   repo = publish_repo_url(root, repo_override)
 
-  dirty = sh_read("git -C " + root + " status --porcelain")
+  dirty = sh_read("git -C " + sh_word(root) + " status --porcelain")
   spin_die("publish: uncommitted changes (commit and push first)") if dirty != "" && ref_override == ""
-  ref = ref_override == "" ? sh_read("git -C " + root + " rev-parse HEAD") : ref_override
+  ref = ref_override == "" ? sh_read("git -C " + sh_word(root) + " rev-parse HEAD") : ref_override
   spin_die("publish: cannot resolve HEAD (is this a git repo?)") if ref == ""
+  spin_die("publish: a commit cannot begin with \"-\"") if ref.start_with?("-")
 
   # the commit must be reachable by consumers: some remote branch contains it
-  reach = sh_read("git -C " + root + " branch -r --contains " + ref)
+  reach = sh_read("git -C " + sh_word(root) + " branch -r --contains " + sh_word(ref))
   spin_die("publish: commit " + ref[0..11].to_s + " is not on any remote branch (git push first)") if reach == ""
 
   # the tree at the release ref must carry the version being published
   tv = ""
-  sh_read("git -C " + root + " show " + ref + ":spin.toml").split("\n").each do |l|
+  sh_read("git -C " + sh_word(root) + " show " + sh_word(ref + ":spin.toml")).split("\n").each do |l|
     tv = TomlDoc.parse(l + "\n").get("", "version") if l.strip.start_with?("version")
   end
   spin_die("publish: spin.toml at " + ref[0..11].to_s + " says version \"" + tv + "\", manifest says \"" + version + "\"") if tv != version
@@ -2882,9 +3541,9 @@ def cmd_publish(root, repo_override, ref_override, direct)
 
   if direct
     File.write(gf, entry)
-    ok = system("git -C " + idir + " add packages/" + name + ".toml") &&
-         system("git -C " + idir + " -c user.email=spin@publish -c user.name=spin commit -qm \"" + name + " " + version + "\"") &&
-         system("git -C " + idir + " push -q origin HEAD")
+    ok = system("git -C " + sh_word(idir) + " add " + sh_word("packages/" + name + ".toml")) &&
+         system("git -C " + sh_word(idir) + " -c user.email=spin@publish -c user.name=spin commit -qm " + sh_word(name + " " + version)) &&
+         system("git -C " + sh_word(idir) + " push -q origin HEAD")
     spin_die("publish --direct: push to the index failed (no write access?)") unless ok
     puts "published " + name + " " + version + " (direct)"
     return
@@ -2893,25 +3552,25 @@ def cmd_publish(root, repo_override, ref_override, direct)
   if system("gh --version > /dev/null 2>&1")
     # work in a scratch clone so the cache index stays on main
     tmp = File.join(File.dirname(idir), ".publish-" + name)
-    system("rm -rf " + tmp)
-    spin_die("publish: cannot clone the index") unless system("git clone -q " + idir + " " + tmp)
+    system("rm -rf " + sh_word(tmp))
+    spin_die("publish: cannot clone the index") unless system("git clone -q -- " + sh_word(idir) + " " + sh_word(tmp))
     File.write(File.join(tmp, "packages", name + ".toml"), entry)
     br = "publish-" + name + "-" + version.gsub(".", "-")
     login = sh_read("gh api user -q .login")
     spin_die("publish: gh is installed but not authenticated (gh auth login)") if login == ""
-    system("gh repo fork " + spin_index_url + " --clone=false > /dev/null 2>&1")
-    ok = system("git -C " + tmp + " checkout -qb " + br) &&
-         system("git -C " + tmp + " add packages/" + name + ".toml") &&
-         system("git -C " + tmp + " -c user.email=spin@publish -c user.name=spin commit -qm \"" + name + " " + version + "\"") &&
-         system("git -C " + tmp + " push -q https://github.com/" + login + "/spin-index.git " + br + ":" + br)
+    system("gh repo fork " + sh_word(spin_index_url) + " --clone=false > /dev/null 2>&1")
+    ok = system("git -C " + sh_word(tmp) + " checkout -qb " + sh_word(br)) &&
+         system("git -C " + sh_word(tmp) + " add " + sh_word("packages/" + name + ".toml")) &&
+         system("git -C " + sh_word(tmp) + " -c user.email=spin@publish -c user.name=spin commit -qm " + sh_word(name + " " + version)) &&
+         system("git -C " + sh_word(tmp) + " push -q " + sh_word("https://github.com/" + login + "/spin-index.git") + " " + sh_word(br + ":" + br))
     spin_die("publish: pushing the fork branch failed") unless ok
     body = "spin publish: " + name + " " + version + "%0A%0Arepo: " + repo + "%0Aref: " + ref + "%0Atests: pass (spin test gate)"
     body = body.gsub("%0A", "\n")
-    okpr = system("gh pr create --repo " + spin_index_url.sub("https://github.com/", "") +
-                  " --head " + login + ":" + br +
-                  " --title \"" + name + " " + version + "\"" +
-                  " --body \"" + body + "\"")
-    system("rm -rf " + tmp)
+    okpr = system("gh pr create --repo " + sh_word(spin_index_url.sub("https://github.com/", "")) +
+                  " --head " + sh_word(login + ":" + br) +
+                  " --title " + sh_word(name + " " + version) +
+                  " --body " + sh_word(body))
+    system("rm -rf " + sh_word(tmp))
     spin_die("publish: gh pr create failed") unless okpr
     puts "published " + name + " " + version + " (PR opened)"
     return
@@ -2932,8 +3591,8 @@ def cmd_vendor(prj)
     next if rec == ""
     f = rec.split("\t")
     dst = File.join(vg, f[0] + "-" + f[2])
-    system("rm -rf " + dst)
-    system("cp -a " + f[1] + " " + dst)
+    system("rm -rf " + sh_word(dst))
+    system("cp -a " + sh_word(f[1]) + " " + sh_word(dst))
     puts "vendored " + f[0] + "-" + f[2]
   end
 end
@@ -3079,7 +3738,7 @@ Gem::Specification.new do |s|
 end
 RB
   File.write(File.join(name, ".gitignore"), "/build/\n/ext/#{name}/*.o\n/ext/#{name}/Makefile\n")
-  system("git -C #{name} init -q")
+  system("git -C " + sh_word(name) + " init -q")
   puts "created #{name}/ (extension gem; edit lib/#{name}/kernel.rb, then `spin ext build`)"
 end
 
@@ -3092,10 +3751,10 @@ def cmd_ext_build(root)
   kernel = File.join(root, "lib", pkg, "kernel.rb")
   spin_die("#{kernel}: not found") unless File.exist?(kernel)
   Dir.mkdir(extdir) unless File.exist?(extdir)
-  cmd = sh_word(spinel_bin) + " " + kernel + " -c --no-line-map --ext cruby" +
-        " --ext-init spx_init_" + pkg +
-        " --ext-entry " + entries +
-        " -o " + File.join(extdir, pkg + ".c")
+  cmd = sh_word(spinel_bin) + " " + sh_word(kernel) + " -c --no-line-map --ext cruby" +
+        " --ext-init " + sh_word("spx_init_" + pkg) +
+        " --ext-entry " + sh_word(entries) +
+        " -o " + sh_word(File.join(extdir, pkg + ".c"))
   spin_die("spin ext build: spinel failed") unless run_command(cmd)
   # vendor the runtime sources flat beside the generated C (basenames are
   # unique across lib/ and lib/regexp/); the gem then builds with cc alone.
@@ -3146,14 +3805,14 @@ def cmd_ext_test(root)
   soflags = sh_read("uname -s").strip == "Darwin" ? "-bundle -Wl,-undefined,dynamic_lookup" : "-shared"
   cc = ENV["CC"].to_s == "" ? "cc" : ENV["CC"]
   cmd = cc + " " + soflags + " -fPIC -O2 -Wno-all -fno-delete-null-pointer-checks" + cc_dce_flags(cc) +
-        " -I" + rh + " -I" + ra + " -I" + extdir +
-        " " + Dir.glob(File.join(extdir, "*.c")).join(" ") +
-        " -lm -o " + File.join(pkg_dir, pkg + "." + dlext)
+        " -I" + sh_word(rh) + " -I" + sh_word(ra) + " -I" + sh_word(extdir) +
+        " " + Dir.glob(File.join(extdir, "*.c")).map { |c| sh_word(c) }.join(" ") +
+        " -lm -o " + sh_word(File.join(pkg_dir, pkg + "." + dlext))
   spin_die("spin ext test: extension did not compile") unless run_command(cmd)
   # The .so sits where extconf.rb installs it (<pkg>/<pkg>), so the loader in
   # lib/ requires it as it would from the installed gem.
-  ok = system("SPIN_EXT_SO_DIR=" + so_dir + " ruby -I " + File.join(root, "lib") +
-              " " + File.join(root, "test", "differential.rb"))
+  ok = system("SPIN_EXT_SO_DIR=" + sh_word(so_dir) + " ruby -I " + sh_word(File.join(root, "lib")) +
+              " " + sh_word(File.join(root, "test", "differential.rb")))
   spin_die("spin ext test: differential failed") unless ok
 end
 
@@ -3172,7 +3831,7 @@ def cmd_new(name, lib)
     File.write(File.join(name, "bin/#{name}.rb"), "puts \"Hello from #{name}\"\n")
   end
   File.write(File.join(name, ".gitignore"), "/build/\n")
-  system("git -C #{name} init -q")
+  system("git -C " + sh_word(name) + " init -q")
   puts "created #{name}/#{lib ? " (library)" : ""}"
 end
 
@@ -3250,7 +3909,7 @@ when "remove"
 when "lock", "fetch", "vendor"
   root = find_root(Dir.pwd)
   spin_die("no spin.toml found") if root == ""
-  prj = Project.new(root)
+  prj = Project.new(root, cmd == "lock")
   lock_from_records(prj) if cmd == "lock"
   puts "fetched " + prj.dep_paths.length.to_s + " package(s)" if cmd == "fetch"
   cmd_vendor(prj) if cmd == "vendor"
@@ -3288,7 +3947,7 @@ when "flags"
   if rest.include?("--deps")
     puts toolchain_deps.join(" ")
   else
-    puts Project.new(root).compile_flags
+    puts Project.new(root).printed_flags
   end
 when "pack"
   root = find_root(Dir.pwd)
@@ -3403,7 +4062,7 @@ when "build", "run", "test", "clean"
     files = rest.reject { |a| a.start_with?("--") }
     cmd_test(prj, files, regen, extra)
   when "clean"
-    run_command("rm -rf #{File.join(prj.root, 'build')}")
+    run_command("rm -rf " + sh_word(File.join(prj.root, "build")))
     puts "cleaned"
   end
 when "--version"

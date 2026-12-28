@@ -255,6 +255,7 @@ const char *sp_re_source(void *pat);
 uint32_t sp_re_source_len(void *pat);   /* its byte length (may hold a NUL) */
 sp_int sp_re_source_hash(void *pat);    /* the hash of its bytes, as a String's (lib/sp_re.c) */
 sp_bool sp_re_src_linear_time(const char *src);   /* Regexp.linear_time? on a source string */
+const char *sp_re_to_s_source(void *pat, uint32_t *lenp, uint32_t *flagsp);   /* what #to_s writes, a leading (?i) read into the flags */
 const char *sp_re_inspect_str(void *pat);
 const char *sp_re_to_s_str(void *pat);
 sp_int sp_re_options(void *pat);
@@ -353,12 +354,16 @@ void sp_re_frames_unwind(int to_catch, int idx);
 /* A break or a proc's return pops them down to the frame live where its
    landing was armed (sp_re_unwind_to_hook). */
 void sp_re_frames_unwind_to(void *top);
+#ifndef SP_TLS_GROUP
 extern SP_TLS void (*sp_re_unwind_to_hook)(void *top);
+#endif
 /* (both defined in lib/sp_exc.c, and declared with it in lib/sp_exc_ctx.h) */
+#ifndef SP_TLS_GROUP
 extern SP_TLS void *sp_re_frame_top;
 extern SP_TLS void (*sp_re_unwind_hook)(int to_catch, int idx);
 extern SP_TLS volatile int sp_exc_top;
 extern SP_TLS volatile int sp_catch_top;
+#endif
 /* The match registers of one green thread across a switch: `$~` is
    thread-local in Ruby, and the registers are per worker, so the thread that
    leaves a worker saves its own and puts them back when it runs again

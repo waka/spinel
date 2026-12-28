@@ -1777,7 +1777,7 @@ shallow_case() { # shallow_case <package format> <default format> [old-git]
     : > "$WORK/of/git.log"
     XDG_CACHE_HOME="$c/fetch-cache" "$SPIN" fetch >/dev/null 2>&1 || fail "object format $1/$2$3: fetch"
   )
-  grep -q "fetch -q --depth 1 $url " "$WORK/of/git.log" || fail "object format $1/$2$3: no shallow fetch"
+  grep -q "fetch -q --depth 1 -- $url " "$WORK/of/git.log" || fail "object format $1/$2$3: no shallow fetch"
   if grep -q "clone.* $url " "$WORK/of/git.log"; then fail "object format $1/$2$3: cloned the package"; fi
 }
 shallow_case sha1 sha1
@@ -1788,5 +1788,654 @@ if git init -q --object-format=sha256 "$WORK/of/probe" 2>/dev/null; then
   shallow_case sha1 sha256
   shallow_case sha256 sha256
 fi
+
+# --- index: the constraints of the whole graph choose one release ----------------
+# The first manifest to name a package chose its release, and the constraints
+# read after it were dropped: with `one` before `two` the build took a base
+# outside two's "~> 1.2".
+MVS="$WORK/mvs"
+mkdir -p "$MVS/index/packages"
+release() { # release <name> <version> [dependency line]..
+  r_name="$1"; r_ver="$2"; shift 2
+  mkdir -p "$MVS/$r_name"
+  ( cd "$MVS/$r_name"
+    [ -d .git ] || git init -q
+    { printf '[package]\nname = "%s"\nversion = "%s"\n\n[dependencies]\n' "$r_name" "$r_ver"
+      for d in "$@"; do printf '%s\n' "$d"; done; } > spin.toml
+    printf 'module M_%s\n  VERSION = "%s"\nend\n' "$r_name" "$r_ver" > "$r_name.rb"
+    git add spin.toml "$r_name.rb"
+    git -c commit.gpgsign=false -c user.email=spin@e2e -c user.name=spin-e2e commit -qm "$r_ver"
+    f="$MVS/index/packages/$r_name.toml"
+    [ -f "$f" ] || printf 'name = "%s"\nrepo = "file://%s/%s"\n' "$r_name" "$MVS" "$r_name" > "$f"
+    printf '\n[[release]]\nversion = "%s"\nref = "%s"\n' "$r_ver" "$(git rev-parse HEAD)" >> "$f" )
+}
+release base 1.0.0
+release base 1.1.0
+release base 1.2.0
+release one 1.0.0 'base = "~> 1.0"'
+release two 1.0.0 'base = "~> 1.2"'
+release high 1.0.0 'base = ">= 2.0"'
+release pick 1.0.0 'base = ">= 1.2"'
+release pick 1.1.0 'base = "*"'
+release wants 1.0.0 'pick = ">= 1.1"'
+release loopa 1.0.0 'loopb = ">= 2.0"'
+release loopa 2.0.0
+release loopb 1.0.0
+release loopb 2.0.0 'loopa = ">= 2.0"'
+mkdir -p "$MVS/local"
+printf '[package]\nname = "base"\nversion = "9.0.0"\n' > "$MVS/local/spin.toml"
+release near 1.0.0 "base = { path = \"$MVS/local\" }"
+printf '\n[[probe]]\nversion = "1.0.0"\nspinel = "other"\nresult = "fail"\n' >> "$MVS/index/packages/base.toml"
+( cd "$MVS/index" && git init -q && git add packages &&
+  git -c commit.gpgsign=false -c user.email=spin@e2e -c user.name=spin-e2e commit -qm seed )
+export SPIN_INDEX="file://$MVS/index"
+mkdir -p "$MVS/app"
+cd "$MVS/app"
+app() { # app <dependency line>..
+  { printf '[package]\nname = "app"\n\n[dependencies]\n'
+    for d in "$@"; do printf '%s\n' "$d"; done; } > spin.toml
+}
+base_locked() { sed -n '/^\[lock\.base\]$/{n;p;}' spin.lock; }
+
+for order in 'one two' 'two one'; do
+  set -- $order
+  rm -f spin.lock
+  app "$1 = \"~> 1.0\"" "$2 = \"~> 1.0\""
+  "$SPIN" lock >/dev/null || fail "constraints ($order): lock"
+  expect "constraints ($order)" 'version = "1.2.0"' "$(base_locked)"
+  expect "constraints ($order) tree" 2 "$("$SPIN" tree | grep -c 'base 1.2.0')"
+done
+
+# a probe warning is for a chosen release: base 1.0.0, which an early round takes
+# for "*", is dropped for two's "~> 1.2"
+rm -f spin.lock
+app 'base = "*"' 'two = "*"'
+out=$("$SPIN" lock 2>&1) || fail "probe of a dropped release: lock"
+case "$out" in *"newest probe is a fail"*) fail "probe warning for a release not chosen: $out" ;; esac
+rm -f spin.lock
+app 'base = "*"'
+out=$("$SPIN" lock 2>&1) || fail "probe of a chosen release: lock"
+case "$out" in *"base 1.0.0's newest probe is a fail"*) ;; *) fail "no probe warning for the chosen release: $out" ;; esac
+
+# no release satisfies them: the message names each constraint and its package
+rm -f spin.lock
+app 'one = "*"' 'high = "*"'
+if out=$("$SPIN" lock 2>&1); then fail "unsatisfiable constraints were locked"; fi
+expect "unsatisfiable constraints" "spin: no release of base satisfies >= 2.0 (from high 1.0.0), ~> 1.0 (from one 1.0.0)" "$out"
+
+# pick 1.0.0 is dropped for 1.1.0, and its ">= 1.2" with it
+app 'pick = "*"' 'base = "~> 1.0"' 'wants = "*"'
+"$SPIN" lock >/dev/null || fail "dropped release: lock"
+expect "dropped release leaves no constraint" 'version = "1.0.0"' "$(base_locked)"
+
+# a pin that satisfies each constraint stays, and the lock stays as it is
+rm -f spin.lock
+app 'base = "1.1.0"'
+"$SPIN" lock >/dev/null
+app 'base = "*"' 'one = "*"'
+"$SPIN" lock >/dev/null
+expect "valid pin stays" 'version = "1.1.0"' "$(base_locked)"
+cp spin.lock spin.lock.was
+"$SPIN" lock >/dev/null
+cmp -s spin.lock spin.lock.was || fail "a valid lock changed"
+SPIN_OFFLINE=1 "$SPIN" lock >/dev/null || fail "a valid lock does not resolve offline"
+cmp -s spin.lock spin.lock.was || fail "a valid lock changed offline"
+# the pin satisfies the app's "*" and not two's "~> 1.2"
+app 'base = "*"' 'one = "*"' 'two = "*"'
+out=$("$SPIN" lock 2>&1) || fail "pin outside the second constraint: lock"
+case "$out" in *"spin.lock pins base 1.1.0 outside *, ~> 1.0, ~> 1.2; reselecting 1.2.0"*) ;; *) fail "pin outside the second constraint: $out" ;; esac
+expect "pin checked against each constraint" 'version = "1.2.0"' "$(base_locked)"
+
+# two packages name two sources; the app's own spin.toml settles it
+rm -f spin.lock
+app 'one = "*"' 'near = "*"'
+if out=$("$SPIN" lock 2>&1); then fail "two sources were locked"; fi
+case "$out" in *"dependency base has two sources: "*"(from near 1.0.0)"*) ;; *) fail "two sources: $out" ;; esac
+app 'one = "*"' 'near = "*"' 'base = "~> 1.1"'
+"$SPIN" lock >/dev/null || fail "the app's index source: lock"
+expect "the app's index source wins" 'version = "1.1.0"' "$(base_locked)"
+app 'one = "*"' "base = { path = \"$MVS/local\" }"
+"$SPIN" lock >/dev/null || fail "the app's path source: lock"
+expect "the app's path source wins" 'version = "9.0.0"' "$(base_locked)"
+
+# a release that an early round takes and cannot fetch does not stop the run:
+# base 1.2.0, asked for by pick 1.0.0, which wants' ">= 1.1" drops
+rm -rf "$XDG_CACHE_HOME/spin/packages" spin.lock
+cp "$MVS/index/packages/base.toml" "$MVS/base.toml.was"
+sed 's/^ref = "'"$(git -C "$MVS/base" rev-parse HEAD)"'"$/ref = "0000000000000000000000000000000000000000"/' "$MVS/base.toml.was" > "$MVS/index/packages/base.toml"
+index_commit() { git -C "$MVS/index" -c commit.gpgsign=false -c user.email=spin@e2e -c user.name=spin-e2e commit -qam "$1"; rm -rf "$XDG_CACHE_HOME"/spin/index*; }
+index_commit "base 1.2.0 cannot be fetched"
+app 'pick = "*"' 'base = "~> 1.0"' 'wants = "*"'
+"$SPIN" lock >/dev/null 2>&1 || fail "unfetchable release that is not chosen: lock"
+expect "unfetchable release that is not chosen" 'version = "1.0.0"' "$(base_locked)"
+# chosen in the end, it is the error
+app 'base = "~> 1.2"'
+if out=$("$SPIN" lock 2>&1); then fail "an unfetchable release was locked"; fi
+case "$out" in *"fetch failed: base has no commit 0000000000"*) ;; *) fail "unfetchable release: $out" ;; esac
+cp "$MVS/base.toml.was" "$MVS/index/packages/base.toml"
+index_commit "restore base"
+
+# a git dependency that an early round takes and cannot clone leaves no git
+# text behind: gone 1.0.0 names it, and mid's ">= 1.1", two packages down, drops
+# that release after the clone was tried
+release gone 1.0.0 "lost = { git = \"file://$MVS/no-such-repo\" }"
+release gone 1.1.0
+release mid 1.0.0 'gone = ">= 1.1"'
+release needs 1.0.0 'mid = "*"'
+git -C "$MVS/index" add packages
+index_commit "gone, mid and needs"
+rm -rf "$XDG_CACHE_HOME/spin/packages" spin.lock
+app 'gone = "*"' 'needs = "*"'
+"$SPIN" lock >out.txt 2>err.txt || fail "dropped git dependency: lock: $(cat err.txt)"
+expect "dropped git dependency leaves stderr empty" "" "$(cat err.txt)"
+# chosen in the end, git's text comes with the error
+app 'gone = "1.0.0"'
+if out=$("$SPIN" lock 2>&1); then fail "a missing git dependency was locked"; fi
+case "$out" in *"fatal: "*"spin: fetch failed: git clone file://$MVS/no-such-repo"*) ;; *) fail "missing git dependency: $out" ;; esac
+
+rm -rf "$XDG_CACHE_HOME/spin/packages" spin.lock vendor
+app 'base = "~> 1.0"'
+"$SPIN" lock >/dev/null 2>&1 || fail "stale vendor: lock"
+"$SPIN" vendor >/dev/null 2>&1 || fail "stale vendor: vendor"
+rm -rf "$XDG_CACHE_HOME/spin/packages"
+cp spin.lock spin.lock.was
+SPIN_OFFLINE=1 "$SPIN" lock >/dev/null 2>&1 || fail "vendored copy of the pin: offline lock"
+app 'base = "~> 1.2"'
+if out=$(SPIN_OFFLINE=1 "$SPIN" lock 2>&1); then fail "a stale vendored copy was locked"; fi
+case "$out" in *"--offline: base not in cache or vendor"*) ;; *) fail "stale vendored copy: $out" ;; esac
+cmp -s spin.lock spin.lock.was || fail "stale vendored copy: the lock changed"
+# a stamped copy wins over an unstamped one that is listed after it
+app 'base = "~> 1.0"'
+cp -R vendor/packages/base-1.0.0 vendor/packages/base-4.0.0
+rm vendor/packages/base-4.0.0/.spin-sha
+out=$(SPIN_OFFLINE=1 "$SPIN" lock 2>&1) || fail "stamped and unstamped copies: offline lock"
+case "$out" in *unchecked*) fail "an unstamped copy won over the stamped one: $out" ;; esac
+rm -rf vendor/packages/base-4.0.0
+# a copy with no .spin-sha is used, and said to be unchecked
+rm vendor/packages/base-1.0.0/.spin-sha
+app 'base = "~> 1.0"'
+out=$(SPIN_OFFLINE=1 "$SPIN" lock 2>&1) || fail "unstamped vendored copy: offline lock"
+case "$out" in *"vendor/packages/base-1.0.0 has no .spin-sha; using it unchecked"*) ;; *) fail "unstamped vendored copy: $out" ;; esac
+rm -rf vendor spin.lock.was
+
+# a build reads the vendored copy when its stamp is the locked commit or is
+# missing, and the resolved copy when the stamp names another commit
+rm -rf spin.lock vendor build
+app 'base = "~> 1.0"'
+mkdir -p bin
+printf 'require "base"\nputs M_base::VERSION\n' > bin/app.rb
+"$SPIN" vendor >/dev/null 2>&1 || fail "vendored build: vendor"
+"$SPIN" lock >/dev/null 2>&1 || fail "vendored build: lock"
+copy=vendor/packages/base-1.0.0
+printf 'module M_base\n  VERSION = "vendored"\nend\n' > $copy/base.rb
+expect "a copy of the locked commit is built" vendored "$("$SPIN" run 2>/dev/null | tail -1)"
+rm $copy/.spin-sha; "$SPIN" clean >/dev/null
+out=$("$SPIN" run 2>&1) || fail "unstamped copy: run"
+expect "an unstamped copy is built" vendored "$(echo "$out" | tail -1)"
+case "$out" in *"vendor/packages/base-1.0.0 has no .spin-sha; using it unchecked"*) ;; *) fail "unstamped copy built without a warning: $out" ;; esac
+git -C "$MVS/base" rev-parse HEAD > $copy/.spin-sha; "$SPIN" clean >/dev/null
+expect "a copy of another commit is not built" 1.0.0 "$("$SPIN" run 2>/dev/null | tail -1)"
+rm -rf vendor build bin/app.rb
+
+# what a manifest or the index names reaches git as one word, never as shell
+# syntax or as an option
+for spec in "git = \"file://$MVS/\$(touch $MVS/ran)\"" \
+            "git = \"file://$MVS/base\", ref = \"\$(touch $MVS/ran)\""; do
+  rm -f spin.lock
+  app "base = { $spec }"
+  if "$SPIN" lock >/dev/null 2>&1; then fail "a git source of shell syntax was locked: $spec"; fi
+  [ ! -e "$MVS/ran" ] || fail "a manifest's git value ran as a command: $spec"
+done
+rm -f spin.lock
+app "base = { git = \"--upload-pack=touch $MVS/ran\" }"
+if out=$("$SPIN" lock 2>&1); then fail "a git URL that is an option was locked"; fi
+case "$out" in *'cannot begin with "-"'*) ;; *) fail "option as a git URL: $out" ;; esac
+# the blanks at the ends of a URL or a ref and a leading "~/" mean what they
+# meant to the shell, and spin.lock keeps what the manifest writes
+mkdir -p "$MVS/home"
+cp -R "$MVS/base" "$MVS/home/tl"
+git -C "$MVS/home/tl" branch -f side
+for spec in 'git = "~/tl"' "git = \"  file://$MVS/base  \"" 'git = "~/tl", ref = " side "'; do
+  rm -rf spin.lock "$XDG_CACHE_HOME/spin/packages"
+  app "base = { $spec }"
+  out=$(HOME="$MVS/home" "$SPIN" lock 2>&1) || fail "a git source written $spec: $out"
+  url=$(printf '%s' "$spec" | sed 's/^git = "\([^"]*\)".*/\1/')
+  grep -q "^git = \"$url\"$" spin.lock || fail "spin.lock rewrote the URL of $spec"
+  cp spin.lock spin.lock.was
+  HOME="$MVS/home" "$SPIN" lock >/dev/null 2>&1 || fail "relock of $spec"
+  cmp -s spin.lock spin.lock.was || fail "the lock of $spec changed"
+done
+rm -rf spin.lock spin.lock.was "$XDG_CACHE_HOME/spin/packages" "$XDG_CACHE_HOME"/spin/index*
+cp -R "$MVS/index" "$MVS/home/idx"
+app 'base = "~> 1.0"'
+HOME="$MVS/home" SPIN_INDEX='~/idx' "$SPIN" lock >/dev/null 2>&1 || fail "SPIN_INDEX under ~/: lock"
+HOME="$MVS/home" SPIN_INDEX='~/idx' SPIN_OFFLINE=1 "$SPIN" lock >/dev/null 2>&1 || fail "SPIN_INDEX under ~/: the clone is not found again"
+rm -rf spin.lock "$XDG_CACHE_HOME"/spin/index*
+
+# offline with no spin.lock, a vendored git copy names its commit by its stamp,
+# and a copy without one builds but cannot be locked
+printf 'require "base"\nputs M_base::VERSION\n' > bin/app.rb
+for ref in '' ', ref = "side"'; do
+  rm -rf spin.lock vendor build "$XDG_CACHE_HOME/spin/packages"
+  app "base = { git = \"file://$MVS/home/tl\"$ref }"
+  "$SPIN" vendor >/dev/null 2>&1 || fail "offline git, no lock$ref: vendor"
+  rm -rf "$XDG_CACHE_HOME/spin/packages"
+  out=$(SPIN_OFFLINE=1 "$SPIN" lock 2>&1) || fail "offline git, no lock$ref: $out"
+  grep -q "^ref = \"$(git -C "$MVS/home/tl" rev-parse HEAD)\"\$" spin.lock || fail "offline git, no lock$ref: the commit is not locked"
+  rm spin.lock vendor/packages/base-1.2.0/.spin-sha
+  expect "offline git, unstamped copy$ref: run" 1.2.0 "$(SPIN_OFFLINE=1 "$SPIN" run 2>/dev/null | tail -1)"
+  if out=$(SPIN_OFFLINE=1 "$SPIN" lock 2>&1); then fail "a copy with no commit was locked$ref"; fi
+  case "$out" in *"cannot lock base: its vendored copy has no .spin-sha"*"run spin lock online"*) ;; *) fail "offline git, unstamped copy$ref: $out" ;; esac
+  [ ! -e spin.lock ] || fail "offline git, unstamped copy$ref: wrote spin.lock"
+done
+rm -rf vendor build bin/app.rb
+
+# two packages may spell one git source differently: the lock holds in either
+# order of the two, and the first one met is the one fetched and written
+for d in one two; do
+  mkdir -p "$MVS/$d"
+  : > "$MVS/$d/$d.rb"
+done
+names() { printf '[package]\nname = "%s"\n\n[dependencies]\nbase = { git = "%s" }\n' "$1" "$2" > "$MVS/$1/spin.toml"; }
+for pair in "~/tl $MVS/home/tl" "$MVS/home/tl ~/tl" "file://$MVS/home/tl $MVS/home/tl/"; do
+  rm -rf spin.lock
+  names one "${pair% *}"
+  names two "${pair#* }"
+  app 'one = { path = "../one" }' 'two = { path = "../two" }'
+  out=$(HOME="$MVS/home" "$SPIN" lock 2>&1) || fail "one git source written $pair: $out"
+  grep -q "^git = \"${pair% *}\"$" spin.lock || fail "one git source written $pair: not the first met"
+  cp spin.lock spin.lock.was
+  app 'two = { path = "../two" }' 'one = { path = "../one" }'
+  out=$(HOME="$MVS/home" "$SPIN" lock 2>&1) || fail "one git source written $pair, other order: $out"
+  grep '^git\|^ref\|^requested' spin.lock > got; grep '^git\|^ref\|^requested' spin.lock.was > was
+  cmp -s got was || fail "the lock of $pair changed with the order of the packages"
+done
+# a remote address names one repository with and without ".git"
+for pair in "https://h.invalid/a/b https://h.invalid/a/b.git" "git@h.invalid:a/b.git git@h.invalid:a/b" "git@h.invalid:a/b https://h.invalid/a/b"; do
+  rm -rf spin.lock
+  names one "${pair% *}"
+  names two "${pair#* }"
+  app 'one = { path = "../one" }' 'two = { path = "../two" }'
+  out=$(SPIN_OFFLINE=1 "$SPIN" lock 2>&1) && fail "nothing to fetch $pair from"
+  case "$pair" in
+    "git@h.invalid:a/b https://"*) case "$out" in *"two sources: git ${pair#* }"*"git ${pair% *}"*|*"two sources: git ${pair% *}"*"git ${pair#* }"*) ;; *) fail "two addresses $pair: $out" ;; esac ;;
+    *) case "$out" in *"--offline: base not in cache or vendor"*) ;; *) fail "one address written $pair: $out" ;; esac ;;
+  esac
+done
+rm -f spin.lock spin.lock.was got was
+# an index entry whose repository moves to a mirror keeps the locked version
+rm -rf spin.lock "$XDG_CACHE_HOME"/spin/index*
+app 'base = "~> 1.2"'
+"$SPIN" lock >/dev/null 2>&1 || fail "moved repository: lock"
+app 'base = "*"'
+cp -R "$MVS/base" "$MVS/mirror"
+cp "$MVS/index/packages/base.toml" "$MVS/base.toml.moved"
+sed "s|^repo = .*|repo = \"file://$MVS/mirror\"|" "$MVS/base.toml.moved" > "$MVS/index/packages/base.toml"
+index_commit "base moves to a mirror"
+out=$("$SPIN" lock 2>&1) || fail "moved repository: $out"
+case "$out" in *"resolving it again"*) fail "moved repository: the pin was dropped" ;; esac
+grep -q '^version = "1.2.0"$' spin.lock || fail "moved repository: the version changed"
+grep -q "^git = \"file://$MVS/mirror\"$" spin.lock || fail "moved repository: the new address is not written"
+cp "$MVS/base.toml.moved" "$MVS/index/packages/base.toml"
+index_commit "base moves back"
+# a commit of a former git source that the index does not name does not survive
+rm -rf spin.lock
+git -C "$MVS/home/tl" -c commit.gpgsign=false -c user.email=spin@e2e -c user.name=spin-e2e commit -qm fork --allow-empty
+app "base = { git = \"$MVS/home/tl\" }"
+"$SPIN" lock >/dev/null 2>&1 || fail "move to the index: lock from git"
+app 'base = "*"'
+out=$("$SPIN" lock 2>&1) || fail "move to the index: $out"
+case "$out" in *"pins base for another git source or ref"*) ;; *) fail "the pin of another repository was kept: $out" ;; esac
+grep -q "^git = \"file://$MVS/base\"$" spin.lock || fail "move to the index: spin.lock"
+# offline that commit is what there is: the lock keeps its address, and the
+# next run online resolves it again
+rm -rf spin.lock
+app "base = { git = \"$MVS/home/tl\" }"
+"$SPIN" lock >/dev/null 2>&1 || fail "offline move to the index: lock from git"
+app 'base = "*"'
+out=$(SPIN_OFFLINE=1 "$SPIN" lock 2>&1) || fail "offline move to the index: $out"
+grep -q "^git = \"$MVS/home/tl\"$" spin.lock || fail "offline move to the index: the address of the pin is gone"
+rm -rf "$XDG_CACHE_HOME/spin/packages"
+out=$("$SPIN" lock 2>&1) || fail "online after an offline lock: $out"
+case "$out" in *"pins base for another git source or ref"*) ;; *) fail "online after an offline lock kept the pin: $out" ;; esac
+grep -q "^git = \"file://$MVS/base\"$" spin.lock || fail "online after an offline lock: spin.lock"
+# the same when the index no longer lists the version the other address had
+rm -rf spin.lock
+app "base = { git = \"$MVS/home/tl\" }"
+"$SPIN" lock >/dev/null 2>&1 || fail "unlisted version: lock from git"
+sed 's/^version = "1.2.0"$/version = "0.0.1"/' spin.lock > spin.lock.new
+grep -q '^version = "0.0.1"$' spin.lock.new || fail "unlisted version: setup"
+mv spin.lock.new spin.lock
+app 'base = "*"'
+out=$(SPIN_OFFLINE=1 "$SPIN" lock 2>&1) || fail "unlisted version, offline: $out"
+grep -q "^git = \"$MVS/home/tl\"$" spin.lock || fail "unlisted version: the address of the pin is gone"
+rm -rf "$XDG_CACHE_HOME/spin/packages"
+"$SPIN" lock >/dev/null 2>&1 || fail "unlisted version: online after offline"
+grep -q "^git = \"file://$MVS/base\"$" spin.lock || fail "unlisted version: spin.lock"
+grep -q "^ref = \"$(git -C "$MVS/home/tl" rev-parse HEAD)\"$" spin.lock && fail "unlisted version: the pin was kept"
+# an index pin, then a git dependency with a ref: the ref is resolved
+git -C "$MVS/base" tag -f v2 >/dev/null
+git -C "$MVS/base" -c commit.gpgsign=false -c user.email=spin@e2e -c user.name=spin-e2e commit -qm later --allow-empty
+v2=$(git -C "$MVS/base" rev-parse v2)
+grep -q "\"$v2\"" "$MVS/index/packages/base.toml" || fail "index pin to git ref: setup"
+git -C "$MVS/base" tag -f v2 >/dev/null
+v2=$(git -C "$MVS/base" rev-parse v2)
+for url in "file://$MVS/base" "$MVS/base"; do
+  rm -rf spin.lock
+  app 'base = "*"'
+  "$SPIN" lock >/dev/null 2>&1 || fail "index pin to git ref: lock"
+  app "base = { git = \"$url\", ref = \"v2\" }"
+  if [ "$url" = "file://$MVS/base" ]; then
+    out=$(SPIN_OFFLINE=1 "$SPIN" lock 2>&1) || fail "index pin to git ref, offline: $out"
+    grep -q '^requested' spin.lock && fail "an unchecked pin was recorded for the ref"
+  fi
+  out=$("$SPIN" lock 2>&1) || fail "index pin to git ref $url: $out"
+  grep -q "^ref = \"$v2\"$" spin.lock || fail "index pin to git ref $url: the ref was not resolved"
+  grep -q '^requested = "v2"$' spin.lock || fail "index pin to git ref $url: requested"
+done
+# a git lock without `requested` whose ref names the pin stays as it is
+grep -v '^requested' spin.lock > spin.lock.new && mv spin.lock.new spin.lock
+out=$("$SPIN" lock 2>&1) || fail "a lock without requested: $out"
+case "$out" in *"resolving it again"*) fail "a lock without requested lost its pin" ;; esac
+grep -q "^ref = \"$v2\"$" spin.lock || fail "a lock without requested: ref"
+# without `requested`: a branch that advanced keeps the pin, a tag that names
+# another commit does not
+g() { git -C "$MVS/base" -c commit.gpgsign=false -c tag.gpgsign=false -c user.email=spin@e2e -c user.name=spin-e2e "$@"; }
+unrequested() { # unrequested <ref>: lock it, then drop `requested`
+  rm -rf spin.lock
+  app "base = { git = \"file://$MVS/base\", ref = \"$1\" }"
+  "$SPIN" lock >/dev/null 2>&1 || fail "lock of ref $1"
+  grep -v '^requested' spin.lock > spin.lock.new && mv spin.lock.new spin.lock
+  cp spin.lock spin.lock.was
+}
+g branch -f side2
+unrequested side2
+g branch -f side2 "$(g commit-tree -p side2 -m on 'side2^{tree}')"
+out=$("$SPIN" lock 2>&1) || fail "advanced branch: $out"
+case "$out" in *"resolving it again"*) fail "a branch that advanced dropped the pin" ;; esac
+expect "advanced branch: ref" "$(grep '^ref' spin.lock.was)" "$(grep '^ref' spin.lock)"
+g tag -f -a -m v3 v3 side2
+# only a command that writes spin.lock asks what the ref is, and not for a sha
+mkdir -p "$MVS/shim"
+real=$(command -v git)
+printf '#!/bin/sh\necho "$*" >> "%s/git.log"\nexec "%s" "$@"\n' "$MVS" "$real" > "$MVS/shim/git"
+chmod +x "$MVS/shim/git"
+asked() { grep -c 'ls-remote' "$MVS/git.log" || true; }
+printf 'require "base"\nputs M_base::VERSION\n' > bin/app.rb
+unrequested v3
+: > "$MVS/git.log"
+for i in 1 2; do PATH="$MVS/shim:$PATH" "$SPIN" build >/dev/null 2>&1 || fail "build on a lock without requested"; done
+expect "builds on a lock without requested ask" 0 "$(asked)"
+PATH="$MVS/shim:$PATH" "$SPIN" lock >/dev/null 2>&1 || fail "lock asks"
+expect "lock asks once" 1 "$(asked)"
+for sha in "$(g rev-parse 'v3^{}')" "$(g rev-parse --short 'v3^{}')"; do
+  unrequested v3
+app "base = { git = \"file://$MVS/base\", ref = \"$sha\" }"
+  : > "$MVS/git.log"
+  PATH="$MVS/shim:$PATH" "$SPIN" lock >/dev/null 2>&1 || fail "lock of a sha ref"
+  expect "a sha ref is not asked about" 0 "$(asked)"
+  grep -q "^requested = \"$sha\"$" spin.lock || fail "a sha ref that names the pin was not recorded"
+done
+rm -rf build bin/app.rb
+unrequested v3
+out=$("$SPIN" lock 2>&1) || fail "annotated tag: $out"
+case "$out" in *"resolving it again"*) fail "an annotated tag that names the pin dropped it" ;; esac
+unrequested v3
+g tag -f -a -m v3 v3 "$(g commit-tree -p side2 -m on2 'side2^{tree}')"
+out=$("$SPIN" lock 2>&1) || fail "moved tag: $out"
+case "$out" in *"resolving it again"*) ;; *) fail "a tag that names another commit kept the pin: $out" ;; esac
+grep -q "^ref = \"$(g rev-parse 'v3^{}')\"$" spin.lock || fail "moved tag: ref"
+unrequested v3
+app "base = { git = \"file://$MVS/base\", ref = \"$(g rev-parse HEAD)\" }"
+out=$("$SPIN" lock 2>&1) || fail "another commit: $out"
+expect "another commit: the pin is kept" "$(grep '^ref' spin.lock.was)" "$(grep '^ref' spin.lock)"
+grep -q '^requested' spin.lock && fail "another commit was recorded beside the old pin"
+# a repository that cannot be asked: the pin in the cache is kept, and a lock
+# with `requested` does not ask at all
+unrequested v3
+mv "$MVS/base" "$MVS/base.gone"
+out=$("$SPIN" lock 2>&1) || fail "repository gone, no requested: $out"
+expect "repository gone: ref" "$(grep '^ref' spin.lock.was)" "$(grep '^ref' spin.lock)"
+grep -q '^requested' spin.lock && fail "repository gone: an unchecked pin was recorded for the ref"
+mv "$MVS/base.gone" "$MVS/base"
+"$SPIN" lock >/dev/null 2>&1 || fail "repository back"
+grep -q '^requested = "v3"$' spin.lock || fail "repository back: requested"
+mv "$MVS/base" "$MVS/base.gone"
+"$SPIN" lock >/dev/null 2>&1 || fail "repository gone, requested"
+mv "$MVS/base.gone" "$MVS/base"
+rm -rf spin.lock spin.lock.was
+app 'base = "*"'
+"$SPIN" lock >/dev/null 2>&1 || fail "index pin restored"
+# the lock of an index entry stays as it is when the entry's repo is written another way
+cp spin.lock spin.lock.was
+for repo in "file://$MVS/base/" "$MVS/base" "file://$MVS/base "; do
+  sed "s|^repo = .*|repo = \"$repo\"|" "$MVS/index/packages/base.toml" > "$MVS/toml" && cp "$MVS/toml" "$MVS/index/packages/base.toml"
+  index_commit "repo spelled another way"
+  out=$("$SPIN" lock 2>&1) || fail "index repo written $repo: $out"
+  case "$out" in *"resolving it again"*) fail "index repo written $repo dropped the pin" ;; esac
+  expect "index repo written $repo: ref" "$(grep '^ref' spin.lock.was)" "$(grep '^ref' spin.lock)"
+done
+sed "s|^repo = .*|repo = \"file://$MVS/base\"|" "$MVS/index/packages/base.toml" > "$MVS/toml" && cp "$MVS/toml" "$MVS/index/packages/base.toml"
+index_commit "repo restored"
+rm -rf spin.lock spin.lock.was "$XDG_CACHE_HOME"/spin/index*
+
+printf 'name = "sh"\nrepo = "file://%s/base"\n\n[[release]]\nversion = "1.0.0"\nref = "$(touch %s/ran)"\n' "$MVS" "$MVS" > "$MVS/index/packages/sh.toml"
+git -C "$MVS/index" add packages
+index_commit "a ref of shell syntax"
+app 'sh = "*"'
+if "$SPIN" lock >/dev/null 2>&1; then fail "an index ref of shell syntax was locked"; fi
+[ ! -e "$MVS/ran" ] || fail "an index ref ran as a command"
+
+rm -f spin.lock
+app 'loopa = "*"' 'loopb = "*"'
+if out=$("$SPIN" lock 2>&1); then fail "a cycle of releases was locked"; fi
+case "$out" in *"does not settle: the choice of loopa, loopb keeps changing"*) ;; *) fail "cycle of releases: $out" ;; esac
+unset SPIN_INDEX
+cd "$WORK"
+
+# --- what a path or a manifest spells reaches the shell as one word -----------------
+# Paths were written into commands as they were: a project under a directory with
+# a space did not build, and `spin clean` there removed another directory.
+export SPIN_NATIVE_WAS="$SPIN_ALLOW_NATIVE_BUILD"
+export SPIN_ALLOW_NATIVE_BUILD=1
+SP="$WORK/a place"
+mkdir -p "$SP"
+export XDG_CACHE_HOME="$SP/the cache"
+# the directory that the unquoted `rm -rf a place/p/build` would have removed
+mkdir -p "$WORK/a" && : > "$WORK/a/keep"
+mkdir -p "$SP/dep/vendor/mx" "$SP/dep/out put"
+printf '[package]\nname = "dep"\nsources = ["*.c"]\n\n[[build]]\nworkdir = "vendor/mx"\ncommand = "test ! -e gone.tmp && test ! -e gone.bak && cp a.txt made.txt"\nexclude = ["*.tmp *.bak"]\nartifacts = ["made.txt"]\n' > "$SP/dep/spin.toml"
+printf 'module Dep\n  ffi_func :dep_twice, [:int], :int\nend\n' > "$SP/dep/dep.rb"
+printf '#include <stdint.h>\nintptr_t dep_twice(intptr_t x) { return x * 2; }\n' > "$SP/dep/dep_ext.c"
+: > "$SP/dep/vendor/mx/a.txt"; : > "$SP/dep/vendor/mx/gone.tmp"; : > "$SP/dep/vendor/mx/gone.bak"
+cd "$SP"
+"$SPIN" new p >/dev/null || fail "space: new"
+cd p
+printf '[package]\nname = "p"\n\n[dependencies]\ndep = { path = "../dep" }\n' > spin.toml
+printf 'require "dep"\nputs Dep.dep_twice(21)\n' > bin/p.rb
+mkdir -p test && printf 'require "dep"\nputs Dep.dep_twice(4)\n' > test/t.rb && printf '8\n' > test/t.rb.expected
+out=$("$SPIN" run 2>&1) || fail "space: run: $out"
+expect "space: run" 42 "$(echo "$out" | tail -1)"
+"$SPIN" test >/dev/null 2>&1 || fail "space: test"
+"$SPIN" test --regen >/dev/null 2>&1 || fail "space: test --regen"
+printf 'puts ARGV\n' > bin/p.rb
+expect "space: run arguments stay whole" 'two words;*' "$("$SPIN" run -- 'two words;*' 2>/dev/null | tail -1)"
+"$SPIN" install --prefix "$SP/bin home" >/dev/null 2>&1 || fail "space: install"
+[ -x "$SP/bin home/p" ] || fail "space: install left no binary"
+HOME="$SP/a home" XDG_BIN_HOME='~/bin' "$SPIN" install >/dev/null 2>&1 || fail "XDG_BIN_HOME under ~/: install"
+[ -x "$SP/a home/bin/p" ] || fail "XDG_BIN_HOME under ~/: install left no binary"
+"$SPIN" pack --out "$SP/packed here" >/dev/null 2>&1 || fail "space: pack"
+[ -f "$SP/packed here/Makefile" ] || fail "space: pack wrote no Makefile"
+"$SPIN" vendor >/dev/null 2>&1 || fail "space: vendor"
+[ -f vendor/packages/dep-0.0.0/dep.rb ] || fail "space: vendor left no copy"
+"$SPIN" clean >/dev/null || fail "space: clean"
+[ ! -e build ] || fail "space: clean left build/"
+[ -f "$WORK/a/keep" ] || fail "space: clean removed a directory outside the project"
+
+# An exclude removes what it matches inside the scratch copy of the workdir and
+# nothing else, however it is spelled; a link is removed and its target stays.
+X="$SP/x"
+mkdir -p "$X/out" "$X/h/w" "$X/app/bin"
+: > "$X/out/keep"; : > "$X/abs"
+printf 'puts 1\n' > "$X/app/bin/app.rb"
+printf '[dependencies]\nh = { path = "../h" }\n' > "$X/app/spin.toml"
+: > "$X/h/h.rb"; : > "$X/h/w/a"; ln -s "$X/out" "$X/h/w/ln"
+excl() { # excl <pattern> <command of the build step>
+  printf '[package]\nname = "h"\n\n[[build]]\nworkdir = "w"\nexclude = ["%s"]\ncommand = "%s && cp a b"\nartifacts = ["b"]\n' "$1" "$2" > "$X/h/spin.toml"
+  rm -rf "$X/app/build"
+  (cd "$X/app" && "$SPIN" build 2>&1)
+}
+: > "$XDG_CACHE_HOME/keep"; mkdir -p "$XDG_CACHE_HOME/spin/native"; : > "$XDG_CACHE_HOME/spin/native/keep"
+for bad in "nothing $X/abs" 'ln/*' "$X/abs"; do
+  if out=$(excl "$bad" true); then fail "exclude $bad left the workdir"; fi
+  case "$out" in *"may not leave the workdir"*) ;; *) fail "exclude $bad: $out" ;; esac
+done
+if out=$(excl '*/keep' true); then fail "an exclude through a link left the workdir"; fi
+case "$out" in *"*/keep (ln is a link that leads out)"*) ;; *) fail "the link is not named: $out" ;; esac
+for quiet in 'nothing .?/keep' '.*/keep' '.?/.?/keep' 'a{b' '{.' 'x}{y'; do
+  out=$(excl "$quiet" true) || fail "exclude $quiet: $out"
+done
+[ -f "$X/abs" ] && [ -f "$X/out/keep" ] && [ -f "$XDG_CACHE_HOME/spin/native/keep" ] || fail "an exclude removed a file outside the workdir"
+out=$(excl ln 'test ! -e ln') || fail "exclude of a link: $out"
+mkdir -p "$X/h/w/plain"
+for slash in 'ln/' '*/'; do
+  out=$(excl "$slash" 'test -L ln && test -e ln/keep') || fail "exclude $slash: a link is left: $out"
+done
+out=$(excl '*/' 'test ! -e plain && test -L ln') || fail "exclude */ of a directory: $out"
+out=$(cd "$X/app" && rm -rf build "$XDG_CACHE_HOME/spin/native" && mkdir -p tmp && TMPDIR=tmp "$SPIN" build 2>&1) || fail "a relative TMPDIR: $out"
+rm -rf "$X/app/tmp"
+mkdir -p "$X/h/w/long"; pad=$(printf '%0200d' 0)
+for i in $(seq 1 250); do : > "$X/h/w/long/$pad-$i"; done
+out=$(excl 'long/*' 'rmdir long') || fail "exclude of long paths: $out"
+rm -rf "$X/h/w/long"
+mkdir -p "$X/h/w/ro" "$X/out/ro"; : > "$X/h/w/ro/x.o"; : > "$X/h/w/ro/keep"; chmod a-w "$X/h/w/ro" "$X/h/w/ro/keep" "$X/out/ro"; ln -s "$X/out/ro" "$X/h/w/rolink"
+out=$(excl 'ro/x.o' 'test ! -e ro/x.o && ! find ro/keep -perm -200 | grep -q . && test -L rolink') || fail "exclude in a read-only directory: $out"
+[ -z "$(find "$X/out/ro" -prune -perm -200)" ] || fail "the writable bit was set through a link"
+cmd="mkdir z && : > z/f && chmod a-w z && test -e '$X/ok'"
+if out=$(excl nothing "$cmd"); then fail "a failing build succeeded"; fi
+: > "$X/ok"
+out=$(excl nothing "$cmd") || fail "a read-only leftover of a failed build: $out"
+chmod u+w "$X/h/w/ro" "$X/h/w/ro/keep" "$X/out/ro"; rm -rf "$X/h/w/ro" "$X/h/w/rolink" "$X/out/ro" "$X/ok"
+keys() { ls -d "$XDG_CACHE_HOME"/spin/native/h-*-build-* | wc -l | tr -d ' '; }
+: > "$X/h/w/one"; : > "$X/h/w/two"; ln -s one "$X/h/w/pick"; ln -s nowhere "$X/h/w/dangling"
+rm -rf "$XDG_CACHE_HOME/spin/native"
+out=$(excl nothing true) || fail "a dangling link in the workdir: $out"
+rm "$X/h/w/pick"; ln -s two "$X/h/w/pick"
+out=$(excl nothing true) || fail "a retargeted link: $out"
+expect "a link pointed elsewhere moves the key" 2 "$(keys)"
+rm -rf "$XDG_CACHE_HOME/spin/native"
+out=$(excl nothing true) || fail "a link: $out"
+rm "$X/h/w/pick"; echo two > "$X/h/w/pick"
+out=$(excl nothing true) || fail "a file in a link's place: $out"
+expect "a file that reads as a link's text moves the key" 2 "$(keys)"
+mkdir -p "$X/h/w/tmp"; rm -rf "$XDG_CACHE_HOME/spin/native"
+for i in 1 2; do
+  rm -rf "$X/app/build"
+  out=$(cd "$X/app" && TMPDIR="$X/h/w/tmp" "$SPIN" build 2>&1) || fail "TMPDIR in the workdir: $out"
+done
+expect "TMPDIR in the workdir keeps the key" 1 "$(keys)"
+rm -rf "$X/h/w/tmp" "$X/h/w/one" "$X/h/w/two" "$X/h/w/pick" "$X/h/w/dangling"
+[ -f "$X/out/keep" ] || fail "an exclude removed what a link points to"
+mkdir -p "$X/h/w/my dir" "$X/h/w/cache..old"
+out=$(excl 'my\ dir cache..old' "test ! -e 'my dir' && test ! -e cache..old") || fail "exclude with an escaped space and dots: $out"
+# a run of stars does not recurse
+mkdir -p "$X/h/w/one/two" && : > "$X/h/w/one/drop" && : > "$X/h/w/one/two/drop"
+out=$(excl '***/drop' 'test ! -e one/drop && test -e one/two/drop') || fail "a run of stars in an exclude: $out"
+# what is removed is what the key leaves out: a change to a kept file rebuilds,
+# one to an excluded file does not
+mkdir -p "$X/h/w/bd/sub" && echo 1 > "$X/h/w/bd/sub/kept" && echo 1 > "$X/h/w/bd/gone"
+out=$(excl 'bd/g*' 'test -e bd/sub/kept') || fail "exclude by glob: $out"
+echo 2 > "$X/h/w/bd/sub/kept"
+out=$(excl 'bd/g*' 'test -e bd/sub/kept')
+case "$out" in *"native h: "*) ;; *) fail "a change to a kept file did not rebuild: $out" ;; esac
+echo 2 > "$X/h/w/bd/gone"
+out=$(excl 'bd/g*' 'test -e bd/sub/kept')
+case "$out" in *"native h: "*) fail "a change to an excluded file rebuilt: $out" ;; esac
+echo 1 > "$X/h/w/bd/sub/gone"
+out=$(excl '*/sub' 'test ! -e bd/sub') || fail "exclude of a directory: $out"
+echo 3 > "$X/h/w/bd/sub/kept"
+out=$(excl '*/sub' 'test ! -e bd/sub')
+case "$out" in *"native h: "*) fail "a change under an excluded directory rebuilt: $out" ;; esac
+# (a "*" stops at "/": a file two levels down is kept, so it is in the key)
+mkdir -p "$X/h/w/bd/deep/sub" && echo 1 > "$X/h/w/bd/deep/sub/kept"
+out=$(excl "*/sub" "test -e bd/deep/sub/kept") || fail "exclude of a directory: $out"
+echo 2 > "$X/h/w/bd/deep/sub/kept"
+out=$(excl "*/sub" "test -e bd/deep/sub/kept")
+case "$out" in *"native h: "*) ;; *) fail "a change to a file the exclude keeps did not rebuild: $out" ;; esac
+# ".." in an artifact is refused, and so is a link that leads out of the workdir
+art() { # art <artifact> <command of the build step>
+  printf '[package]\nname = "h"\n\n[[build]]\nworkdir = "w"\ncommand = "%s"\nartifacts = ["%s"]\n' "$2" "$1" > "$X/h/spin.toml"
+  rm -rf "$X/app/build"
+  (cd "$X/app" && "$SPIN" build 2>&1)
+}
+mkdir -p "$X/h/w/s"
+if out=$(art 's/../b' 'cp a b'); then fail "an artifact with .."; fi
+case "$out" in *"may not leave"*) ;; *) fail "an artifact with ..: $out" ;; esac
+echo secret > "$X/out/secret"
+for bad in "made/secret ln -s '$X/out' made" "made ln -s '$X/out/secret' made"; do
+  rm -rf "$XDG_CACHE_HOME/spin/native"
+  if out=$(art "${bad%% *}" "${bad#* }"); then fail "an artifact through a link left the workdir: $bad"; fi
+  case "$out" in *"through a link"*) ;; *) fail "an artifact through a link: $out" ;; esac
+done
+out=$(art made 'mkdir d && cp a d/f && ln -s d/f made') || fail "a link that stays inside as an artifact: $out"
+# a version may spell "~"
+printf '[package]\nname = "h"\nversion = "1.0.0~rc1"\n' > "$X/h/spin.toml"
+(cd "$X/app" && "$SPIN" vendor >/dev/null 2>&1) || fail "a version with ~"
+[ -d "$X/app/vendor/packages/h-1.0.0~rc1" ] || fail "a version with ~: vendor"
+# spin flags: ( ) and a quote stay as written for a $(spin flags)
+mkdir -p "$WORK/p(a)'s" && cd "$WORK/p(a)'s" && "$SPIN" new q >/dev/null && cd q
+expect "flags of a path with ( ) and a quote" "--strict-require -I $(pwd -P)" "$("$SPIN" flags 2>/dev/null)"
+cd "$SP/p"
+
+# A dependency's name, version, directory and native build files are not shell
+# syntax. Each `ran` below would be the file a command in one of them creates.
+no_ran() { [ -z "$(find "$SP" -name ran -type f)" ] || fail "$1 ran as a command"; }
+hostile() { # hostile <manifest lines>: a git dependency h whose tree is $SP/h
+  git -C "$SP/h" init -q
+  git -C "$SP/h" add -A
+  git -C "$SP/h" -c user.email=spin@e2e -c user.name=spin-e2e commit -qm h
+  rm -rf "$SP/p/spin.lock" "$SP/p/vendor" "$SP/p/build"
+  printf '[package]\nname = "p"\n\n[dependencies]\nh = { git = "file://%s/h" }\n' "$SP" > "$SP/p/spin.toml"
+}
+printf 'puts 1\n' > bin/p.rb
+mkdir -p "$SP/h"; : > "$SP/h/h.rb"
+printf '[package]\nname = "h"\nversion = "1$(touch ran)"\n' > "$SP/h/spin.toml"
+hostile
+if out=$("$SPIN" build 2>&1); then fail "a version of shell syntax was built"; fi
+case "$out" in *"h: not a version: "*) ;; *) fail "version of shell syntax: $out" ;; esac
+"$SPIN" vendor >/dev/null 2>&1 || true
+no_ran "a dependency's version"
+rm -rf "$SP/h"; mkdir -p "$SP/h/\$(touch ran)"; : > "$SP/h/h.rb"; : > "$SP/h/\$(touch ran)/i.rb"
+printf '[package]\nname = "h"\n\n[dependencies]\ni = { path = "$(touch ran)" }\n' > "$SP/h/spin.toml"
+printf '[package]\nname = "i"\n' > "$SP/h/\$(touch ran)/spin.toml"
+hostile
+"$SPIN" build >/dev/null 2>&1 || fail "a directory named like a command: build"
+"$SPIN" vendor >/dev/null 2>&1 || fail "a directory named like a command: vendor"
+no_ran "a dependency's directory name"
+rm -rf "$SP/h"; mkdir -p "$SP/h/\$(touch ran)" "$SP/h/pp"; : > "$SP/h/h.rb"; : > "$SP/h/\$(touch ran)/a"; : > "$SP/h/pp/\$(touch ran)"
+printf '[package]\nname = "h"\n\n[[build]]\nworkdir = "$(touch ran)"\npatches = ["pp/*"]\ncommand = "cp a b"\nartifacts = ["b"]\n' > "$SP/h/spin.toml"
+hostile
+SPIN_ALLOW_NATIVE_BUILD= "$SPIN" build </dev/null >/dev/null 2>&1 && fail "a native build ran without consent"
+no_ran "a native build's workdir or patch name"
+# a name or version with "/" would lead the cache and vendor/packages elsewhere
+mkdir -p "$SP/p/vendor/packages/t-x" "$SP/outside"; : > "$SP/outside/keep"
+mkdir -p "$SP/h/t"; : > "$SP/h/h.rb"; : > "$SP/h/t/t.rb"
+rm -rf "$SP/h"; mkdir -p "$SP/h/t"; : > "$SP/h/h.rb"; : > "$SP/h/t/t.rb"
+printf '[package]\nname = "h"\n\n[dependencies]\nt = { path = "t" }\n' > "$SP/h/spin.toml"
+printf '[package]\nname = "t"\nversion = "x/../../../../outside"\n' > "$SP/h/t/spin.toml"
+hostile
+mkdir -p "$SP/p/vendor/packages/t-x"
+if out=$("$SPIN" vendor 2>&1); then fail "a version with a slash was vendored"; fi
+[ -f "$SP/outside/keep" ] || fail "spin vendor removed a directory outside vendor/packages"
+# an artifact or an exclude may not leave the workdir
+for bad in 'exclude = ["../../*"]\nartifacts = ["b"]' 'artifacts = ["../../b"]' 'artifacts = ["../w/b"]' 'artifacts = ["d/../b"]' 'exclude = ["../w/a"]\nartifacts = ["b"]' 'exclude = ["d/../a"]\nartifacts = ["b"]' 'exclude = ["{..}/w/a"]\nartifacts = ["b"]'; do
+  rm -rf "$SP/h"; mkdir -p "$SP/h/w"; : > "$SP/h/h.rb"; : > "$SP/h/w/a"
+  printf '[package]\nname = "h"\n\n[[build]]\nworkdir = "w"\ncommand = "cp a b"\n'"$bad"'\n' > "$SP/h/spin.toml"
+  hostile
+  if out=$("$SPIN" build 2>&1); then fail "a native build left its workdir: $bad"; fi
+  case "$out" in *"may not leave"*) ;; *) fail "leaving the workdir: $out" ;; esac
+done
+export XDG_CACHE_HOME="$WORK/cache" SPIN_ALLOW_NATIVE_BUILD="$SPIN_NATIVE_WAS"
+cd "$WORK"
 
 echo "spin-e2e: ALL GREEN"
