@@ -8,6 +8,8 @@ module M
   RUBY_VERSION = 3
   String = 5
   Time = "t"
+  KeyError = 7
+  ZeroDivisionError = 8
   OWN = "mine"
   def self.all = [ARGV, ENV, STDOUT, RUBY_VERSION, String, Time, OWN]
 end
@@ -34,3 +36,4 @@ STDOUT.puts "to stdout"
 p OWN, size, K.new.read, Uses.new.read, Other.read
 p [1].map { |x| x + ARGV.size }
 p M.all, M::ARGV, M::String, ::ARGV.size
+p KeyError, ZeroDivisionError, M::KeyError

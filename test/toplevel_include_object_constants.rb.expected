@@ -14,3 +14,6 @@ to stdout
 19
 5
 0
+KeyError
+ZeroDivisionError
+7

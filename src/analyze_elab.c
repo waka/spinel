@@ -27988,7 +27988,7 @@ static int lr_class_had(Compiler *c, int into, int mc, LoadPoint at) {
    ENV, STDOUT and the like? Its lookup then ends there, before the modules
    the top level includes, as no constant of theirs hides Object's own. */
 int lr_object_has_from_start(const char *name) {
-  return name && (comp_is_wellknown_const(name) || sp_streq(name, "ARGF") ||
+  return name && (comp_is_wellknown_const(name) || sp_streq(name, "ARGF") || is_builtin_toplevel_const(name) ||
                   sp_pre_defined_const_fixed(name, strlen(name), 0) == 1);
 }
 static int lr_const_in_m(Compiler *c, int cls, const char *name, LoadPoint p, int late, int top, const LrDef **out, int *ov_out, int depth, int key, LrModMemo *memo) {
