@@ -886,10 +886,26 @@ LocalVar *comp_const_at(Compiler *c, int node) {
   return k ? comp_const(c, k) : NULL;
 }
 /* Is node a bare ENV that means the environment, not a constant of the
-   program's by that name (`module M; ENV = {}; end`, read in M)? */
+   program's by that name (`module M; ENV = {}; end`, read in M)? Before
+   that constant's write it does (`ENV = ENV.to_h` in M), and where every
+   write gives it the environment (`ENV = ::ENV`). */
+static int const_env_read_is_outer(Compiler *c, int node) {
+  const char *k = const_key_at(c, node);
+  return !k || !comp_const(c, k) || elab_const_slot_present_at(c, k, elab_point_of(c, node)) == ELAB_NO;
+}
 int const_reads_env(Compiler *c, int node) {
-  return node >= 0 && nt_kind(c->nt, node) == NK_ConstantReadNode && is_env_const(nt_str(c->nt, node, "name")) &&
-         !comp_const_at(c, node);
+  const NodeTable *nt = c->nt;
+  if (node < 0 || nt_kind(nt, node) != NK_ConstantReadNode || !is_env_const(nt_str(nt, node, "name"))) return 0;
+  if (const_env_read_is_outer(c, node)) return 1;
+  const char *k = const_key_at(c, node);
+  int w = const_writes_head(c, k);
+  if (w < 0 || const_path_writes_head(c, k) >= 0) return 0;
+  for (; w >= 0; w = const_writes_next(c, w)) {
+    int v = nt_kind(nt, w) == NK_ConstantWriteNode ? nt_ref(nt, w, "value") : -1;
+    if (v < 0 || !nt_is_const_ref_kind(nt_kind(nt, v)) || !is_env_const(nt_str(nt, v, "name"))) return 0;
+    if (nt_kind(nt, v) == NK_ConstantReadNode ? !const_env_read_is_outer(c, v) : nt_ref(nt, v, "parent") >= 0) return 0;
+  }
+  return 1;
 }
 
 int const_recv_is_value(Compiler *c, int recv) {

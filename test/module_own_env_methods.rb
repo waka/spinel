@@ -37,3 +37,43 @@ p ENV.to_h["SP_MODULE_ENV"], ENV.select { |k, _| k == "SP_MODULE_ENV" }
 p ENV.any? { |k, v| k == "SP_MODULE_ENV" && v == "real" }, M::ENV.to_h
 ENV["SP_MODULE_ENV_2"] ||= "two"
 p ENV.values_at("SP_MODULE_ENV", "SP_MODULE_ENV_2")
+
+# A key with effects is read once, for a class as the constant's value too.
+class Registry
+  STORE = {}
+  def self.[](k) = STORE[k]
+  def self.[]=(k, v)
+    STORE[k] = v
+  end
+end
+module Store
+  ENV = Registry
+  def self.key
+    puts "key"
+    "k"
+  end
+  def self.run
+    ENV[key] ||= 1
+    p ENV["k"]
+  end
+end
+Store.run
+
+# Before the module's own is assigned, ENV is the environment.
+module Late
+  p ENV.to_h["SP_MODULE_ENV"]
+  ENV = ENV.to_h.merge("SP_MODULE_ENV" => "late", "A" => "1")
+  def self.read = [ENV["A"], ENV["SP_MODULE_ENV"], ENV.to_h["SP_MODULE_ENV"]]
+end
+p Late.read
+
+# A constant that holds the environment itself is the environment.
+module Alias
+  ENV = ::ENV
+  def self.run
+    p ENV.to_h["SP_MODULE_ENV"], ENV.map { |k, v| k + v }.include?("SP_MODULE_ENVreal")
+    ENV.update({ "SP_MODULE_ENV_3" => "3" }).store("SP_MODULE_ENV_4", "4")
+  end
+end
+Alias.run
+p ENV.values_at("SP_MODULE_ENV_3", "SP_MODULE_ENV_4")
